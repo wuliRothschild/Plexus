@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "plexus": {
+      "command": "node",
+      "args": ["./scripts/plexus-mcp.mjs"],
+      "env": {
+        "NODE_USE_ENV_PROXY": "0"
+      }
+    }
+  }
+}

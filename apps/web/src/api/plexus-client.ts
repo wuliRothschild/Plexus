@@ -1,0 +1,768 @@
+import type {
+  AdapterCapabilities,
+  HandoffPolicy,
+  HarnessProbeResult,
+  HarnessProfile,
+  InteractionDecision,
+  InteractionRequest,
+  KanbanBoard,
+  KanbanCard,
+  KanbanColumn,
+  ProviderProfile,
+  RuntimeModelCatalogResponse,
+  SessionRecord,
+  SessionTranscriptEntry,
+  SessionTurnRequest,
+  SkillCatalogItem,
+  TeamRun,
+  TeamworkStage,
+  WorkflowArtifactDetail,
+  WorkflowRunNodeResult,
+  WorkflowRunSummaryMeta,
+  WorkflowRunWorkspaceResult,
+} from "@plexus/protocol";
+import type {
+  CreateWorkflowCausalityGraph,
+  WorkflowRunState,
+} from "@plexus/workflow-engine/projections";
+import type {
+  HostMcpImportPreview,
+  SavedWorkflowHubItem,
+  WorkflowRunSettingsUpdate,
+} from "@plexus/ui";
+
+export interface OpenNativeSessionResponse {
+  ok: boolean;
+  sessionId?: string;
+  harnessId?: string;
+  nativeSessionId?: string;
+  method?: string;
+  label?: string;
+  uri?: string;
+  target?: string;
+  supportsExactSession?: boolean;
+  clipboardSessionId?: string;
+  copiedSessionId?: boolean;
+  note?: string;
+  error?: string;
+}
+
+export interface BatchedWorkflowDetailEntry {
+  run: {
+    runId: string;
+    name?: string;
+    scriptText?: string;
+    scriptHash?: string;
+    cwd?: string;
+    status: string;
+    maxConcurrency?: number;
+    subagentModel?: string | null;
+    createdAt?: number;
+    updatedAt?: number;
+    finishedAt?: number;
+    spentTokens?: number;
+  };
+  projection?: WorkflowRunState;
+  graph?: CreateWorkflowCausalityGraph;
+  meta?: {
+    subagentModel?: string | null;
+    maxConcurrency?: number | null;
+    groupName?: string | null;
+    sortOrder?: number | null;
+    title?: string | null;
+  };
+}
+
+export interface BatchedWorkflowsResponse {
+  runs: Array<{
+    runId: string;
+    name?: string;
+    scriptText?: string;
+    cwd?: string;
+    status: string;
+    maxConcurrency?: number;
+    subagentModel?: string | null;
+    createdAt?: number;
+    updatedAt?: number;
+    spentTokens?: number;
+  }>;
+  summaries?: WorkflowRunSummaryMeta[];
+  detailsByRunId?: Record<string, BatchedWorkflowDetailEntry>;
+}
+
+export interface PlexusApiClient {
+  request<T>(path: string, init?: RequestInit): Promise<T>;
+  listWorkflows(opts?: { includeDetails?: boolean; limit?: number }): Promise<BatchedWorkflowsResponse>;
+  getWorkflow(runId: string): Promise<BatchedWorkflowDetailEntry>;
+  getWorkflowArtifactDetail(runId: string, artifactId: string): Promise<WorkflowArtifactDetail>;
+  updateWorkflowMetadata(
+    runId: string,
+    patch: { groupName?: string | null; sortOrder?: number; title?: string },
+  ): Promise<{ ok: boolean }>;
+  reorderWorkflows(runIds: string[]): Promise<{ ok: boolean; summaries?: WorkflowRunSummaryMeta[] }>;
+  listWorkflowHub(cwd?: string): Promise<{ workflows: SavedWorkflowHubItem[] }>;
+  saveWorkflowTemplate(input: {
+    name: string;
+    scriptText: string;
+    scope: "project" | "global";
+    cwd?: string;
+    description?: string;
+    defaultConcurrency?: number;
+    overwrite?: boolean;
+  }): Promise<{ workflow: SavedWorkflowHubItem; workflows: SavedWorkflowHubItem[] }>;
+  deleteWorkflowTemplate(
+    scope: "project" | "global",
+    name: string,
+    cwd?: string,
+  ): Promise<{ ok: boolean; workflows: SavedWorkflowHubItem[] }>;
+  saveRunAsTemplate(
+    runId: string,
+    input: {
+      name?: string;
+      scope?: "project" | "global";
+      cwd?: string;
+      description?: string;
+      overwrite?: boolean;
+    },
+  ): Promise<{ workflow: SavedWorkflowHubItem; workflows: SavedWorkflowHubItem[] }>;
+  prepareWorkflow(input: {
+    scriptText?: string;
+    savedWorkflowId?: string;
+    name?: string;
+    cwd?: string;
+    maxConcurrency?: number;
+  }): Promise<{
+    prepared: {
+      ok: boolean;
+      error?: string;
+      scriptText: string;
+      scriptHash: string;
+      boundedGraph?: CreateWorkflowCausalityGraph;
+      phaseNames: string[];
+      modelBindings: Record<string, string>;
+      declaredArtifacts: Array<{ id: string; kind: string }>;
+      worldRunCommands: string[];
+    };
+    approvalId?: string;
+  }>;
+  launchWorkflow(input: {
+    scriptText: string;
+    name?: string;
+    cwd?: string;
+    maxConcurrency?: number;
+    subagentModel?: string | null;
+    confirmed?: boolean;
+  }): Promise<{ runId: string }>;
+  approvePendingWorkflow(
+    approvalId: string,
+    input: { maxConcurrency?: number; subagentModel?: string | null },
+  ): Promise<{ runId?: string; ok?: boolean }>;
+  rejectPendingWorkflow(approvalId: string, reason?: string): Promise<{ ok?: boolean }>;
+  stopWorkflow(runId: string): Promise<{ stopped?: boolean }>;
+  resumeWorkflow(runId: string): Promise<{ ok?: boolean; runId?: string; resumed?: boolean }>;
+  updateWorkflowSettings(runId: string, next: WorkflowRunSettingsUpdate): Promise<{ ok?: boolean }>;
+  deleteWorkflow(runId: string): Promise<{ ok?: boolean }>;
+  amendWorkflow(runId: string, scriptText: string): Promise<{ ok?: boolean; runId?: string }>;
+  fillWorkflowHole(runId: string, siteId: string, body: string): Promise<{ ok?: boolean }>;
+  sendWorkflowHoleDecision(runId: string, siteId: string, decision: string): Promise<{ ok?: boolean }>;
+  switchWorkflowActorModel(
+    runId: string,
+    siteId: string,
+    ordinal: number,
+    target: string,
+  ): Promise<{
+    ok: boolean;
+    runId: string;
+    siteId: string;
+    ordinal: number;
+    canonicalModel: string;
+    restartedActiveAsk: boolean;
+    sessionId?: string;
+    projection?: WorkflowRunState;
+  }>;
+  loadWorkflowWorkspace(runId: string): Promise<WorkflowRunWorkspaceResult>;
+  loadWorkflowNodeResult(
+    runId: string,
+    siteId: string,
+    ordinal: number,
+  ): Promise<WorkflowRunNodeResult>;
+  listSkills(cwd?: string): Promise<{ skills: SkillCatalogItem[] }>;
+  listSessions(): Promise<{ sessions: SessionRecord[] }>;
+  getSessionTranscript(
+    sessionId: string,
+    opts?: { afterSeq?: number; limit?: number },
+  ): Promise<{ session: SessionRecord; entries: SessionTranscriptEntry[] }>;
+  sendSessionTurn(
+    sessionId: string,
+    req: SessionTurnRequest,
+  ): Promise<{
+    ok: boolean;
+    outcome?: unknown;
+    steered?: boolean;
+    entries: SessionTranscriptEntry[];
+  }>;
+  cancelSession(sessionId: string): Promise<{ ok: boolean; session: SessionRecord }>;
+  switchSessionModel(
+    sessionId: string,
+    target: string,
+  ): Promise<{
+    ok: boolean;
+    session: SessionRecord;
+    previousModel: string;
+    canonicalModel: string;
+    wasRunning: boolean;
+    restartedTurn: boolean;
+  }>;
+  sendMessage(toSessionId: string, body: string, scope?: string): Promise<{ ok?: boolean }>;
+  respondInteraction(
+    interactionId: string,
+    decision: InteractionDecision,
+  ): Promise<{ ok?: boolean }>;
+  replyEscalation(qid: string, answer: string): Promise<{ ok?: boolean }>;
+  dismissEscalation(
+    qid: string,
+    opts?: { reason?: string; runId?: string },
+  ): Promise<{ ok?: boolean; qid?: string; dismissed?: boolean }>;
+  listKanbanBoards(): Promise<{ boards: KanbanBoard[] }>;
+  getKanbanCards(boardId: string): Promise<{ cards: KanbanCard[] }>;
+  createKanbanBoard(name: string): Promise<{ board: KanbanBoard }>;
+  createKanbanCard(
+    boardId: string,
+    input: {
+      title: string;
+      column: KanbanColumn;
+      acceptanceCriteria: string[];
+      description?: string;
+      modelTargetSpec?: string;
+    },
+  ): Promise<{ card?: KanbanCard }>;
+  moveKanbanCard(cardId: string, column: KanbanColumn): Promise<{ ok?: boolean }>;
+  claimKanbanCard(cardId: string): Promise<{ ok?: boolean }>;
+  createTeamRun(goal: string): Promise<{ run: TeamRun }>;
+  advanceTeamRun(runId: string, nextStage?: TeamworkStage): Promise<{ run: TeamRun }>;
+  loopBackTeamRun(runId: string, targetStage: TeamworkStage): Promise<{ run: TeamRun }>;
+  saveProvider(profile: ProviderProfile): Promise<{ provider?: ProviderProfile }>;
+  deleteProvider(id: string): Promise<{ ok?: boolean }>;
+  getModelCatalog(opts?: { refresh?: boolean }): Promise<RuntimeModelCatalogResponse>;
+  saveHarness(profile: HarnessProfile): Promise<{ harness?: HarnessProfile }>;
+  deleteHarness(id: string): Promise<{ ok?: boolean }>;
+  probeHarness(id: string): Promise<HarnessProbeResult>;
+  rescanMcp(): Promise<HostMcpImportPreview>;
+  saveHandoffPolicy(policy: HandoffPolicy): Promise<{ handoff: HandoffPolicy }>;
+  openNativeSession(
+    nativeSessionId: string,
+    harnessId: string,
+    opts?: { sessionId?: string },
+  ): Promise<OpenNativeSessionResponse>;
+  hydrateSnapshot(): Promise<{
+    workflows: BatchedWorkflowsResponse;
+    approvals: { approvals: Array<Record<string, unknown>> };
+    hub: { workflows: SavedWorkflowHubItem[] };
+    boards: { boards: KanbanBoard[] };
+    teamwork: { runs: TeamRun[] };
+    sessions: { sessions: SessionRecord[] };
+    providers: { providers: ProviderProfile[] };
+    adapters: { adapters: AdapterCapabilities[] };
+    harnesses: { harnesses: HarnessProfile[]; gatewayBaseUrl?: string };
+    handoff: { handoff: HandoffPolicy };
+    mcp: HostMcpImportPreview;
+    interactions: { interactions: InteractionRequest[] };
+    skills: { skills: SkillCatalogItem[] };
+  }>;
+}
+
+export function createPlexusClient(
+  getBaseUrl: () => string,
+  getToken: () => string,
+): PlexusApiClient {
+  async function request<T>(path: string, init?: RequestInit): Promise<T> {
+    const token = getToken();
+    const res = await fetch(`${getBaseUrl()}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`${res.status}: ${text}`);
+    }
+    return (text ? JSON.parse(text) : {}) as T;
+  }
+
+  async function safeJson<T>(path: string, fallback: T): Promise<T> {
+    try {
+      return await request<T>(path);
+    } catch {
+      return fallback;
+    }
+  }
+
+  return {
+    request,
+    listWorkflows(opts) {
+      const params = new URLSearchParams();
+      if (opts?.includeDetails !== false) params.set("includeDetails", "1");
+      params.set("limit", String(opts?.limit ?? 50));
+      return request<BatchedWorkflowsResponse>(`/api/workflows?${params.toString()}`);
+    },
+    getWorkflow(runId) {
+      return request<BatchedWorkflowDetailEntry>(`/api/workflows/${encodeURIComponent(runId)}`);
+    },
+    getWorkflowArtifactDetail(runId, artifactId) {
+      return request<WorkflowArtifactDetail>(
+        `/api/workflows/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`,
+      );
+    },
+    updateWorkflowMetadata(runId, patch) {
+      return request<{ ok: boolean }>(`/api/workflows/${encodeURIComponent(runId)}/metadata`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+    },
+    reorderWorkflows(runIds) {
+      return request<{ ok: boolean; summaries?: WorkflowRunSummaryMeta[] }>("/api/workflows/reorder", {
+        method: "POST",
+        body: JSON.stringify({ runIds }),
+      });
+    },
+    listWorkflowHub(cwd) {
+      const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+      return request<{ workflows: SavedWorkflowHubItem[] }>(`/api/workflows/hub${qs}`);
+    },
+    saveWorkflowTemplate(input) {
+      return request<{ workflow: SavedWorkflowHubItem; workflows: SavedWorkflowHubItem[] }>(
+        "/api/workflows/hub",
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+      );
+    },
+    deleteWorkflowTemplate(scope, name, cwd) {
+      const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+      return request<{ ok: boolean; workflows: SavedWorkflowHubItem[] }>(
+        `/api/workflows/hub/${encodeURIComponent(scope)}/${encodeURIComponent(name)}${qs}`,
+        { method: "DELETE" },
+      );
+    },
+    saveRunAsTemplate(runId, input) {
+      return request<{ workflow: SavedWorkflowHubItem; workflows: SavedWorkflowHubItem[] }>(
+        `/api/workflows/${encodeURIComponent(runId)}/save-template`,
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+      );
+    },
+    prepareWorkflow(input) {
+      return request("/api/workflows/prepare", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    launchWorkflow(input) {
+      return request<{ runId: string }>("/api/workflows/launch", {
+        method: "POST",
+        body: JSON.stringify({ ...input, confirmed: true }),
+      });
+    },
+    approvePendingWorkflow(approvalId, input) {
+      return request<{ runId?: string; ok?: boolean }>(
+        `/api/workflows/pending-approvals/${encodeURIComponent(approvalId)}/approve`,
+        {
+          method: "POST",
+          body: JSON.stringify(input),
+        },
+      );
+    },
+    rejectPendingWorkflow(approvalId, reason) {
+      return request<{ ok?: boolean }>(
+        `/api/workflows/pending-approvals/${encodeURIComponent(approvalId)}/reject`,
+        {
+          method: "POST",
+          body: JSON.stringify({ reason }),
+        },
+      );
+    },
+    stopWorkflow(runId) {
+      return request<{ stopped?: boolean }>(`/api/workflows/${encodeURIComponent(runId)}/stop`, {
+        method: "POST",
+      });
+    },
+    resumeWorkflow(runId) {
+      return request<{ ok?: boolean; runId?: string; resumed?: boolean }>(
+        `/api/workflows/${encodeURIComponent(runId)}/resume`,
+        {
+          method: "POST",
+        },
+      );
+    },
+    updateWorkflowSettings(runId, next) {
+      return request<{ ok?: boolean }>(`/api/workflows/${encodeURIComponent(runId)}/settings`, {
+        method: "PATCH",
+        body: JSON.stringify(next),
+      });
+    },
+    deleteWorkflow(runId) {
+      return request<{ ok?: boolean }>(`/api/workflows/${encodeURIComponent(runId)}`, {
+        method: "DELETE",
+      });
+    },
+    amendWorkflow(runId, scriptText) {
+      return request<{ ok?: boolean; runId?: string }>(
+        `/api/workflows/${encodeURIComponent(runId)}/amend`,
+        {
+          method: "POST",
+          body: JSON.stringify({ scriptText }),
+        },
+      );
+    },
+    fillWorkflowHole(runId, siteId, body) {
+      return request<{ ok?: boolean }>(
+        `/api/workflows/${encodeURIComponent(runId)}/holes/${encodeURIComponent(siteId)}/fill`,
+        {
+          method: "POST",
+          body: JSON.stringify({ body }),
+        },
+      );
+    },
+    sendWorkflowHoleDecision(runId, siteId, decision) {
+      return request<{ ok?: boolean }>(
+        `/api/workflows/${encodeURIComponent(runId)}/holes/${encodeURIComponent(siteId)}/decision`,
+        {
+          method: "POST",
+          body: JSON.stringify({ decision }),
+        },
+      );
+    },
+    switchWorkflowActorModel(runId, siteId, ordinal, target) {
+      return request(
+        `/api/workflows/${encodeURIComponent(runId)}/actors/${encodeURIComponent(siteId)}/${ordinal}/switch-model`,
+        {
+          method: "POST",
+          body: JSON.stringify({ target }),
+        },
+      );
+    },
+    loadWorkflowWorkspace(runId) {
+      return request<WorkflowRunWorkspaceResult>(
+        `/api/workflows/${encodeURIComponent(runId)}/workspace`,
+      );
+    },
+    loadWorkflowNodeResult(runId, siteId, ordinal) {
+      return request<WorkflowRunNodeResult>(
+        `/api/workflows/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(siteId)}/${ordinal}/result`,
+      );
+    },
+    listSkills(cwd) {
+      const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : "";
+      return request<{ skills: SkillCatalogItem[] }>(`/api/skills${qs}`);
+    },
+    listSessions() {
+      return request<{ sessions: SessionRecord[] }>("/api/sessions");
+    },
+    getSessionTranscript(sessionId, opts) {
+      const params = new URLSearchParams();
+      if (opts?.afterSeq !== undefined) params.set("afterSeq", String(opts.afterSeq));
+      params.set("limit", String(opts?.limit ?? 400));
+      return request<{ session: SessionRecord; entries: SessionTranscriptEntry[] }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/transcript?${params.toString()}`,
+      );
+    },
+    sendSessionTurn(sessionId, req) {
+      return request(`/api/sessions/${encodeURIComponent(sessionId)}/turn`, {
+        method: "POST",
+        body: JSON.stringify(req),
+      });
+    },
+    cancelSession(sessionId) {
+      return request(`/api/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+        method: "POST",
+      });
+    },
+    switchSessionModel(sessionId, target) {
+      return request(`/api/sessions/${encodeURIComponent(sessionId)}/switch-model`, {
+        method: "POST",
+        body: JSON.stringify({ target }),
+      });
+    },
+    sendMessage(toSessionId, body, scope = "global") {
+      return request("/api/messages", {
+        method: "POST",
+        body: JSON.stringify({
+          scope,
+          kind: "direct",
+          fromSessionId: "human:user",
+          toSessionId,
+          body,
+        }),
+      });
+    },
+    respondInteraction(interactionId, decision) {
+      return request(`/api/interactions/${encodeURIComponent(interactionId)}/respond`, {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      });
+    },
+    replyEscalation(qid, answer) {
+      return request(`/api/escalations/${encodeURIComponent(qid)}/reply`, {
+        method: "POST",
+        body: JSON.stringify({ answer }),
+      });
+    },
+    dismissEscalation(qid, opts) {
+      return request(`/api/escalations/${encodeURIComponent(qid)}/dismiss`, {
+        method: "POST",
+        body: JSON.stringify({
+          ...(opts?.reason ? { reason: opts.reason } : {}),
+          ...(opts?.runId ? { runId: opts.runId } : {}),
+        }),
+      });
+    },
+    listKanbanBoards() {
+      return request("/api/kanban/boards");
+    },
+    getKanbanCards(boardId) {
+      return request(`/api/kanban/boards/${encodeURIComponent(boardId)}`);
+    },
+    createKanbanBoard(name) {
+      return request("/api/kanban/boards", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+    },
+    createKanbanCard(boardId, input) {
+      return request(`/api/kanban/boards/${encodeURIComponent(boardId)}/cards`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    moveKanbanCard(cardId, column) {
+      return request(`/api/kanban/cards/${encodeURIComponent(cardId)}/move`, {
+        method: "POST",
+        body: JSON.stringify({ column }),
+      });
+    },
+    claimKanbanCard(cardId) {
+      return request(`/api/kanban/cards/${encodeURIComponent(cardId)}/claim`, {
+        method: "POST",
+        body: JSON.stringify({ workerSessionId: "human:user" }),
+      });
+    },
+    createTeamRun(goal) {
+      return request("/api/teamwork/runs", {
+        method: "POST",
+        body: JSON.stringify({ goal }),
+      });
+    },
+    advanceTeamRun(runId) {
+      return request(`/api/teamwork/runs/${encodeURIComponent(runId)}/advance`, {
+        method: "POST",
+      });
+    },
+    loopBackTeamRun(runId, targetStage) {
+      return request(`/api/teamwork/runs/${encodeURIComponent(runId)}/loop-back`, {
+        method: "POST",
+        body: JSON.stringify({ targetStage }),
+      });
+    },
+    saveProvider(profile) {
+      return request(`/api/providers/${encodeURIComponent(profile.id)}`, {
+        method: "PUT",
+        body: JSON.stringify(profile),
+      });
+    },
+    deleteProvider(id) {
+      return request(`/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" });
+    },
+    getModelCatalog(opts) {
+      const path = opts?.refresh ? "/api/models/catalog?refresh=1" : "/api/models/catalog";
+      return request<RuntimeModelCatalogResponse>(path);
+    },
+    saveHarness(profile) {
+      return request(`/api/harnesses/${encodeURIComponent(profile.id)}`, {
+        method: "PUT",
+        body: JSON.stringify(profile),
+      });
+    },
+    deleteHarness(id) {
+      return request(`/api/harnesses/${encodeURIComponent(id)}`, { method: "DELETE" });
+    },
+    async probeHarness(id) {
+      const res = await request<{ result: HarnessProbeResult }>(
+        `/api/harnesses/${encodeURIComponent(id)}/probe`,
+        { method: "POST" },
+      );
+      return res.result;
+    },
+    rescanMcp() {
+      return request<HostMcpImportPreview>("/api/mcp/import-preview");
+    },
+    saveHandoffPolicy(handoff) {
+      return request<{ handoff: HandoffPolicy }>("/api/settings/handoff", {
+        method: "PUT",
+        body: JSON.stringify({ handoff }),
+      });
+    },
+    async openNativeSession(nativeSessionId, harnessId, opts) {
+      if (harnessId.toLowerCase() === "antigravity" && nativeSessionId && typeof window !== "undefined") {
+        const sidecar = (
+          window as { sidecar?: { ui?: { toggleConversation?: (id: string) => void } } }
+        ).sidecar;
+        if (typeof sidecar?.ui?.toggleConversation === "function") {
+          sidecar.ui.toggleConversation(nativeSessionId);
+          return {
+            ok: true,
+            harnessId,
+            nativeSessionId,
+            method: "sidecar_ui",
+            label: "Open Antigravity conversation",
+            target: nativeSessionId,
+            supportsExactSession: true,
+          };
+        }
+      }
+      const targetSessionId = opts?.sessionId ?? nativeSessionId;
+      if (!targetSessionId) {
+        return { ok: false, harnessId, error: "Missing session ID" };
+      }
+      const tauriInvoke =
+        typeof window !== "undefined"
+          ? (
+              window as unknown as {
+                __TAURI__?: {
+                  core?: {
+                    invoke?: <T = unknown>(
+                      cmd: string,
+                      args?: Record<string, unknown>,
+                    ) => Promise<T>;
+                  };
+                };
+              }
+            ).__TAURI__?.core?.invoke
+          : undefined;
+      const clientCanOpenUri = typeof tauriInvoke === "function";
+      const token = getToken();
+      const res = await fetch(
+        `${getBaseUrl()}/api/sessions/${encodeURIComponent(targetSessionId)}/open-native`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ clientCanOpenUri }),
+        },
+      );
+      const rawText = await res.text();
+      let parsed: Partial<OpenNativeSessionResponse> = {};
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText) as Partial<OpenNativeSessionResponse>;
+        } catch {
+          parsed = { error: rawText };
+        }
+      }
+      let ok = Boolean(parsed.ok && res.ok);
+      let error = !res.ok && !parsed.error ? `HTTP ${res.status}` : parsed.error;
+
+      // Invoke OS protocol directly from the foreground Tauri window (ShellExecuteW, zero console flash).
+      if (ok && clientCanOpenUri && parsed.uri) {
+        try {
+          await tauriInvoke("open_external_uri", { uri: parsed.uri });
+        } catch (err) {
+          if (parsed.method !== "sidecar_bus") {
+            ok = false;
+            error = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      // Copy native session ID automatically when the target app's URI scheme lacks exact session routing.
+      let copiedSessionId = false;
+      if (
+        ok &&
+        !parsed.supportsExactSession &&
+        parsed.clipboardSessionId &&
+        typeof navigator !== "undefined" &&
+        typeof navigator.clipboard?.writeText === "function"
+      ) {
+        try {
+          await navigator.clipboard.writeText(parsed.clipboardSessionId);
+          copiedSessionId = true;
+        } catch {
+          // Clipboard access may be restricted in headless contexts.
+        }
+      }
+
+      return {
+        ...parsed,
+        ok,
+        ...(copiedSessionId ? { copiedSessionId: true } : {}),
+        ...(error ? { error } : {}),
+      };
+    },
+    async hydrateSnapshot() {
+      const [
+        workflows,
+        approvals,
+        hub,
+        boards,
+        teamwork,
+        sessions,
+        providers,
+        adapters,
+        harnesses,
+        handoff,
+        mcp,
+        interactions,
+        skills,
+      ] = await Promise.all([
+        safeJson<BatchedWorkflowsResponse>("/api/workflows?includeDetails=1&limit=50", { runs: [] }),
+        safeJson<{ approvals: Array<Record<string, unknown>> }>("/api/workflows/pending-approvals", {
+          approvals: [],
+        }),
+        safeJson<{ workflows: SavedWorkflowHubItem[] }>("/api/workflows/hub", { workflows: [] }),
+        safeJson<{ boards: KanbanBoard[] }>("/api/kanban/boards", { boards: [] }),
+        safeJson<{ runs: TeamRun[] }>("/api/teamwork/runs", { runs: [] }),
+        safeJson<{ sessions: SessionRecord[] }>("/api/sessions", { sessions: [] }),
+        safeJson<{ providers: ProviderProfile[] }>("/api/providers", { providers: [] }),
+        safeJson<{ adapters: AdapterCapabilities[] }>("/api/adapters", { adapters: [] }),
+        safeJson<{ harnesses: HarnessProfile[]; gatewayBaseUrl?: string }>("/api/harnesses", {
+          harnesses: [],
+        }),
+        safeJson<{ handoff: HandoffPolicy }>("/api/settings/handoff", {
+          handoff: {
+            mode: "ratio",
+            ratio: 0.72,
+          },
+        }),
+        safeJson<HostMcpImportPreview>("/api/mcp/import-preview", {
+          sourcesChecked: [],
+          servers: [],
+          warnings: [],
+        }),
+        safeJson<{ interactions: InteractionRequest[] }>("/api/interactions", { interactions: [] }),
+        safeJson<{ skills: SkillCatalogItem[] }>("/api/skills", { skills: [] }),
+      ]);
+      return {
+        workflows,
+        approvals,
+        hub,
+        boards,
+        teamwork,
+        sessions,
+        providers,
+        adapters,
+        harnesses,
+        handoff,
+        mcp,
+        interactions,
+        skills,
+      };
+    },
+  };
+}

@@ -1,0 +1,12 @@
+{
+  "name": "plexus",
+  "displayName": "Plexus",
+  "version": "0.1.1",
+  "description": "Multi-model agent orchestration for Antigravity: workflows (.dwf.ts), Kanban boards, and multi-role teams across native and configured external runtimes.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "使用动态工作流并行调研当前项目并汇总结论",
+    "创建一个带独立工作区的看板并拆分当前开发任务",
+    "查看已配置模型并发起多角色协作开发流程"
+  ]
+}

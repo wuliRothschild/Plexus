@@ -1,0 +1,121 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  KanbanService,
+  PlexusDaemon,
+  TeamworkService,
+  WorkflowRunService,
+  resolvePlexusPaths,
+} from "@plexus/core";
+import { runCli } from "../src/index.js";
+
+const tempDirs: string[] = [];
+const daemons: PlexusDaemon[] = [];
+
+afterEach(async () => {
+  while (daemons.length > 0) await daemons.pop()!.stop();
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe("@plexus/cli smoke suite", () => {
+  it("connects via lockfile/token and executes workflow, kanban, team, and message subcommands", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "plexus-cli-test-"));
+    tempDirs.push(dir);
+    const paths = resolvePlexusPaths({ env: { PLEXUS_HOME: dir } });
+    const daemon = new PlexusDaemon({ paths, port: 0, enableLock: true });
+    daemons.push(daemon);
+
+    const wf = new WorkflowRunService(daemon);
+    const kb = new KanbanService(daemon);
+    const team = new TeamworkService(daemon);
+    wf.registerRoutes(daemon);
+    kb.registerRoutes(daemon);
+    team.registerRoutes(daemon, { workflows: wf, kanban: kb });
+    await daemon.start();
+
+    const invoke = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli([...argv, "--home", dir], {
+        stdout: (l) => out.push(l),
+        stderr: (l) => err.push(l),
+      });
+      expect(code).toBe(0);
+      expect(err).toEqual([]);
+      return JSON.parse(out.join("\n")) as Record<string, unknown>;
+    };
+
+    const health = await invoke(["daemon", "status"]);
+    expect(health.ok).toBe(true);
+
+    const boardRes = await invoke(["kanban", "create-board", "--name", "CLI Sprint", "--cwd", dir]);
+    const boardId = (boardRes.board as { id: string }).id;
+    const cardRes = await invoke([
+      "kanban",
+      "create-card",
+      "--board",
+      boardId,
+      "--title",
+      "Ship CLI",
+    ]);
+    expect((cardRes.card as { title: string }).title).toBe("Ship CLI");
+
+    const teamRes = await invoke(["team", "create", "--title", "CLI Team", "--cwd", dir]);
+    expect((teamRes.run as { specProvider: string }).specProvider).toBe("none");
+    const teamRunId = (teamRes.run as { id: string }).id;
+    const assignRes = await invoke(["team", "assign", teamRunId, "--name", "Lead", "--role", "lead"]);
+    expect((assignRes.run as { roster: Array<{ name: string }> }).roster[0]!.name).toBe("Lead");
+
+    const harnessesRes = await invoke(["harnesses", "list"]);
+    expect(Array.isArray(harnessesRes.harnesses)).toBe(true);
+
+    const msgRes = await invoke([
+      "message",
+      "send",
+      "--scope",
+      `kanban:${boardId}`,
+      "--body",
+      "Ping @worker-1",
+    ]);
+    expect((msgRes.message as { mentions: string[] }).mentions).toEqual(["worker-1"]);
+
+    const upsertRes = await invoke([
+      "providers",
+      "upsert",
+      "--id",
+      "example-provider",
+      "--protocol",
+      "openai",
+      "--base-url",
+      "https://api.example.com/v1",
+      "--model",
+      "model-alpha",
+      "--api-key",
+      "sk-cli-synthetic",
+    ]);
+    expect((upsertRes.provider as { id: string }).id).toBe("example-provider");
+    expect((upsertRes.provider as { apiKey?: string }).apiKey).toBe("••••••••");
+
+    const listProvRes = await invoke(["providers", "list"]);
+    expect((listProvRes.providers as Array<{ id: string }>).map((p) => p.id)).toContain(
+      "example-provider",
+    );
+
+    const adaptersRes = await invoke(["adapters", "list"]);
+    expect(Array.isArray(adaptersRes.adapters)).toBe(true);
+
+    const removeRes = await invoke(["providers", "remove", "example-provider"]);
+    expect(removeRes.removed).toBe(true);
+
+    const pluginTarget = join(dir, "installed-plugin");
+    const plugRes = await invoke(["plugin", "install", "antigravity", "--target", pluginTarget]);
+    expect(plugRes.ok).toBe(true);
+    expect(plugRes.copiedSkills).toEqual([
+      "plexus-dynamic-workflow",
+      "plexus-kanban-swarm",
+      "plexus-teamwork",
+    ]);
+  });
+});

@@ -1,0 +1,396 @@
+import React, { useCallback, useMemo, useState } from "react";
+import { Activity, Cpu, ExternalLink, Folder, GripVertical, Square, Terminal } from "lucide-react";
+import type {
+  AgentMessage,
+  RuntimeModelCatalogEntry,
+  SessionRecord,
+  SessionTranscriptEntry,
+  SessionTurnRequest,
+  SkillCatalogItem,
+} from "@plexus/protocol";
+import { getMessages } from "../../i18n/messages.js";
+import { usePlexusStore } from "../../store/plexus-store.js";
+import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
+import { ModelSwitchModal } from "./ModelSwitchModal.js";
+import { SessionComposer } from "./SessionComposer.js";
+import { SessionTranscriptList } from "./SessionTranscriptList.js";
+import { formatSessionUsageCount, summarizeSessionUsage } from "./session-usage.js";
+
+export interface SessionInspectorViewProps {
+  sessions: SessionRecord[];
+  activeSessionId?: string;
+  sessionStreams: Record<string, string>;
+  transcripts?: Record<string, SessionTranscriptEntry[]>;
+  skills?: SkillCatalogItem[];
+  runtimeCatalog?: RuntimeModelCatalogEntry[];
+  availableModels?: string[];
+  catalogLoading?: boolean;
+  onRefreshCatalog?: () => Promise<void> | void;
+  messages?: AgentMessage[];
+  /** Hide outer heading & inner session rail when left sidebar already lists sessions. */
+  hideSessionRail?: boolean;
+  onSelectSession?: (sessionId: string) => void;
+  onOpenNativeSession?: (nativeSessionId: string, harnessId: string) => void;
+  onOpenSessionNative?: (session: SessionRecord) => Promise<void> | void;
+  onCancelSession?: (sessionId: string) => void;
+  onSendMessage?: (toSessionId: string, body: string) => void;
+  onSendTurn?: (sessionId: string, req: SessionTurnRequest) => Promise<void> | void;
+  onSwitchModel?: (sessionId: string, targetModel: string) => Promise<void> | void;
+}
+
+function effortSuffix(s: SessionRecord): string {
+  return s.modelTarget.thinking?.mode === "effort" && s.modelTarget.thinking.effort
+    ? `$${s.modelTarget.thinking.effort}`
+    : "";
+}
+
+function modelLabel(s: SessionRecord): string {
+  return `${s.harnessId}:${s.modelTarget.providerId}/${s.modelTarget.modelId}${effortSuffix(s)}`;
+}
+
+function compactModelLabel(s: SessionRecord): string {
+  const model = s.modelTarget.modelId;
+  const prov = s.modelTarget.providerId;
+  return `${s.harnessId} · ${prov}/${model}${effortSuffix(s)}`;
+}
+
+function cwdBasename(cwd: string): string {
+  const clean = cwd.replace(/[\\/]+$/, "");
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? cwd;
+}
+
+function supportsNativeOpen(
+  session: SessionRecord,
+  onOpenNativeSession?: (nativeSessionId: string, harnessId: string) => void,
+  onOpenSessionNative?: (session: SessionRecord) => Promise<void> | void,
+): boolean {
+  if (onOpenSessionNative) {
+    if (session.nativeSessionId?.trim()) return true;
+    const h = session.harnessId.toLowerCase();
+    return h === "zcode" || h === "antigravity" || h === "dsh" || h === "kimi-code";
+  }
+  return Boolean(session.nativeSessionId && onOpenNativeSession);
+}
+
+/**
+ * ZCode-faithful multi-harness Session Inspector displaying distinct actor roles,
+ * structured transcripts (thinking, merged tool cards, Markdown), whole-session
+ * header token telemetry popover, multimodal composer (`/skill`, images, files),
+ * and zero-garbage model switching.
+ */
+export function SessionInspectorView({
+  sessions,
+  activeSessionId,
+  sessionStreams,
+  transcripts = {},
+  skills = [],
+  runtimeCatalog,
+  availableModels = [],
+  catalogLoading = false,
+  onRefreshCatalog,
+  messages = [],
+  hideSessionRail = false,
+  onSelectSession,
+  onOpenNativeSession,
+  onOpenSessionNative,
+  onCancelSession,
+  onSendMessage,
+  onSendTurn,
+  onSwitchModel,
+}: SessionInspectorViewProps) {
+  const locale = usePlexusStore((s) => s.locale);
+  const msg = getMessages(locale).sessions;
+  const [switchModalOpen, setSwitchModalOpen] = useState(false);
+
+  const getSessionId = useCallback((s: SessionRecord) => s.sessionId, []);
+  const [orderedSessions, setOrderedSessionIds] = usePersistedOrder(
+    "sessions",
+    sessions,
+    getSessionId,
+  );
+  const railSortable = useSortableList({
+    scope: "sessions-rail",
+    ids: useMemo(() => orderedSessions.map((s) => s.sessionId), [orderedSessions]),
+    onReorder: (nextIds) => setOrderedSessionIds(nextIds),
+  });
+
+  const selected =
+    orderedSessions.find((s) => s.sessionId === activeSessionId) ?? orderedSessions[0];
+
+  const statusLabel = (st: SessionRecord["status"]) => {
+    if (st === "running") return msg.runningStatus;
+    if (st === "waiting") return msg.waitingStatus;
+    if (st === "completed") return msg.completedStatus;
+    if (st === "failed") return msg.failedStatus;
+    if (st === "cancelled") return msg.cancelledStatus;
+    return msg.idleStatus;
+  };
+
+  const sessionTranscript = selected ? transcripts[selected.sessionId] ?? [] : [];
+  const usageSummary = useMemo(
+    () => summarizeSessionUsage(sessionTranscript),
+    [sessionTranscript],
+  );
+  const fallbackStream = selected ? sessionStreams[selected.sessionId] ?? "" : "";
+  const scopedMessages = selected
+    ? messages.filter(
+        (m) =>
+          m.fromSessionId === selected.sessionId || m.toSessionId === selected.sessionId,
+      )
+    : [];
+
+  const handleOpenNativeClick = () => {
+    if (!selected) return;
+    if (onOpenSessionNative) {
+      void onOpenSessionNative(selected);
+      return;
+    }
+    if (selected.nativeSessionId && onOpenNativeSession) {
+      onOpenNativeSession(selected.nativeSessionId, selected.harnessId);
+    }
+  };
+
+  return (
+    <section
+      className={hideSessionRail ? "sc-root is-embedded plexus-view-enter" : "sc-root plexus-view-enter"}
+      aria-label={msg.title}
+    >
+      {!hideSessionRail ? (
+        <header className="plexus-view-header">
+          <div className="plexus-row-gap">
+            <Terminal size={16} />
+            <h2>{msg.title}</h2>
+            <span className="plexus-badge">{orderedSessions.length}</span>
+          </div>
+        </header>
+      ) : null}
+
+      {orderedSessions.length === 0 ? (
+        <div className="sc-empty-state">
+          <div className="plexus-panel sc-empty-card">
+            <Terminal size={18} style={{ color: "var(--plexus-muted)" }} />
+            <p className="plexus-mono-muted" style={{ margin: 0 }}>
+              {msg.emptyHint}
+            </p>
+          </div>
+        </div>
+      ) : (
+        <div className={`sc-shell ${hideSessionRail ? "is-rail-hidden" : ""}`}>
+          {!hideSessionRail ? (
+            <aside className="sc-session-rail" aria-label={msg.title}>
+              {orderedSessions.map((s) => {
+                const isSelected = selected?.sessionId === s.sessionId;
+                const title = s.role?.trim() || s.sessionId;
+                return (
+                  <button
+                    key={s.sessionId}
+                    type="button"
+                    className={`sc-session-item plexus-sortable-item ${isSelected ? "is-active" : ""}`}
+                    {...railSortable.getItemProps(s.sessionId)}
+                    onClick={() => onSelectSession?.(s.sessionId)}
+                  >
+                    <div className="plexus-row-between" style={{ gap: 6 }}>
+                      <span className="plexus-row-nowrap" style={{ gap: 4, flex: 1 }}>
+                        <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                        <strong
+                          className="plexus-row-title-ellipsis"
+                          style={{ fontSize: 12.5 }}
+                        >
+                          {title}
+                        </strong>
+                      </span>
+                      <span
+                        className="plexus-badge"
+                        data-status={s.status}
+                        style={{ flexShrink: 0 }}
+                      >
+                        {statusLabel(s.status)}
+                      </span>
+                    </div>
+                    <div className="plexus-row-between" style={{ gap: 6 }}>
+                      <span
+                        className="plexus-mono-muted plexus-row-title-ellipsis"
+                        style={{ fontSize: 11 }}
+                      >
+                        {modelLabel(s)}
+                      </span>
+                    </div>
+                    <span
+                      className="plexus-mono-muted plexus-row-title-ellipsis"
+                      style={{ fontSize: 10.5, minHeight: 15, lineHeight: "15px" }}
+                    >
+                      {s.parentSessionId ? s.parentSessionId.slice(0, 18) : "\u00A0"}
+                    </span>
+                  </button>
+                );
+              })}
+            </aside>
+          ) : null}
+
+          {selected ? (
+            <div className="sc-main">
+              <div className="sc-head">
+                <div className="sc-head-meta">
+                  <div className="plexus-row-gap" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <span
+                      className="plexus-status-dot"
+                      data-status={selected.status}
+                      data-running={selected.status === "running" ? "true" : "false"}
+                      aria-hidden="true"
+                    />
+                    <strong className="sc-head-title">
+                      {selected.role?.trim() || selected.sessionId}
+                    </strong>
+                    <span className="plexus-chip" title={modelLabel(selected)}>
+                      {compactModelLabel(selected)}
+                    </span>
+                    <span className="plexus-badge" data-status={selected.status}>
+                      {statusLabel(selected.status)}
+                    </span>
+                    {usageSummary && usageSummary.totalTokens > 0 ? (
+                      <div
+                        className="sc-usage-summary"
+                        tabIndex={0}
+                        data-testid="session-usage-pill"
+                        title={`${msg.usageInput}: ${usageSummary.inputTokens.toLocaleString()} · ${msg.usageOutput}: ${usageSummary.outputTokens.toLocaleString()}${usageSummary.cachedReadTokens > 0 ? ` · ${msg.usageCached}: ${usageSummary.cachedReadTokens.toLocaleString()}` : ""} · ${msg.usageTotal}: ${usageSummary.totalTokens.toLocaleString()}`}
+                      >
+                        <Activity size={11} aria-hidden="true" />
+                        <span className="sc-usage-total">
+                          {formatSessionUsageCount(usageSummary.totalTokens)}
+                        </span>
+                        <span className="sc-usage-unit">tok</span>
+                        <div className="sc-usage-popover" role="tooltip">
+                          <div className="sc-usage-popover-title">
+                            {locale === "zh-CN"
+                              ? `会话总用量（${usageSummary.turnCount} 轮）`
+                              : `Session usage (${usageSummary.turnCount} turns)`}
+                          </div>
+                          <div className="sc-usage-popover-row">
+                            <span>{msg.usageInput}</span>
+                            <strong>{usageSummary.inputTokens.toLocaleString()}</strong>
+                          </div>
+                          <div className="sc-usage-popover-row">
+                            <span>{msg.usageOutput}</span>
+                            <strong>{usageSummary.outputTokens.toLocaleString()}</strong>
+                          </div>
+                          {usageSummary.cachedReadTokens > 0 ? (
+                            <div className="sc-usage-popover-row">
+                              <span>{msg.usageCached}</span>
+                              <strong>{usageSummary.cachedReadTokens.toLocaleString()}</strong>
+                            </div>
+                          ) : null}
+                          {usageSummary.thoughtTokens > 0 ? (
+                            <div className="sc-usage-popover-row">
+                              <span>{locale === "zh-CN" ? "思考" : "Thought"}</span>
+                              <strong>{usageSummary.thoughtTokens.toLocaleString()}</strong>
+                            </div>
+                          ) : null}
+                          <div className="sc-usage-popover-row is-total">
+                            <span>{msg.usageTotal}</span>
+                            <strong>{usageSummary.totalTokens.toLocaleString()}</strong>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="sc-head-sub">
+                    <span className="sc-head-cwd" title={selected.cwd}>
+                      <Folder size={11} />
+                      <span>{cwdBasename(selected.cwd)}</span>
+                    </span>
+                    <span className="sc-head-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <code className="plexus-mono-muted" title={selected.sessionId}>
+                      {selected.sessionId}
+                    </code>
+                  </div>
+                </div>
+
+                <div className="plexus-row-gap" style={{ gap: 6, flexShrink: 0 }}>
+                  {onSwitchModel ? (
+                    <button
+                      type="button"
+                      className="plexus-btn-xs"
+                      onClick={() => setSwitchModalOpen(true)}
+                    >
+                      <Cpu size={11} />
+                      <span>{msg.switchModelBtn}</span>
+                    </button>
+                  ) : null}
+                  {supportsNativeOpen(selected, onOpenNativeSession, onOpenSessionNative) ? (
+                    <button
+                      type="button"
+                      className="plexus-btn-xs"
+                      onClick={handleOpenNativeClick}
+                    >
+                      <ExternalLink size={11} />
+                      <span>{msg.openNativeBtn}</span>
+                    </button>
+                  ) : null}
+                  {selected.status === "running" && onCancelSession ? (
+                    <button
+                      type="button"
+                      className="plexus-btn-danger-xs"
+                      onClick={() => onCancelSession(selected.sessionId)}
+                    >
+                      <Square size={10} />
+                      <span>{msg.cancelBtn}</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              <SessionTranscriptList
+                entries={sessionTranscript}
+                fallbackStreamText={fallbackStream}
+                isRunning={selected.status === "running"}
+              />
+
+              {scopedMessages.length > 0 ? (
+                <div className="sc-peer-bar">
+                  <span className="plexus-section-label">
+                    {msg.peerMessages} ({scopedMessages.length})
+                  </span>
+                </div>
+              ) : null}
+
+              <SessionComposer
+                isRunning={selected.status === "running"}
+                skills={skills}
+                onCancel={
+                  selected.status === "running" && onCancelSession
+                    ? () => onCancelSession(selected.sessionId)
+                    : undefined
+                }
+                onSend={async (req) => {
+                  if (onSendTurn) {
+                    await onSendTurn(selected.sessionId, req);
+                  } else if (onSendMessage && req.prompt.trim()) {
+                    onSendMessage(selected.sessionId, req.prompt.trim());
+                  }
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {selected && onSwitchModel ? (
+        <ModelSwitchModal
+          open={switchModalOpen}
+          subjectLabel={selected.role?.trim() || selected.sessionId}
+          currentModel={modelLabel(selected)}
+          runtimeCatalog={runtimeCatalog}
+          availableModels={availableModels}
+          catalogLoading={catalogLoading}
+          onRefreshCatalog={onRefreshCatalog}
+          isRunning={selected.status === "running"}
+          onConfirm={(target) => onSwitchModel(selected.sessionId, target)}
+          onClose={() => setSwitchModalOpen(false)}
+        />
+      ) : null}
+    </section>
+  );
+}

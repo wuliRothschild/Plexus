@@ -1,0 +1,328 @@
+export type DaemonHttpRoute = [method: string, path: string, payload?: unknown];
+
+const enc = (val?: string): string => (val ? encodeURIComponent(val) : "");
+
+function buildQuery(params: Record<string, string | number | undefined>): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") {
+      parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+    }
+  }
+  return parts.length > 0 ? `?${parts.join("&")}` : "";
+}
+
+export function routeWorkflowAction(input: {
+  action: "prepare" | "launch" | "status" | "list" | "resume" | "amend" | "fill_hole" | "stop" | "delete" | "hub";
+  runId?: string;
+  cwd?: string;
+  holeSiteId?: string;
+  body?: string;
+  subagentModel?: string;
+  parentSessionId?: string;
+  fallbackModels?: string[];
+  permissionPolicy?: "ask" | "auto-edit" | "full-auto" | "read-only";
+  requestApproval?: boolean;
+  args?: Record<string, unknown>;
+}): DaemonHttpRoute {
+  const id = enc(input.runId);
+  const map: Record<string, DaemonHttpRoute> = {
+    prepare: ["POST", "/api/workflows/prepare", input],
+    launch: ["POST", "/api/workflows/launch", input],
+    list: ["GET", "/api/workflows"],
+    status: ["GET", `/api/workflows/${id}`],
+    resume: ["POST", `/api/workflows/${id}/resume`, input],
+    amend: ["POST", `/api/workflows/${id}/amend`, input],
+    fill_hole: ["POST", `/api/workflows/${id}/holes/${enc(input.holeSiteId)}/fill`, { body: input.body }],
+    stop: ["POST", `/api/workflows/${id}/stop`, {}],
+    delete: ["DELETE", `/api/workflows/${id}`],
+    hub: ["GET", `/api/workflows/hub?cwd=${enc(input.cwd)}`],
+  };
+  return map[input.action]!;
+}
+
+export function parseCardModelTarget(rawModel?: string): {
+  harnessId: string;
+  providerId: string;
+  modelId: string;
+} | undefined {
+  const trimmed = rawModel?.trim();
+  if (!trimmed) return undefined;
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx === -1) {
+    return { harnessId: "default", providerId: "default", modelId: trimmed };
+  }
+  const head = trimmed.slice(0, slashIdx);
+  const modelId = trimmed.slice(slashIdx + 1);
+  if (head.includes(":")) {
+    const [harnessId, providerId] = head.split(":", 2);
+    return { harnessId: harnessId || "default", providerId: providerId || harnessId || "default", modelId };
+  }
+  return { harnessId: head, providerId: head, modelId };
+}
+
+export function routeKanbanAction(input: {
+  action: "create_board" | "get_board" | "list_boards" | "create_card" | "move_card" | "claim_card" | "release_lease" | "reclaim" | "mention";
+  boardId?: string;
+  cardId?: string;
+  name?: string;
+  cwd?: string;
+  title?: string;
+  description?: string;
+  column?: string;
+  workerSessionId?: string;
+  leaseToken?: string;
+  fromSessionId?: string;
+  message?: string;
+  workspaceMode?: "inherit" | "share" | "branch";
+  dependsOn?: string[];
+  acceptanceCriteria?: string[];
+  model?: string;
+}): DaemonHttpRoute {
+  const b = enc(input.boardId);
+  const c = enc(input.cardId);
+  const target = parseCardModelTarget(input.model);
+  const cardPayload = {
+    title: input.title ?? "Untitled Task",
+    ...(input.description !== undefined ? { description: input.description } : {}),
+    ...(input.column ? { column: input.column } : {}),
+    ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
+    ...(input.dependsOn ? { dependsOn: input.dependsOn } : {}),
+    ...(input.acceptanceCriteria ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
+    ...(target ? { target } : {}),
+  };
+  const map: Record<string, DaemonHttpRoute> = {
+    list_boards: ["GET", "/api/kanban/boards"],
+    create_board: ["POST", "/api/kanban/boards", { name: input.name, cwd: input.cwd }],
+    get_board: ["GET", `/api/kanban/boards/${b}`],
+    create_card: ["POST", `/api/kanban/boards/${b}/cards`, cardPayload],
+    move_card: ["POST", `/api/kanban/cards/${c}/move`, { column: input.column }],
+    claim_card: ["POST", `/api/kanban/cards/${c}/claim`, { workerSessionId: input.workerSessionId }],
+    release_lease: ["POST", `/api/kanban/cards/${c}/release`, { leaseToken: input.leaseToken, targetColumn: input.column }],
+    reclaim: ["POST", `/api/kanban/boards/${b}/reclaim`, {}],
+    mention: ["POST", `/api/kanban/boards/${b}/mention`, { fromSessionId: input.fromSessionId, message: input.message, cardId: input.cardId }],
+  };
+  return map[input.action]!;
+}
+
+export function routeTeamAction(input: {
+  action:
+    | "create_run"
+    | "get_run"
+    | "list_runs"
+    | "assign_role"
+    | "record_gate"
+    | "advance_stage"
+    | "loop_back"
+    | "request_gate_approval"
+    | "delegate_kanban";
+  teamRunId?: string;
+  gateId?: string;
+  passed?: boolean;
+  evidence?: string;
+  name?: string;
+  role?: string;
+  stages?: Array<{
+    id: string;
+    label?: string;
+    description?: string;
+    mode?: "manual" | "workflow" | "kanban" | "hybrid";
+    roles?: string[];
+    validateSpec?: boolean;
+    loopBackTo?: string[];
+    requiresHumanApproval?: boolean;
+  }>;
+  initialStage?: string;
+  targetStage?: string;
+  reason?: string;
+  prompt?: string;
+  requesterSessionId?: string;
+  parentSessionId?: string;
+}): DaemonHttpRoute {
+  const t = enc(input.teamRunId);
+  const map: Record<string, DaemonHttpRoute> = {
+    list_runs: ["GET", "/api/teamwork/runs"],
+    create_run: ["POST", "/api/teamwork/runs", input],
+    get_run: ["GET", `/api/teamwork/runs/${t}`],
+    assign_role: ["POST", `/api/teamwork/runs/${t}/roles`, { id: input.name, name: input.name, role: input.role }],
+    record_gate: ["POST", `/api/teamwork/runs/${t}/gates`, { gateId: input.gateId, passed: input.passed ?? true, evidence: input.evidence }],
+    advance_stage: ["POST", `/api/teamwork/runs/${t}/advance`, {}],
+    loop_back: ["POST", `/api/teamwork/runs/${t}/loop-back`, { targetStage: input.targetStage, reason: input.reason }],
+    request_gate_approval: [
+      "POST",
+      `/api/teamwork/runs/${t}/gates/request-approval`,
+      {
+        gateId: input.gateId,
+        prompt: input.prompt,
+        requesterSessionId: input.requesterSessionId,
+        parentSessionId: input.parentSessionId,
+      },
+    ],
+    delegate_kanban: ["POST", `/api/teamwork/runs/${t}/delegate/kanban`, { name: input.name ?? "Team Board" }],
+  };
+  return map[input.action]!;
+}
+
+export function routeMessageAction(
+  input: {
+    action:
+      | "send"
+      | "list"
+      | "wait"
+      | "read"
+      | "escalate"
+      | "reply"
+      | "list_escalations"
+      | "list_interactions"
+      | "respond_interaction"
+      | "escalate_interaction";
+    scope?: string;
+    kind?: string;
+    fromSessionId?: string;
+    toSessionId?: string;
+    body?: string;
+    qid?: string;
+    question?: string;
+    answer?: string;
+    target?: string;
+    afterSeq?: number;
+    timeoutMs?: number;
+    maxBytes?: number;
+    limit?: number;
+    interactionId?: string;
+    optionId?: string;
+    value?: string;
+    reason?: string;
+    outcome?: "selected" | "answered" | "cancelled";
+    status?: string;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonHttpRoute {
+  const scope = input.scope ?? env.PLEXUS_SCOPE ?? "global";
+  const fromSessionId = input.fromSessionId ?? env.PLEXUS_SESSION_ID ?? "agent";
+
+  switch (input.action) {
+    case "send":
+      return ["POST", "/api/messages", { ...input, scope, fromSessionId }];
+    case "list":
+      return ["GET", `/api/messages${buildQuery({ scope: input.scope, limit: input.limit })}`];
+    case "wait":
+      return [
+        "POST",
+        "/api/messages/wait",
+        {
+          scope,
+          ...(input.target ? { target: input.target } : {}),
+          ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+          ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "read":
+      return [
+        "GET",
+        `/api/messages/read${buildQuery({
+          scope: input.scope ?? env.PLEXUS_SCOPE,
+          afterSeq: input.afterSeq,
+          maxBytes: input.maxBytes,
+          limit: input.limit,
+        })}`,
+      ];
+    case "escalate":
+      return [
+        "POST",
+        "/api/escalations",
+        {
+          scope,
+          actorId: fromSessionId,
+          parentSessionId: env.PLEXUS_PARENT_SESSION_ID,
+          question: input.question ?? input.body ?? "",
+        },
+      ];
+    case "reply":
+      return ["POST", `/api/escalations/${enc(input.qid)}/reply`, { answer: input.answer ?? input.body ?? "", responderId: fromSessionId }];
+    case "list_escalations":
+      return ["GET", `/api/escalations${buildQuery({ scope: input.scope })}`];
+    case "list_interactions":
+      return [
+        "GET",
+        `/api/interactions${buildQuery({ scope: input.scope, status: input.status, limit: input.limit })}`,
+      ];
+    case "respond_interaction":
+      return [
+        "POST",
+        `/api/interactions/${enc(input.interactionId ?? input.qid)}/respond`,
+        {
+          decision: {
+            outcome: input.outcome ?? (input.optionId || input.value ? "selected" : "answered"),
+            ...(input.optionId ? { optionId: input.optionId } : {}),
+            ...(input.value ? { value: input.value } : {}),
+            ...(input.reason ? { reason: input.reason } : {}),
+            ...(input.answer ?? input.body ? { text: input.answer ?? input.body } : {}),
+          },
+          responderId: fromSessionId,
+        },
+      ];
+    case "escalate_interaction":
+      return [
+        "POST",
+        `/api/interactions/${enc(input.interactionId ?? input.qid)}/escalate`,
+        { ...(input.reason ? { reason: input.reason } : {}) },
+      ];
+  }
+}
+
+export function routeSessionAction(
+  input: {
+    action: "list" | "list_jobs" | "claim_job" | "complete_job" | "wake";
+    scopeId?: string;
+    harnessId?: string;
+    jobId?: string;
+    workerSessionId?: string;
+    text?: string;
+    error?: string;
+    sessionId?: string;
+    prompt?: string;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonHttpRoute {
+  switch (input.action) {
+    case "list":
+      return ["GET", `/api/sessions?scopeId=${enc(input.scopeId)}`];
+    case "list_jobs":
+      return ["GET", `/api/workers/jobs?harnessId=${enc(input.harnessId)}`];
+    case "claim_job":
+      return [
+        "POST",
+        `/api/workers/jobs/${enc(input.jobId)}/claim`,
+        { workerSessionId: input.workerSessionId ?? env.PLEXUS_SESSION_ID },
+      ];
+    case "complete_job":
+      return [
+        "POST",
+        `/api/workers/jobs/${enc(input.jobId)}/complete`,
+        { text: input.text, error: input.error },
+      ];
+    case "wake":
+      return [
+        "POST",
+        `/api/sessions/${enc(input.sessionId)}/wake`,
+        { prompt: input.prompt ?? input.text ?? "" },
+      ];
+  }
+}
+
+export function routeProvidersAction(input: {
+  action: "list" | "adapters" | "harnesses" | "mcp_preview";
+}): DaemonHttpRoute {
+  switch (input.action) {
+    case "adapters":
+      return ["GET", "/api/adapters"];
+    case "harnesses":
+      return ["GET", "/api/harnesses"];
+    case "mcp_preview":
+      return ["GET", "/api/mcp/import-preview"];
+    default:
+      return ["GET", "/api/providers"];
+  }
+}

@@ -1,0 +1,195 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { createPlexusMcpServer } from "../src/index.js";
+
+const servers: Array<ReturnType<typeof createServer>> = [];
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const s = servers.pop()!;
+    await new Promise<void>((r) => s.close(() => r()));
+  }
+});
+
+describe("@plexus/mcp thin MCP server contract", () => {
+  it("stays strictly <= 300 lines with exact 7 tools, SEP-1865 UI resources, and forwards cleanly to Daemon", async () => {
+    const srcPath = join(dirname(fileURLToPath(import.meta.url)), "../src/index.ts");
+    const lines = readFileSync(srcPath, "utf8").split(/\r?\n/);
+    expect(lines.length).toBeLessThanOrEqual(300);
+
+    const seenRequests: Array<{ method?: string; url?: string; auth?: string; body: string }> = [];
+    const daemonMock = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        seenRequests.push({
+          method: req.method,
+          url: req.url,
+          auth: req.headers.authorization,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, forwarded: req.url }));
+      });
+    });
+    servers.push(daemonMock);
+    await new Promise<void>((r) => daemonMock.listen(0, "127.0.0.1", () => r()));
+    const { port } = daemonMock.address() as AddressInfo;
+
+    const mcpServer = createPlexusMcpServer(async () => ({
+      url: `http://127.0.0.1:${port}`,
+      token: "mcp-test-token",
+    }));
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "plexus-test-client", version: "1.0.0" });
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+    const listedTools = await client.listTools();
+    const names = listedTools.tools.map((t) => t.name).sort();
+    expect(names).toEqual([
+      "plexus_artifact",
+      "plexus_kanban",
+      "plexus_message",
+      "plexus_providers",
+      "plexus_session",
+      "plexus_team",
+      "plexus_workflow",
+    ]);
+
+    const wfTool = listedTools.tools.find((t) => t.name === "plexus_workflow")!;
+    expect((wfTool._meta as { ui?: { resourceUri?: string } })?.ui?.resourceUri).toBe(
+      "ui://plexus/workflow-card",
+    );
+
+    const listedResources = await client.listResources();
+    expect(listedResources.resources.map((r) => r.uri).sort()).toEqual([
+      "ui://plexus/kanban-card",
+      "ui://plexus/team-card",
+      "ui://plexus/workflow-card",
+    ]);
+
+    const cardRes = await client.readResource({ uri: "ui://plexus/workflow-card" });
+    expect(cardRes.contents[0]!.mimeType).toBe("text/html;profile=mcp-app");
+    expect(
+      (cardRes.contents[0]!._meta as { ui?: { csp?: { connectDomains?: string[] } } })?.ui?.csp
+        ?.connectDomains,
+    ).toEqual(["http://127.0.0.1:*", "ws://127.0.0.1:*"]);
+
+    const callRes = await client.callTool({
+      name: "plexus_kanban",
+      arguments: { action: "list_boards" },
+    });
+    expect(callRes.isError).toBeFalsy();
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]!.url).toBe("/api/kanban/boards");
+    expect(seenRequests[0]!.auth).toBe("Bearer mcp-test-token");
+
+    const provList = await client.callTool({
+      name: "plexus_providers",
+      arguments: { action: "list" },
+    });
+    expect(provList.isError).toBeFalsy();
+    const provAdapters = await client.callTool({
+      name: "plexus_providers",
+      arguments: { action: "adapters" },
+    });
+    expect(provAdapters.isError).toBeFalsy();
+    expect(seenRequests.slice(1).map((r) => `${r.method} ${r.url}`)).toEqual([
+      "GET /api/providers",
+      "GET /api/adapters",
+    ]);
+
+    const waitRes = await client.callTool({
+      name: "plexus_message",
+      arguments: { action: "wait", scope: "run:1", target: "lead", timeoutMs: 30_000 },
+    });
+    expect(waitRes.isError).toBeFalsy();
+
+    const readRes = await client.callTool({
+      name: "plexus_message",
+      arguments: { action: "read", scope: "run:1", afterSeq: 4, maxBytes: 30_000 },
+    });
+    expect(readRes.isError).toBeFalsy();
+
+    const respondRes = await client.callTool({
+      name: "plexus_message",
+      arguments: {
+        action: "respond_interaction",
+        interactionId: "int-1",
+        optionId: "allow-once",
+        value: "allow",
+        outcome: "selected",
+        reason: "ok",
+      },
+    });
+    expect(respondRes.isError).toBeFalsy();
+
+    const wakeRes = await client.callTool({
+      name: "plexus_session",
+      arguments: { action: "wake", sessionId: "lead-1", prompt: "Resume child task" },
+    });
+    expect(wakeRes.isError).toBeFalsy();
+
+    expect(seenRequests.slice(3).map((r) => `${r.method} ${r.url}`)).toEqual([
+      "POST /api/messages/wait",
+      "GET /api/messages/read?scope=run%3A1&afterSeq=4&maxBytes=30000",
+      "POST /api/interactions/int-1/respond",
+      "POST /api/sessions/lead-1/wake",
+    ]);
+
+    const provHarnesses = await client.callTool({
+      name: "plexus_providers",
+      arguments: { action: "harnesses" },
+    });
+    expect(provHarnesses.isError).toBeFalsy();
+    const provMcpPreview = await client.callTool({
+      name: "plexus_providers",
+      arguments: { action: "mcp_preview" },
+    });
+    expect(provMcpPreview.isError).toBeFalsy();
+
+    const createCardRes = await client.callTool({
+      name: "plexus_kanban",
+      arguments: {
+        action: "create_card",
+        boardId: "b1",
+        title: "Worktree Task",
+        workspaceMode: "share",
+        dependsOn: ["c0"],
+        acceptanceCriteria: ["unit tests pass"],
+        model: "kimi-code/k3-256k",
+      },
+    });
+    expect(createCardRes.isError).toBeFalsy();
+    const cardReq = seenRequests.at(-1)!;
+    expect(cardReq.url).toBe("/api/kanban/boards/b1/cards");
+    expect(JSON.parse(cardReq.body)).toMatchObject({
+      title: "Worktree Task",
+      workspaceMode: "share",
+      dependsOn: ["c0"],
+      acceptanceCriteria: ["unit tests pass"],
+      target: { harnessId: "kimi-code", providerId: "kimi-code", modelId: "k3-256k" },
+    });
+
+    const wfPrep = await client.callTool({
+      name: "plexus_workflow",
+      arguments: {
+        action: "prepare",
+        cwd: ".",
+        scriptText: "return 1;",
+        subagentModel: "dsh/deepseek-flash",
+      },
+    });
+    expect(wfPrep.isError).toBeFalsy();
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      subagentModel: "dsh/deepseek-flash",
+    });
+  });
+});

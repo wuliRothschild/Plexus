@@ -1,0 +1,1456 @@
+export type Locale = "zh-CN" | "en";
+
+export function readInitialLocale(): Locale {
+  if (typeof window !== "undefined") {
+    try {
+      const saved = window.localStorage.getItem("plexus.locale");
+      if (saved === "en" || saved === "zh-CN") return saved;
+    } catch {
+      // Ignore storage access restriction.
+    }
+  }
+  return "zh-CN";
+}
+
+export function persistLocale(locale: Locale): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem("plexus.locale", locale);
+  } catch {
+    // Ignore storage access restriction.
+  }
+}
+
+export interface PlexusMessages {
+  app: {
+    brand: string;
+    liveBus: string;
+    connecting: string;
+    seqLabel: string;
+    tokenPlaceholder: string;
+    connectBtn: string;
+    refreshBtn: string;
+    newWorkflowBtn: string;
+    statusRunning: string;
+    statusTokens: string;
+    statusProviders: string;
+    statusAdapters: string;
+    toggleSidebar: string;
+    toggleRightPane: string;
+    navBack: string;
+    navForward: string;
+    splitPaneTitle: string;
+    recentRuns: string;
+    collapse: string;
+    expand: string;
+    settings: string;
+    expandPaneWidth: string;
+    restorePaneWidth: string;
+    splitterTooltip: string;
+    projectAll: string;
+    filterByProject: string;
+    searchRunsPlaceholder: string;
+    moveUp: string;
+    moveDown: string;
+    groupAssign: string;
+    ungrouped: string;
+    groupPlaceholder: string;
+    justNow: string;
+    minutesAgo: string;
+    hoursAgo: string;
+    daysAgo: string;
+    switchModelTitle: string;
+    switchModelTargetLabel: string;
+    switchModelRuntimeLabel: string;
+    switchModelModelLabel: string;
+    switchModelEffortLabel: string;
+    switchModelEffortDefault: string;
+    switchModelRefresh: string;
+    switchModelNoModels: string;
+    switchModelUnavailable: string;
+    switchModelDefaultBadge: string;
+    switchModelDefaultRuntime: string;
+    switchModelCurrentPrefix: string;
+    switchModelPreviewLabel: string;
+    switchModelRunningWarning: string;
+    switchModelConfirm: string;
+    switchModelConfirmIdle: string;
+    saveTemplateTitle: string;
+    templateNameLabel: string;
+    templateScopeProject: string;
+    templateScopeGlobal: string;
+    templateDescLabel: string;
+    templateOverwriteLabel: string;
+    saveTemplateBtn: string;
+    tabs: {
+      workflow: string;
+      inbox: string;
+      kanban: string;
+      teamwork: string;
+      sessions: string;
+      providers: string;
+      settings: string;
+    };
+  };
+  workflow: {
+    statusLabel: Record<"pending" | "running" | "completed" | "errored" | "stopped", string>;
+    defaultTitle: string;
+    phasesUnit: string;
+    holesUnit: string;
+    subagentsUnit: string;
+    stepsUnit: string;
+    moreActorsPrefix: string;
+    moreActorsSuffix: string;
+    configBtn: string;
+    pauseBtn: string;
+    resumeBtn: string;
+    pauseDisabledHint: string;
+    resumeDisabledHint: string;
+    resumeFromErrorHint: string;
+    amendBtn: string;
+    deleteBtn: string;
+    confirmDeleteBtn: string;
+    stopAndDeleteBtn: string;
+    cancelDeleteBtn: string;
+    expandPaneBtn: string;
+    tabProgress: string;
+    tabTranscript: string;
+    tabWorkspace: string;
+    readsUnit: string;
+    script: {
+      eyebrow: string;
+      notStartedTitle: string;
+      notStartedBody: string;
+      phasesCount: string;
+      phasesCountOne: string;
+      stepsCount: string;
+      stepsCountOne: string;
+      verbRead: string;
+      verbSearched: string;
+      verbRan: string;
+      verbRunning: string;
+      verbStep: string;
+      searchIn: string;
+      startedAgo: string;
+      now: string;
+      exitCodePrefix: string;
+      timedOut: string;
+      failedStatus: string;
+      replayed: string;
+      replayedHint: string;
+      resultFiles: string;
+      resultMatches: string;
+      resultLines: string;
+      resultEmpty: string;
+      resultLoading: string;
+      resultLoadFailed: string;
+      resultTruncated: string;
+      resultMore: string;
+      resultNoOutput: string;
+      stderrLabel: string;
+      argsTruncated: string;
+      listTruncated: string;
+      unavailable: string;
+      loadFailed: string;
+      copyBtn: string;
+      copiedBtn: string;
+      openAtPhase: string;
+    };
+    maxConcurrency: string;
+    adjustedFrom: string;
+    subagentPrefix: string;
+    workingSubagents: string;
+    artifactsUnit: string;
+    tasksUnit: string;
+    turnLabel: string;
+    sessionBtn: string;
+    holeHoverPrefix: string;
+    holeHoverSuffix: string;
+    openHoleTitle: string;
+    fillHoleBtn: string;
+    fillHolePlaceholder: string;
+    holeDecisionLabel: string;
+    holeDecisionPlaceholder: string;
+    sendHoleDecisionBtn: string;
+    holeDecisionSent: string;
+    advancedCodeFillToggle: string;
+    providerPausedTitle: string;
+    resumeRetryBtn: string;
+    escalationTitle: string;
+    escalationPlaceholder: string;
+    replyEscalationBtn: string;
+    dismissEscalationBtn: string;
+    amendSectionTitle: string;
+    launchAmendedBtn: string;
+    artifactsDockTitle: string;
+    emptyRunHint: string;
+    quickLauncherTitle: string;
+    quickLaunchBtn: string;
+    quickScriptPlaceholder: string;
+    defaultModelOption: string;
+    defaultConcurrencyLabel: string;
+    configPopoverTitle: string;
+    subagentModelLabel: string;
+    subagentModelScopeHint: string;
+    concurrencyRangeHint: string;
+    settingsReadonlyHint: string;
+    scriptSessionDefault: string;
+    applyBtn: string;
+    decreaseLiveConcurrency: string;
+    increaseLiveConcurrency: string;
+    confirmDialogTitle: string;
+    stagesUnit: string;
+    executionPlan: string;
+    actorsUnit: string;
+    modelPolicyLabel: string;
+    policyUnset: string;
+    policyPreset: string;
+    policyCustom: string;
+    customModelPlaceholder: string;
+    defaultParallelHint: string;
+    explicitBindings: string;
+    authorizedCommands: string;
+    declaredArtifacts: string;
+    cancelBtn: string;
+    approveAndRunBtn: string;
+    decreaseConcurrency: string;
+    increaseConcurrency: string;
+    completionTitle: string;
+    metricSteps: string;
+    metricTokens: string;
+    metricSubagents: string;
+    metricDuration: string;
+    reportsTitle: string;
+    artifactBadge: string;
+    hubTitle: string;
+    hubCountUnit: string;
+    hubEmpty: string;
+    prepareLaunchBtn: string;
+    worldObsTitle: string;
+    worldObsEmpty: string;
+    streamedReportsTitle: string;
+    sourceScriptTitle: string;
+    noReportContent: string;
+    kpiRuns: string;
+    kpiRunning: string;
+    kpiSubagents: string;
+    kpiTokens: string;
+    subViewOverview: string;
+    subViewCanvas: string;
+    subViewTemplates: string;
+    noRunCanvasTitle: string;
+    noRunCanvasHint: string;
+    goOverviewBtn: string;
+    goTemplatesBtn: string;
+    saveAsTemplateBtn: string;
+    switchActorModelBtn: string;
+    reportsFallbackCardTitle: string;
+    emptyArtifactsAndReports: string;
+    artifactLoading: string;
+    artifactLoadFailed: string;
+    artifactEmpty: string;
+    filterScopeAll: string;
+    filterScopeProject: string;
+    filterScopeGlobal: string;
+    createTemplateBtn: string;
+    deleteTemplateBtn: string;
+    confirmDeleteTemplate: string;
+  };
+  kanban: {
+    title: string;
+    noBoard: string;
+    cardsUnit: string;
+    newCardPlaceholder: string;
+    scopePlaceholder: string;
+    modelPlaceholder: string;
+    addCardBtn: string;
+    newBoardPlaceholder: string;
+    createBoardBtn: string;
+    workspacePrefix: string;
+    acPrefix: string;
+    acSuffix: string;
+    leasePrefix: string;
+    claimBtn: string;
+    sendToReviewBtn: string;
+    approveDoneBtn: string;
+    sessionBtn: string;
+  };
+  teamwork: {
+    title: string;
+    emptyHint: string;
+    newTeamPlaceholder: string;
+    startTeamBtn: string;
+    specBadges: Record<"openspec" | "markdown" | "none", string>;
+    openspecChangePrefix: string;
+    markdownDocPrefix: string;
+    advanceToPrefix: string;
+    loopBackPrefix: string;
+    delegateWorkflowBtn: string;
+    dispatchKanbanBtn: string;
+    stagePipeline: string;
+    roleRoster: string;
+    verificationGates: string;
+    passed: string;
+    pending: string;
+    verifierPrefix: string;
+    sessionBtn: string;
+  };
+  sessions: {
+    title: string;
+    subtitle: string;
+    emptyHint: string;
+    openNativeBtn: string;
+    cancelBtn: string;
+    liveOutput: string;
+    awaitingStream: string;
+    peerMessages: string;
+    messagePlaceholder: string;
+    sendBtn: string;
+    switchModelBtn: string;
+    thinkingTitle: string;
+    toolsTitle: string;
+    argsLabel: string;
+    outputLabel: string;
+    errorLabel: string;
+    usageInput: string;
+    usageOutput: string;
+    usageCached: string;
+    usageTotal: string;
+    attachImageBtn: string;
+    attachFileBtn: string;
+    skillsBtn: string;
+    skillsEmpty: string;
+    steerLabel: string;
+    copyCodeBtn: string;
+    copiedCodeBtn: string;
+    composerHint: string;
+    roleLabel: string;
+    runningStatus: string;
+    idleStatus: string;
+    completedStatus: string;
+    failedStatus: string;
+    cancelledStatus: string;
+    waitingStatus: string;
+    removeAttachment: string;
+    expandPrompt: string;
+    collapsePrompt: string;
+    scrollToBottom: string;
+    retryBadgePrefix: string;
+    searchPlaceholder: string;
+    filterAll: string;
+    openingNative: string;
+    closeLightbox: string;
+  };
+  providers: {
+    runtimesTitle: string;
+    adaptersTitle: string;
+    gatewayLabel: string;
+    noAdapters: string;
+    noHarnesses: string;
+    addHarnessTitle: string;
+    editHarnessTitle: string;
+    ready: string;
+    standby: string;
+    colHarness: string;
+    colId: string;
+    colTier: string;
+    colStatus: string;
+    colTransport: string;
+    colCommand: string;
+    colInjection: string;
+    colRuntimeType: string;
+    hostManagedBadge: string;
+    defaultBadge: string;
+    enabledBadge: string;
+    disabledBadge: string;
+    transportAcp: string;
+    transportZcodeAppServer: string;
+    transportHostPull: string;
+    fieldTransport: string;
+    fieldCommand: string;
+    fieldArgs: string;
+    fieldModelInjection: string;
+    injectionNone: string;
+    injectionOpenAi: string;
+    injectionAnthropic: string;
+    injectionGemini: string;
+    fieldBaseUrlEnv: string;
+    fieldApiKeyEnv: string;
+    fieldModelEnv: string;
+    fieldEnabled: string;
+    fieldPermissionPolicy: string;
+    policyAutoEdit: string;
+    policyAsk: string;
+    policyFullAuto: string;
+    policyReadOnly: string;
+    fieldAdvertiseFsWrite: string;
+    fieldInjectMcp: string;
+    fieldDefaultExternal: string;
+    probeBtn: string;
+    probingLabel: string;
+    probeOk: string;
+    probeFail: string;
+    cancelBtn: string;
+    mcpTitle: string;
+    mcpRescanBtn: string;
+    mcpScanningLabel: string;
+    mcpEmpty: string;
+    mcpSourceCol: string;
+    mcpCommandCol: string;
+    mcpRedactedSuffix: string;
+    providersTitle: string;
+    noProviders: string;
+    modelsCountSuffix: string;
+    deleteBtn: string;
+    editBtn: string;
+    cancelEditBtn: string;
+    colName: string;
+    colProtocol: string;
+    colModel: string;
+    colEndpoint: string;
+    colActions: string;
+    formTitle: string;
+    editFormTitle: string;
+    keepApiKeyHint: string;
+    fieldId: string;
+    fieldName: string;
+    fieldProtocol: string;
+    fieldBaseUrl: string;
+    fieldModel: string;
+    fieldKeyEnv: string;
+    fieldApiKey: string;
+    idPlaceholder: string;
+    namePlaceholder: string;
+    baseUrlPlaceholder: string;
+    modelPlaceholder: string;
+    keyEnvPlaceholder: string;
+    apiKeyPlaceholder: string;
+    saveBtn: string;
+  };
+  settings: {
+    appearanceTitle: string;
+    themeLabel: string;
+    themeSlate: string;
+    themeObsidian: string;
+    themeLight: string;
+    motionLabel: string;
+    motionFull: string;
+    motionSubtle: string;
+    motionReduced: string;
+    densityLabel: string;
+    densityComfortable: string;
+    densityCompact: string;
+    languageTitle: string;
+    zhCN: string;
+    enUS: string;
+    handoffTitle: string;
+    handoffModeLabel: string;
+    handoffModeRatio: string;
+    handoffModeFixed: string;
+    handoffModeUnlimited: string;
+    handoffRatioLabel: string;
+    handoffMaxTokensLabel: string;
+    handoffSaveBtn: string;
+    handoffSavedNote: string;
+    handoffInvalidError: string;
+    layoutTitle: string;
+    resetLayoutBtn: string;
+  };
+  inbox: {
+    title: string;
+    queueLabel: string;
+    emptyHint: string;
+    shortcutsHint: string;
+    resolvedTitle: string;
+    submitBtn: string;
+    cancelBtn: string;
+    reasonPlaceholder: string;
+    answerPlaceholder: string;
+    requireReasonHint: string;
+    approvalShelveHint: string;
+    newApprovalNotice: string;
+    goToInboxBtn: string;
+    dismissNoticeBtn: string;
+    viewScriptToggle: string;
+    hideScriptToggle: string;
+    rejectReasonPlaceholder: string;
+    kindLabels: {
+      workflow_approval: string;
+      acp_permission: string;
+      workflow_ask: string;
+      broker_escalation: string;
+      teamwork_gate: string;
+    };
+    statusLabels: {
+      pending: string;
+      escalated: string;
+      answered: string;
+      cancelled: string;
+      expired: string;
+    };
+  };
+}
+
+const ZH_CN: PlexusMessages = {
+  app: {
+    brand: "Plexus",
+    liveBus: "已连接",
+    connecting: "连接中",
+    seqLabel: "事件",
+    tokenPlaceholder: "输入访问令牌",
+    connectBtn: "连接",
+    refreshBtn: "刷新",
+    newWorkflowBtn: "新建",
+    statusRunning: "运行中",
+    statusTokens: "Tokens",
+    statusProviders: "提供方",
+    statusAdapters: "运行时",
+    toggleSidebar: "切换侧栏",
+    toggleRightPane: "切换分栏",
+    navBack: "后退",
+    navForward: "前进",
+    splitPaneTitle: "详情分栏",
+    recentRuns: "近期运行",
+    collapse: "收起",
+    expand: "展开",
+    settings: "设置",
+    expandPaneWidth: "加宽分栏",
+    restorePaneWidth: "还原分栏",
+    splitterTooltip: "拖拽调整宽度，双击恢复默认",
+    projectAll: "全部项目",
+    filterByProject: "按项目筛选",
+    searchRunsPlaceholder: "搜索工作流名称、路径或 ID...",
+    moveUp: "上移",
+    moveDown: "下移",
+    groupAssign: "分组",
+    ungrouped: "默认分组",
+    groupPlaceholder: "输入分组名（留空取消分组）",
+    justNow: "刚刚",
+    minutesAgo: "{n} 分钟前",
+    hoursAgo: "{n} 小时前",
+    daysAgo: "{n} 天前",
+    switchModelTitle: "切换模型与运行时",
+    switchModelTargetLabel: "目标模型 / 运行时",
+    switchModelRuntimeLabel: "目标运行时",
+    switchModelModelLabel: "可用模型",
+    switchModelEffortLabel: "推理强度",
+    switchModelEffortDefault: "默认（不附加强度后缀）",
+    switchModelRefresh: "刷新模型列表",
+    switchModelNoModels: "当前运行时暂未发现可用模型，可点击刷新或勾选下方自定义",
+    switchModelUnavailable: "不可用",
+    switchModelDefaultBadge: "默认外部",
+    switchModelDefaultRuntime: "默认外部运行时",
+    switchModelCurrentPrefix: "当前",
+    switchModelPreviewLabel: "目标标识",
+    switchModelRunningWarning: "该代理当前正在执行任务：切换后将安全中断当前轮次、回滚本轮尚未提交的文件改动、清理专属临时会话状态，并在新模型/运行时上自动重新执行。",
+    switchModelConfirm: "确认切换并重跑",
+    switchModelConfirmIdle: "确认切换",
+    saveTemplateTitle: "保存为工作流模板",
+    templateNameLabel: "模板名称（不含扩展名）",
+    templateScopeProject: "当前项目（.plexus/workflows）",
+    templateScopeGlobal: "全局模板库（用户目录）",
+    templateDescLabel: "模板说明（可选）",
+    templateOverwriteLabel: "若同名模板已存在则覆盖",
+    saveTemplateBtn: "保存模板",
+    tabs: {
+      workflow: "工作流",
+      inbox: "待我处理",
+      kanban: "看板",
+      teamwork: "团队",
+      sessions: "会话",
+      providers: "模型与运行时",
+      settings: "设置",
+    },
+  },
+  workflow: {
+    statusLabel: {
+      pending: "等待",
+      running: "运行中",
+      completed: "已完成",
+      errored: "出错",
+      stopped: "已暂停",
+    },
+    defaultTitle: "未命名工作流",
+    phasesUnit: "阶段",
+    holesUnit: "待填节点",
+    subagentsUnit: "子代理",
+    stepsUnit: "步",
+    moreActorsPrefix: "+",
+    moreActorsSuffix: "其余",
+    configBtn: "配置",
+    pauseBtn: "暂停",
+    resumeBtn: "继续",
+    pauseDisabledHint: "当前状态不可暂停",
+    resumeDisabledHint: "当前状态不可继续",
+    resumeFromErrorHint: "原地继续（保留原工作流与原代理会话，从中断步骤续跑）",
+    amendBtn: "修订",
+    deleteBtn: "删除",
+    confirmDeleteBtn: "确认删除",
+    stopAndDeleteBtn: "停止并删除",
+    cancelDeleteBtn: "取消",
+    expandPaneBtn: "详情",
+    tabProgress: "进度",
+    tabTranscript: "脚本与记录",
+    maxConcurrency: "最大并发数",
+    adjustedFrom: "基于运行",
+    subagentPrefix: "子代理",
+    workingSubagents: "工作中",
+    artifactsUnit: "产物",
+    tasksUnit: "任务",
+    turnLabel: "第",
+    sessionBtn: "会话",
+    holeHoverPrefix: "待填节点",
+    holeHoverSuffix: "· 由主代理补全",
+    openHoleTitle: "待补全节点：",
+    fillHoleBtn: "提交",
+    fillHolePlaceholder: 'const w = agent("worker"); return await w.ask("...");',
+    holeDecisionLabel: "拍板意见（发给主会话继续生长）",
+    holeDecisionPlaceholder: "输入你的拍板/筛选决定，将自动推送至主会话并填入留白...",
+    sendHoleDecisionBtn: "发送至主会话",
+    holeDecisionSent: "已推送至主会话，主会话正在编写后续阶段...",
+    advancedCodeFillToggle: "高级：直接填写 TypeScript 代码",
+    providerPausedTitle: "工作流已自动暂停（额度耗尽 / 网络中断 / 上游模型暂不可用）",
+    resumeRetryBtn: "恢复并重试",
+    escalationTitle: "待确认",
+    escalationPlaceholder: "输入回复...",
+    replyEscalationBtn: "回复",
+    dismissEscalationBtn: "忽略",
+    amendSectionTitle: "修订脚本",
+    launchAmendedBtn: "运行修订版",
+    artifactsDockTitle: "产物",
+    emptyRunHint: "选择模板或编写脚本以启动工作流。",
+    quickLauncherTitle: "新建工作流",
+    quickLaunchBtn: "运行",
+    quickScriptPlaceholder: 'phase("调研");\nconst w = agent("研究员");\nreturn await w.ask("分析当前工作区");',
+    defaultModelOption: "使用默认模型",
+    defaultConcurrencyLabel: "默认",
+    configPopoverTitle: "配置运行参数",
+    subagentModelLabel: "子代理模型",
+    subagentModelScopeHint: "仅对后续新建且脚本未指定模型的子代理生效",
+    concurrencyRangeHint: "请输入 1–1024 之间的整数",
+    settingsReadonlyHint: "已完成或已被替代的工作流不可修改参数",
+    scriptSessionDefault: "默认",
+    applyBtn: "应用",
+    decreaseLiveConcurrency: "减少并发数",
+    increaseLiveConcurrency: "增加并发数",
+    confirmDialogTitle: "启动工作流",
+    stagesUnit: "阶段",
+    executionPlan: "阶段",
+    actorsUnit: "子代理",
+    modelPolicyLabel: "子代理模型",
+    policyUnset: "默认",
+    policyPreset: "已配置模型",
+    policyCustom: "自定义",
+    customModelPlaceholder: "provider/model",
+    defaultParallelHint: "默认并发 4",
+    explicitBindings: "显式模型绑定",
+    authorizedCommands: "工作区命令",
+    declaredArtifacts: "产物",
+    cancelBtn: "取消",
+    approveAndRunBtn: "开始运行",
+    decreaseConcurrency: "减少初始并发",
+    increaseConcurrency: "增加初始并发",
+    completionTitle: "执行结果",
+    metricSteps: "步骤",
+    metricTokens: "Tokens",
+    metricSubagents: "子代理",
+    metricDuration: "耗时",
+    reportsTitle: "阶段汇报",
+    artifactBadge: "产物",
+    hubTitle: "模板",
+    hubCountUnit: "项",
+    hubEmpty: "未在工作区或全局目录找到 .dwf.ts 脚本。",
+    prepareLaunchBtn: "启动",
+    worldObsTitle: "命令与文件记录",
+    worldObsEmpty: "暂无记录。",
+    streamedReportsTitle: "阶段汇报",
+    sourceScriptTitle: "脚本源码",
+    noReportContent: "暂无内容。",
+    kpiRuns: "工作流",
+    kpiRunning: "运行中",
+    kpiSubagents: "子代理",
+    kpiTokens: "消耗 Tokens",
+    subViewOverview: "总览列表",
+    subViewCanvas: "运行画布",
+    subViewTemplates: "模板库",
+    noRunCanvasTitle: "尚未选中工作流",
+    noRunCanvasHint: "请从总览列表选择一条运行记录，或从模板库新建工作流。",
+    goOverviewBtn: "前往总览列表",
+    goTemplatesBtn: "浏览模板库",
+    saveAsTemplateBtn: "存为模板",
+    switchActorModelBtn: "切换模型",
+    reportsFallbackCardTitle: "阶段汇报汇总",
+    emptyArtifactsAndReports: "暂无产物或汇报内容。",
+    artifactLoading: "正在加载产物详情...",
+    artifactLoadFailed: "产物详情加载失败：{error}",
+    artifactEmpty: "该产物暂无数据条目。",
+    filterScopeAll: "全部来源",
+    filterScopeProject: "项目模板",
+    filterScopeGlobal: "全局模板",
+    createTemplateBtn: "新建模板",
+    deleteTemplateBtn: "删除模板",
+    confirmDeleteTemplate: "确认删除",
+    tabWorkspace: "脚本步骤",
+    readsUnit: "次读取",
+    script: {
+      eyebrow: "WORKSPACE",
+      notStartedTitle: "脚本还没执行任何步骤",
+      notStartedBody: "脚本对工作区的读取、搜索与命令调用会按顺序显示在这里。",
+      phasesCount: "{count} 个阶段",
+      phasesCountOne: "1 个阶段",
+      stepsCount: "{count} 步",
+      stepsCountOne: "1 步",
+      verbRead: "读取",
+      verbSearched: "搜索",
+      verbRan: "运行",
+      verbRunning: "正在运行",
+      verbStep: "步骤",
+      searchIn: "于",
+      startedAgo: "{ago} 前开始",
+      now: "现在",
+      exitCodePrefix: "退出码 {code}",
+      timedOut: "超时",
+      failedStatus: "失败",
+      replayed: "重放",
+      replayedHint: "本次续跑命中了先前的运行结果缓存",
+      resultFiles: "{count} 个文件",
+      resultMatches: "{count} 处命中",
+      resultLines: "{count} 行",
+      resultEmpty: "没有匹配。",
+      resultLoading: "读取中…",
+      resultLoadFailed: "结果读取失败：{error}",
+      resultTruncated: "仅显示前 {shown}，完整输出总计 {total}",
+      resultMore: "… 还有 {count} 条",
+      resultNoOutput: "无输出。",
+      stderrLabel: "stderr",
+      argsTruncated: "实参在落库前被缩短过。",
+      listTruncated: "只显示前 {count} 步。",
+      unavailable: "当前环境不支持工作区步骤查询。",
+      loadFailed: "脚本步骤读取失败：{error}",
+      copyBtn: "复制",
+      copiedBtn: "已复制",
+      openAtPhase: "打开 {phase} 处的脚本步骤",
+    },
+  },
+  kanban: {
+    title: "看板",
+    noBoard: "暂无看板",
+    cardsUnit: "项",
+    newCardPlaceholder: "任务标题",
+    scopePlaceholder: "说明（可选）",
+    modelPlaceholder: "模型（可选）",
+    addCardBtn: "添加",
+    newBoardPlaceholder: "新建看板名称",
+    createBoardBtn: "创建",
+    workspacePrefix: "工作区：",
+    acPrefix: "验收：",
+    acSuffix: "项",
+    leasePrefix: "租约：",
+    claimBtn: "认领",
+    sendToReviewBtn: "提交审核",
+    approveDoneBtn: "完成",
+    sessionBtn: "会话",
+  },
+  teamwork: {
+    title: "团队",
+    emptyHint: "暂无进行中的团队任务。",
+    newTeamPlaceholder: "任务名称",
+    startTeamBtn: "新建",
+    specBadges: {
+      openspec: "OpenSpec",
+      markdown: "Markdown",
+      none: "直接模式",
+    },
+    openspecChangePrefix: "OpenSpec 变更：",
+    markdownDocPrefix: "规范文档：",
+    advanceToPrefix: "进入 ",
+    loopBackPrefix: "退回 ",
+    delegateWorkflowBtn: "启动工作流",
+    dispatchKanbanBtn: "创建看板",
+    stagePipeline: "阶段",
+    roleRoster: "成员",
+    verificationGates: "检查项",
+    passed: "通过",
+    pending: "待检查",
+    verifierPrefix: "检查者：",
+    sessionBtn: "会话",
+  },
+  sessions: {
+    title: "会话",
+    subtitle: "",
+    emptyHint: "暂无会话。",
+    openNativeBtn: "打开原生窗口",
+    cancelBtn: "停止",
+    liveOutput: "输出",
+    awaitingStream: "等待输出...",
+    peerMessages: "消息",
+    messagePlaceholder: "输入指令或消息... 输入 / 调用 Skill，支持 Ctrl+V 粘贴图片",
+    sendBtn: "发送",
+    switchModelBtn: "切换模型",
+    thinkingTitle: "思考过程",
+    toolsTitle: "工具调用",
+    argsLabel: "参数",
+    outputLabel: "输出",
+    errorLabel: "错误",
+    usageInput: "输入",
+    usageOutput: "输出",
+    usageCached: "缓存",
+    usageTotal: "合计",
+    attachImageBtn: "图片",
+    attachFileBtn: "文件",
+    skillsBtn: "Skill",
+    skillsEmpty: "当前工作区未发现可用 Skill",
+    steerLabel: "插话引导",
+    copyCodeBtn: "复制",
+    copiedCodeBtn: "已复制",
+    composerHint: "Enter 发送 · Shift+Enter 换行 · / 调用 Skill · Ctrl+V 粘贴图片",
+    roleLabel: "角色",
+    runningStatus: "运行中",
+    idleStatus: "待命",
+    completedStatus: "已完成",
+    failedStatus: "失败",
+    cancelledStatus: "已取消",
+    waitingStatus: "等待输入",
+    removeAttachment: "移除附件",
+    expandPrompt: "展开全文",
+    collapsePrompt: "收起",
+    scrollToBottom: "回到底部",
+    retryBadgePrefix: "重试 ×",
+    searchPlaceholder: "搜索会话、模型或工作流...",
+    filterAll: "全部",
+    openingNative: "正在打开原生窗口...",
+    closeLightbox: "关闭预览",
+  },
+  providers: {
+    runtimesTitle: "Agent Harness 与运行时",
+    adaptersTitle: "运行时",
+    gatewayLabel: "本地模型路由网关",
+    noAdapters: "暂无已注册运行时。",
+    noHarnesses: "尚未添加 Agent Harness。",
+    addHarnessTitle: "添加 Harness",
+    editHarnessTitle: "编辑 Harness",
+    ready: "可用",
+    standby: "待命",
+    colHarness: "运行时",
+    colId: "标识",
+    colTier: "层级",
+    colStatus: "状态",
+    colTransport: "接入方式",
+    colCommand: "启动命令",
+    colInjection: "模型注入",
+    colRuntimeType: "类型",
+    hostManagedBadge: "宿主托管",
+    defaultBadge: "外部模型默认",
+    enabledBadge: "启用",
+    disabledBadge: "停用",
+    transportAcp: "ACP (stdio JSON-RPC)",
+    transportZcodeAppServer: "ZCode App Server (stdio)",
+    transportHostPull: "宿主 MCP 拉取桥",
+    fieldTransport: "接入协议",
+    fieldCommand: "可执行命令",
+    fieldArgs: "命令参数（空格分隔）",
+    fieldModelInjection: "外部模型环境变量注入",
+    injectionNone: "不注入（用宿主自带配置）",
+    injectionOpenAi: "OpenAI 兼容环境变量",
+    injectionAnthropic: "Anthropic 兼容环境变量",
+    injectionGemini: "Gemini 兼容环境变量",
+    fieldBaseUrlEnv: "BaseURL 变量名（可选）",
+    fieldApiKeyEnv: "API Key 变量名（可选）",
+    fieldModelEnv: "Model 变量名（可选）",
+    fieldEnabled: "启用此工具后端",
+    fieldPermissionPolicy: "文件与操作权限策略",
+    policyAutoEdit: "自动放行本目录文件修改（推荐）",
+    policyAsk: "每次操作前询问确认",
+    policyFullAuto: "全自动放行所有权限",
+    policyReadOnly: "仅只读（禁止写入）",
+    fieldAdvertiseFsWrite: "启用整文件覆盖写入回调（建议关闭）",
+    fieldInjectMcp: "自动注入 Plexus 协作频道 (MCP)",
+    fieldDefaultExternal: "设为外部模型默认执行后端",
+    probeBtn: "探测",
+    probingLabel: "探测中...",
+    probeOk: "握手正常",
+    probeFail: "探测失败",
+    cancelBtn: "取消",
+    mcpTitle: "宿主 MCP 服务（只读）",
+    mcpRescanBtn: "重新扫描",
+    mcpScanningLabel: "扫描中...",
+    mcpEmpty: "未在本机宿主配置文件中检测到 MCP 服务。",
+    mcpSourceCol: "来源配置",
+    mcpCommandCol: "启动命令",
+    mcpRedactedSuffix: "项密钥已脱敏",
+    providersTitle: "模型提供方",
+    noProviders: "暂无模型提供方。",
+    modelsCountSuffix: "个模型",
+    deleteBtn: "删除",
+    editBtn: "编辑",
+    cancelEditBtn: "取消编辑",
+    colName: "名称",
+    colProtocol: "协议",
+    colModel: "默认模型",
+    colEndpoint: "接口地址",
+    colActions: "操作",
+    formTitle: "添加提供方",
+    editFormTitle: "编辑提供方",
+    keepApiKeyHint: "留空保留现有密钥",
+    fieldId: "提供方 ID",
+    fieldName: "显示名称",
+    fieldProtocol: "协议",
+    fieldBaseUrl: "接口地址",
+    fieldModel: "默认模型",
+    fieldKeyEnv: "密钥环境变量",
+    fieldApiKey: "API Key",
+    idPlaceholder: "ID",
+    namePlaceholder: "名称（可选）",
+    baseUrlPlaceholder: "https://api.example.com/v1",
+    modelPlaceholder: "默认模型",
+    keyEnvPlaceholder: "环境变量名（可选）",
+    apiKeyPlaceholder: "直接填写密钥（可选）",
+    saveBtn: "保存",
+  },
+  settings: {
+    appearanceTitle: "外观",
+    themeLabel: "色彩主题",
+    themeSlate: "石板钛灰",
+    themeObsidian: "深邃曜石",
+    themeLight: "明净浅色",
+    motionLabel: "动效档位",
+    motionFull: "完整动效",
+    motionSubtle: "微动效",
+    motionReduced: "无动效",
+    densityLabel: "排版密度",
+    densityComfortable: "舒适",
+    densityCompact: "紧凑",
+    languageTitle: "界面语言",
+    zhCN: "简体中文",
+    enUS: "English",
+    handoffTitle: "上下文交接预算",
+    handoffModeLabel: "预算策略",
+    handoffModeRatio: "按目标窗口比例动态计算",
+    handoffModeFixed: "固定正整数上限",
+    handoffModeUnlimited: "无损全量移交",
+    handoffRatioLabel: "目标窗口占比（1-80%）",
+    handoffMaxTokensLabel: "最大交接 Token 数",
+    handoffSaveBtn: "保存交接策略",
+    handoffSavedNote: "已保存",
+    handoffInvalidError: "请输入大于 0 的有限正数（比例需在 1%–80% 之间，固定上限须为正整数）。",
+    layoutTitle: "工作区布局",
+    resetLayoutBtn: "重置全部面板宽度与展开状态",
+  },
+  inbox: {
+    title: "待我处理",
+    queueLabel: "待处理队列",
+    emptyHint: "当前没有需要人工拍板或授权的请求。",
+    shortcutsHint: "快捷键：J/K 切换条目，1-9 选择方案，Enter 提交确认",
+    resolvedTitle: "已处理记录",
+    submitBtn: "确认提交",
+    cancelBtn: "拒绝 / 取消",
+    reasonPlaceholder: "填写选择原因或补充说明...",
+    answerPlaceholder: "输入给代理的答复...",
+    requireReasonHint: "所选方案要求填写原因说明。",
+    approvalShelveHint: "可随时切换其他视图，此审批项将保留在待我处理队列中。",
+    newApprovalNotice: "有新的工作流等待启动审批",
+    goToInboxBtn: "前往待我处理",
+    dismissNoticeBtn: "稍后处理",
+    viewScriptToggle: "查看脚本源码",
+    hideScriptToggle: "收起脚本源码",
+    rejectReasonPlaceholder: "拒绝原因（可选）...",
+    kindLabels: {
+      workflow_approval: "启动审批",
+      acp_permission: "权限确认",
+      workflow_ask: "流程决策",
+      broker_escalation: "代理求助",
+      teamwork_gate: "阶段闸口",
+    },
+    statusLabels: {
+      pending: "等待处理",
+      escalated: "已转人工",
+      answered: "已答复",
+      cancelled: "已拒绝",
+      expired: "已过期",
+    },
+  },
+};
+
+const EN: PlexusMessages = {
+  app: {
+    brand: "Plexus",
+    liveBus: "Connected",
+    connecting: "Connecting",
+    seqLabel: "Seq",
+    tokenPlaceholder: "Access token",
+    connectBtn: "Connect",
+    refreshBtn: "Refresh",
+    newWorkflowBtn: "New",
+    statusRunning: "Running",
+    statusTokens: "Tokens",
+    statusProviders: "Providers",
+    statusAdapters: "Runtimes",
+    toggleSidebar: "Toggle sidebar",
+    toggleRightPane: "Toggle split pane",
+    navBack: "Back",
+    navForward: "Forward",
+    splitPaneTitle: "Inspector",
+    recentRuns: "Recent",
+    collapse: "Collapse",
+    expand: "Expand",
+    settings: "Settings",
+    expandPaneWidth: "Widen pane",
+    restorePaneWidth: "Restore width",
+    splitterTooltip: "Drag to resize, double-click to reset",
+    projectAll: "All Projects",
+    filterByProject: "Filter by project",
+    searchRunsPlaceholder: "Search workflow title, path, or ID...",
+    moveUp: "Move up",
+    moveDown: "Move down",
+    groupAssign: "Group",
+    ungrouped: "Ungrouped",
+    groupPlaceholder: "Group name (blank to ungroup)",
+    justNow: "just now",
+    minutesAgo: "{n}m ago",
+    hoursAgo: "{n}h ago",
+    daysAgo: "{n}d ago",
+    switchModelTitle: "Switch Model & Runtime",
+    switchModelTargetLabel: "Target Model / Runtime",
+    switchModelRuntimeLabel: "Target Runtime",
+    switchModelModelLabel: "Available Model",
+    switchModelEffortLabel: "Reasoning Effort",
+    switchModelEffortDefault: "Default (no effort suffix)",
+    switchModelRefresh: "Refresh models",
+    switchModelNoModels: "No models discovered for this runtime yet — refresh or use custom below.",
+    switchModelUnavailable: "Unavailable",
+    switchModelDefaultBadge: "Default external",
+    switchModelDefaultRuntime: "Default External Runtime",
+    switchModelCurrentPrefix: "Current",
+    switchModelPreviewLabel: "Resolved target",
+    switchModelRunningWarning: "This agent is currently executing: switching cleanly aborts the active turn, rolls back its uncommitted file edits, removes Plexus-owned transient session artifacts, and restarts on the new model.",
+    switchModelConfirm: "Switch & Restart",
+    switchModelConfirmIdle: "Confirm Switch",
+    saveTemplateTitle: "Save as Workflow Template",
+    templateNameLabel: "Template Name",
+    templateScopeProject: "Current Project (.plexus/workflows)",
+    templateScopeGlobal: "Global Library",
+    templateDescLabel: "Description (optional)",
+    templateOverwriteLabel: "Overwrite if template exists",
+    saveTemplateBtn: "Save Template",
+    tabs: {
+      workflow: "Workflows",
+      inbox: "Needs you",
+      kanban: "Kanban",
+      teamwork: "Team",
+      sessions: "Sessions",
+      providers: "Models & Runtimes",
+      settings: "Settings",
+    },
+  },
+  workflow: {
+    statusLabel: {
+      pending: "Pending",
+      running: "Running",
+      completed: "Completed",
+      errored: "Errored",
+      stopped: "Paused",
+    },
+    defaultTitle: "Untitled Workflow",
+    phasesUnit: "phases",
+    holesUnit: "open",
+    subagentsUnit: "agents",
+    stepsUnit: "steps",
+    moreActorsPrefix: "+",
+    moreActorsSuffix: "more",
+    configBtn: "Settings",
+    pauseBtn: "Pause",
+    resumeBtn: "Resume",
+    pauseDisabledHint: "Cannot pause in current state",
+    resumeDisabledHint: "Cannot resume in current state",
+    resumeFromErrorHint: "Resume in-place (keeps original workflow and actor sessions)",
+    amendBtn: "Amend",
+    deleteBtn: "Delete",
+    confirmDeleteBtn: "Confirm Delete",
+    stopAndDeleteBtn: "Stop & Delete",
+    cancelDeleteBtn: "Cancel",
+    expandPaneBtn: "Details",
+    tabProgress: "Progress",
+    tabTranscript: "Script & Log",
+    maxConcurrency: "Max Concurrency",
+    adjustedFrom: "from run",
+    subagentPrefix: "Agent",
+    workingSubagents: "active",
+    artifactsUnit: "artifacts",
+    tasksUnit: "tasks",
+    turnLabel: "turn",
+    sessionBtn: "Session",
+    holeHoverPrefix: "Node",
+    holeHoverSuffix: "· lead agent fills",
+    openHoleTitle: "Open Node:",
+    fillHoleBtn: "Submit",
+    fillHolePlaceholder: 'const w = agent("worker"); return await w.ask("...");',
+    holeDecisionLabel: "Decision for Main Session",
+    holeDecisionPlaceholder: "Describe your decision to forward to the main session...",
+    sendHoleDecisionBtn: "Send to Main Session",
+    holeDecisionSent: "Sent to main session for continuation.",
+    advancedCodeFillToggle: "Advanced: fill TypeScript directly",
+    providerPausedTitle: "Workflow auto-paused (quota exhausted / network disconnect / upstream unavailable)",
+    resumeRetryBtn: "Resume & Retry",
+    escalationTitle: "Needs Input",
+    escalationPlaceholder: "Type reply...",
+    replyEscalationBtn: "Reply",
+    dismissEscalationBtn: "Dismiss",
+    amendSectionTitle: "Amend Script",
+    launchAmendedBtn: "Run Amended",
+    artifactsDockTitle: "Artifacts",
+    emptyRunHint: "Select a template or write a script to start.",
+    quickLauncherTitle: "New Workflow",
+    quickLaunchBtn: "Run",
+    quickScriptPlaceholder: 'phase("Draft");\nconst a = agent("writer");\nreturn await a.ask("Summarize workspace");',
+    defaultModelOption: "Default",
+    defaultConcurrencyLabel: "Default",
+    configPopoverTitle: "Run Settings",
+    subagentModelLabel: "Subagent Model",
+    subagentModelScopeHint: "Applies to new actors without an explicit script model",
+    concurrencyRangeHint: "Enter an integer between 1 and 1024",
+    settingsReadonlyHint: "Completed or superseded runs are read-only",
+    scriptSessionDefault: "Default",
+    applyBtn: "Apply",
+    decreaseLiveConcurrency: "Decrease Concurrency",
+    increaseLiveConcurrency: "Increase Concurrency",
+    confirmDialogTitle: "Start Workflow",
+    stagesUnit: "stages",
+    executionPlan: "Stages",
+    actorsUnit: "agents",
+    modelPolicyLabel: "Subagent Model",
+    policyUnset: "Default",
+    policyPreset: "Configured model",
+    policyCustom: "Custom",
+    customModelPlaceholder: "provider/model",
+    defaultParallelHint: "Default 4",
+    explicitBindings: "Explicit Bindings",
+    authorizedCommands: "Workspace Commands",
+    declaredArtifacts: "Artifacts",
+    cancelBtn: "Cancel",
+    approveAndRunBtn: "Start",
+    decreaseConcurrency: "Decrease Initial Concurrency",
+    increaseConcurrency: "Increase Initial Concurrency",
+    completionTitle: "Result",
+    metricSteps: "Steps",
+    metricTokens: "Tokens",
+    metricSubagents: "Agents",
+    metricDuration: "Duration",
+    reportsTitle: "Reports",
+    artifactBadge: "artifact",
+    hubTitle: "Templates",
+    hubCountUnit: "item(s)",
+    hubEmpty: "No .dwf.ts scripts found.",
+    prepareLaunchBtn: "Launch",
+    worldObsTitle: "Workspace Log",
+    worldObsEmpty: "No records yet.",
+    streamedReportsTitle: "Stage Reports",
+    sourceScriptTitle: "Script Source",
+    noReportContent: "No content.",
+    kpiRuns: "Workflows",
+    kpiRunning: "Running",
+    kpiSubagents: "Agents",
+    kpiTokens: "Tokens",
+    tabWorkspace: "Script steps",
+    readsUnit: "reads",
+    script: {
+      eyebrow: "WORKSPACE",
+      notStartedTitle: "The script has not run anything yet",
+      notStartedBody: "Workspace reads, searches, and commands invoked by the script appear here.",
+      phasesCount: "{count} phases",
+      phasesCountOne: "1 phase",
+      stepsCount: "{count} steps",
+      stepsCountOne: "1 step",
+      verbRead: "Read",
+      verbSearched: "Searched",
+      verbRan: "Ran",
+      verbRunning: "Running",
+      verbStep: "Step",
+      searchIn: "in",
+      startedAgo: "started {ago} ago",
+      now: "now",
+      exitCodePrefix: "exit {code}",
+      timedOut: "timed out",
+      failedStatus: "failed",
+      replayed: "replayed",
+      replayedHint: "Replayed from prior run cache on resume",
+      resultFiles: "{count} files",
+      resultMatches: "{count} matches",
+      resultLines: "{count} lines",
+      resultEmpty: "Nothing matched.",
+      resultLoading: "Loading…",
+      resultLoadFailed: "Could not load the result: {error}",
+      resultTruncated: "Showing first {shown} of {total}",
+      resultMore: "… {count} more",
+      resultNoOutput: "No output.",
+      stderrLabel: "stderr",
+      argsTruncated: "Arguments were shortened before journaling.",
+      listTruncated: "Only the first {count} steps are shown.",
+      unavailable: "Script steps are unavailable for this run.",
+      loadFailed: "Could not load the script's steps: {error}",
+      copyBtn: "Copy",
+      copiedBtn: "Copied",
+      openAtPhase: "Open the script's steps at {phase}",
+    },
+    subViewOverview: "Overview",
+    subViewCanvas: "Canvas",
+    subViewTemplates: "Templates",
+    noRunCanvasTitle: "No workflow run selected",
+    noRunCanvasHint: "Pick a run from Overview or launch one from Templates.",
+    goOverviewBtn: "Go to Overview",
+    goTemplatesBtn: "Browse Templates",
+    saveAsTemplateBtn: "Save Template",
+    switchActorModelBtn: "Switch Model",
+    reportsFallbackCardTitle: "Stage Reports",
+    emptyArtifactsAndReports: "No artifacts or reports yet.",
+    artifactLoading: "Loading artifact details...",
+    artifactLoadFailed: "Failed to load artifact: {error}",
+    artifactEmpty: "No entries yet.",
+    filterScopeAll: "All Sources",
+    filterScopeProject: "Project",
+    filterScopeGlobal: "Global",
+    createTemplateBtn: "New Template",
+    deleteTemplateBtn: "Delete",
+    confirmDeleteTemplate: "Confirm",
+  },
+  kanban: {
+    title: "Kanban",
+    noBoard: "No board",
+    cardsUnit: "items",
+    newCardPlaceholder: "Card title",
+    scopePlaceholder: "Notes (optional)",
+    modelPlaceholder: "Model (optional)",
+    addCardBtn: "Add",
+    newBoardPlaceholder: "New board name",
+    createBoardBtn: "Create",
+    workspacePrefix: "workspace: ",
+    acPrefix: "AC: ",
+    acSuffix: " item(s)",
+    leasePrefix: "Lease: ",
+    claimBtn: "Claim",
+    sendToReviewBtn: "Submit",
+    approveDoneBtn: "Complete",
+    sessionBtn: "Session",
+  },
+  teamwork: {
+    title: "Team",
+    emptyHint: "No active team runs.",
+    newTeamPlaceholder: "Team task title",
+    startTeamBtn: "New",
+    specBadges: {
+      openspec: "OpenSpec",
+      markdown: "Markdown",
+      none: "Direct",
+    },
+    openspecChangePrefix: "OpenSpec Change: ",
+    markdownDocPrefix: "Doc: ",
+    advanceToPrefix: "Advance to ",
+    loopBackPrefix: "Return to ",
+    delegateWorkflowBtn: "Start Workflow",
+    dispatchKanbanBtn: "Create Board",
+    stagePipeline: "Stages",
+    roleRoster: "Members",
+    verificationGates: "Checks",
+    passed: "passed",
+    pending: "pending",
+    verifierPrefix: "verifier: ",
+    sessionBtn: "Session",
+  },
+  sessions: {
+    title: "Sessions",
+    subtitle: "",
+    emptyHint: "No sessions.",
+    openNativeBtn: "Open Native Window",
+    cancelBtn: "Stop",
+    liveOutput: "Output",
+    awaitingStream: "Awaiting output...",
+    peerMessages: "Messages",
+    messagePlaceholder: "Send a prompt... Type / for skills, Ctrl+V to paste images",
+    sendBtn: "Send",
+    switchModelBtn: "Switch Model",
+    thinkingTitle: "Thinking",
+    toolsTitle: "Tool Call",
+    argsLabel: "Arguments",
+    outputLabel: "Output",
+    errorLabel: "Error",
+    usageInput: "Input",
+    usageOutput: "Output",
+    usageCached: "Cached",
+    usageTotal: "Total",
+    attachImageBtn: "Image",
+    attachFileBtn: "File",
+    skillsBtn: "Skill",
+    skillsEmpty: "No skills found for this workspace",
+    steerLabel: "Steer active turn",
+    copyCodeBtn: "Copy",
+    copiedCodeBtn: "Copied",
+    composerHint: "Enter to send · Shift+Enter newline · / for skills · Ctrl+V paste image",
+    roleLabel: "Role",
+    runningStatus: "Running",
+    idleStatus: "Idle",
+    completedStatus: "Completed",
+    failedStatus: "Failed",
+    cancelledStatus: "Cancelled",
+    waitingStatus: "Waiting",
+    removeAttachment: "Remove attachment",
+    expandPrompt: "Show full prompt",
+    collapsePrompt: "Collapse",
+    scrollToBottom: "Scroll to bottom",
+    retryBadgePrefix: "Retry ×",
+    searchPlaceholder: "Search sessions, model, or run...",
+    filterAll: "All",
+    openingNative: "Opening native window...",
+    closeLightbox: "Close preview",
+  },
+  providers: {
+    runtimesTitle: "Agent Harnesses & Runtimes",
+    adaptersTitle: "Runtimes",
+    gatewayLabel: "Local Model Gateway",
+    noAdapters: "No runtimes registered.",
+    noHarnesses: "No agent harnesses configured.",
+    addHarnessTitle: "Add Harness",
+    editHarnessTitle: "Edit Harness",
+    ready: "ready",
+    standby: "standby",
+    colHarness: "Runtime",
+    colId: "ID",
+    colTier: "Tier",
+    colStatus: "Status",
+    colTransport: "Transport",
+    colCommand: "Command",
+    colInjection: "Model Injection",
+    colRuntimeType: "Mode",
+    hostManagedBadge: "Host-Managed",
+    defaultBadge: "External Default",
+    enabledBadge: "Enabled",
+    disabledBadge: "Disabled",
+    transportAcp: "ACP (stdio JSON-RPC)",
+    transportZcodeAppServer: "ZCode App Server (stdio)",
+    transportHostPull: "Host MCP Pull Bridge",
+    fieldTransport: "Transport",
+    fieldCommand: "Command",
+    fieldArgs: "Args (space-separated)",
+    fieldModelInjection: "External Model Env Injection",
+    injectionNone: "None (host config)",
+    injectionOpenAi: "OpenAI-compatible env",
+    injectionAnthropic: "Anthropic-compatible env",
+    injectionGemini: "Gemini-compatible env",
+    fieldBaseUrlEnv: "Base URL Env (optional)",
+    fieldApiKeyEnv: "API Key Env (optional)",
+    fieldModelEnv: "Model Env (optional)",
+    fieldEnabled: "Enabled",
+    fieldPermissionPolicy: "Permission Policy",
+    policyAutoEdit: "Auto-approve workspace edits (Recommended)",
+    policyAsk: "Always ask before approval",
+    policyFullAuto: "Full auto-approve",
+    policyReadOnly: "Read-only (no writes)",
+    fieldAdvertiseFsWrite: "Advertise whole-file writeTextFile callback (leave off)",
+    fieldInjectMcp: "Auto-inject Plexus collaboration MCP",
+    fieldDefaultExternal: "Default backend for external models",
+    probeBtn: "Probe",
+    probingLabel: "Probing...",
+    probeOk: "Handshake OK",
+    probeFail: "Probe Failed",
+    cancelBtn: "Cancel",
+    mcpTitle: "Host MCP Servers (Read-Only)",
+    mcpRescanBtn: "Rescan",
+    mcpScanningLabel: "Scanning...",
+    mcpEmpty: "No MCP servers found in local host configs.",
+    mcpSourceCol: "Source Config",
+    mcpCommandCol: "Command",
+    mcpRedactedSuffix: "env key(s) redacted",
+    providersTitle: "Providers",
+    noProviders: "No providers configured.",
+    modelsCountSuffix: " model(s)",
+    deleteBtn: "Delete",
+    editBtn: "Edit",
+    cancelEditBtn: "Cancel",
+    colName: "Name",
+    colProtocol: "Protocol",
+    colModel: "Default Model",
+    colEndpoint: "Endpoint",
+    colActions: "Actions",
+    formTitle: "Add Provider",
+    editFormTitle: "Edit Provider",
+    keepApiKeyHint: "Leave empty to keep existing key",
+    fieldId: "Provider ID",
+    fieldName: "Display Name",
+    fieldProtocol: "Protocol",
+    fieldBaseUrl: "Base URL",
+    fieldModel: "Default Model",
+    fieldKeyEnv: "Key Env Var",
+    fieldApiKey: "API Key",
+    idPlaceholder: "ID",
+    namePlaceholder: "Name (optional)",
+    baseUrlPlaceholder: "https://api.example.com/v1",
+    modelPlaceholder: "Default model",
+    keyEnvPlaceholder: "Env var name (optional)",
+    apiKeyPlaceholder: "Direct key (optional)",
+    saveBtn: "Save",
+  },
+  settings: {
+    appearanceTitle: "Appearance",
+    themeLabel: "Theme",
+    themeSlate: "Slate",
+    themeObsidian: "Obsidian",
+    themeLight: "Light",
+    motionLabel: "Motion",
+    motionFull: "Full",
+    motionSubtle: "Subtle",
+    motionReduced: "Reduced",
+    densityLabel: "Density",
+    densityComfortable: "Comfortable",
+    densityCompact: "Compact",
+    languageTitle: "Language",
+    zhCN: "简体中文",
+    enUS: "English",
+    handoffTitle: "Context Handoff Budget",
+    handoffModeLabel: "Budget Policy",
+    handoffModeRatio: "Proportional to target context window",
+    handoffModeFixed: "Fixed positive integer cap",
+    handoffModeUnlimited: "Lossless unbounded transfer",
+    handoffRatioLabel: "Target window ratio (1–80%)",
+    handoffMaxTokensLabel: "Max handoff tokens",
+    handoffSaveBtn: "Save Handoff Policy",
+    handoffSavedNote: "Saved",
+    handoffInvalidError: "Enter a finite positive value (ratio within 1–80%, fixed cap positive integer).",
+    layoutTitle: "Workspace Layout",
+    resetLayoutBtn: "Reset All Panel Widths & Toggles",
+  },
+  inbox: {
+    title: "Needs you",
+    queueLabel: "Pending queue",
+    emptyHint: "No pending approvals or escalations.",
+    shortcutsHint: "Shortcuts: J/K navigate, 1-9 select option, Enter submit",
+    resolvedTitle: "Resolved",
+    submitBtn: "Submit",
+    cancelBtn: "Decline",
+    reasonPlaceholder: "Provide a reason or note...",
+    answerPlaceholder: "Type a reply for the worker...",
+    requireReasonHint: "Please provide a reason for the selected option.",
+    approvalShelveHint: "You can switch views freely; this approval stays queued in Needs you.",
+    newApprovalNotice: "Workflow launch awaiting approval",
+    goToInboxBtn: "Open Needs You",
+    dismissNoticeBtn: "Dismiss",
+    viewScriptToggle: "View Script Source",
+    hideScriptToggle: "Hide Script Source",
+    rejectReasonPlaceholder: "Rejection reason (optional)...",
+    kindLabels: {
+      workflow_approval: "Launch Approval",
+      acp_permission: "Permission",
+      workflow_ask: "Decision",
+      broker_escalation: "Escalation",
+      teamwork_gate: "Stage Gate",
+    },
+    statusLabels: {
+      pending: "Pending",
+      escalated: "Escalated",
+      answered: "Answered",
+      cancelled: "Declined",
+      expired: "Expired",
+    },
+  },
+};
+
+export function getMessages(locale: Locale = "zh-CN"): PlexusMessages {
+  return locale === "en" ? EN : ZH_CN;
+}

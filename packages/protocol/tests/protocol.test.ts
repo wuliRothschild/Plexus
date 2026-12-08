@@ -1,0 +1,344 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  AgentMessageSchema,
+  CREATE_WORKFLOW_GRAPH_LIMITS,
+  CreateWorkflowCausalityGraphSchema,
+  HarnessProfileSchema,
+  KanbanBoardSchema,
+  KanbanCardSchema,
+  ProviderProfileSchema,
+  ResumeRejectionCodeSchema,
+  StreamFrameSchema,
+  TeamRunSchema,
+  WorkflowNotificationSchema,
+  classifyRuntimeError,
+  detectProviderErrorBannerInText,
+  formatModelRef,
+  isPausableProviderErrorKind,
+  parseModelRef,
+} from "../src/index.js";
+
+describe("@plexus/protocol contracts", () => {
+  it("contains zero node:* imports so it remains browser-safe", () => {
+    const srcDir = join(import.meta.dirname, "..", "src");
+    for (const file of readdirSync(srcDir)) {
+      if (!file.endsWith(".ts")) continue;
+      const content = readFileSync(join(srcDir, file), "utf8");
+      expect(content).not.toMatch(/from\s+["']node:/);
+    }
+  });
+
+  it("enforces bounded CreateWorkflowCausalityGraph limits", () => {
+    const valid = CreateWorkflowCausalityGraphSchema.parse({
+      steps: [{ id: "ask#1", kind: "ask", label: "Research", lane: "actor#1", phase: "p1" }],
+      lanes: [{ id: "actor#1", name: "Researcher" }],
+      participants: [{ id: "part#1", phase: "p1", lane: "actor#1", steps: ["ask#1"] }],
+      handoffs: [],
+      phases: [{ id: "p1", name: "Research" }],
+      phaseEdges: [],
+      exits: ["p1"],
+      holes: [{ siteId: "hole#deadbeef", name: "gap", type: "Verdict", tail: true }],
+    });
+    expect(valid.steps).toHaveLength(1);
+
+    const tooManySteps = Array.from({ length: CREATE_WORKFLOW_GRAPH_LIMITS.maxSteps + 1 }, (_, i) => ({
+      id: `ask#${i + 1}`,
+      kind: "ask" as const,
+      label: `Step ${i + 1}`,
+      lane: "actor#1",
+    }));
+    expect(() =>
+      CreateWorkflowCausalityGraphSchema.parse({
+        steps: tooManySteps,
+        lanes: [{ id: "actor#1", name: "Worker" }],
+        participants: [],
+        handoffs: [],
+      }),
+    ).toThrow();
+  });
+
+  it("validates discriminated WorkflowNotification variants and caps", () => {
+    expect(
+      WorkflowNotificationSchema.parse({
+        kind: "terminal",
+        runId: "dwfrun-1",
+        status: "completed",
+        summary: "Done",
+        resultForm: "json",
+      }).kind,
+    ).toBe("terminal");
+
+    expect(
+      WorkflowNotificationSchema.parse({
+        kind: "escalation",
+        runId: "dwfrun-1",
+        qid: "dwfq-1-1",
+        actor: "Architect",
+        question: "Pick cache policy?",
+        askedAt: Date.now(),
+      }).kind,
+    ).toBe("escalation");
+
+    expect(
+      WorkflowNotificationSchema.parse({
+        kind: "hole",
+        runId: "dwfrun-1",
+        siteId: "hole#12345678",
+        ordinal: 1,
+        name: "nextStep",
+        type: "Plan",
+      }).kind,
+    ).toBe("hole");
+
+    expect(
+      WorkflowNotificationSchema.parse({
+        kind: "stall",
+        runId: "dwfrun-1",
+        sinceMs: 12_000,
+        cap: 4,
+      }).kind,
+    ).toBe("stall");
+
+    expect(() =>
+      WorkflowNotificationSchema.parse({
+        kind: "hole",
+        runId: "dwfrun-1",
+        siteId: "hole#1",
+        ordinal: 1,
+        name: "x",
+        type: "T",
+        prompt: "p".repeat(4_001),
+      }),
+    ).toThrow();
+  });
+
+  it("validates all 7 ZCode resume rejection codes", () => {
+    const codes = [
+      "not_found",
+      "already_running",
+      "superseded",
+      "not_resumable",
+      "script_missing",
+      "compile_failed",
+      "script_mismatch",
+    ];
+    for (const c of codes) {
+      expect(ResumeRejectionCodeSchema.parse(c)).toBe(c);
+    }
+  });
+
+  it("validates Bus, Stream, Kanban, Teamwork, and Provider contracts", () => {
+    const msg = AgentMessageSchema.parse({
+      id: "msg-1",
+      scope: "board:b1",
+      sequence: 1,
+      kind: "mention",
+      fromSessionId: "sess-lead",
+      mentions: ["worker-1"],
+      body: "@worker-1 start phase 1",
+      createdAt: 1000,
+    });
+    expect(msg.kind).toBe("mention");
+
+    const frame = StreamFrameSchema.parse({
+      kind: "usage",
+      sessionId: "sess-1",
+      inputTokens: 1200,
+      outputTokens: 300,
+      prefillTokPerSec: 850,
+      decodeTokPerSec: 120,
+      sequence: 2,
+      timestamp: 1001,
+    });
+    expect(frame.kind).toBe("usage");
+
+    const board = KanbanBoardSchema.parse({
+      id: "b1",
+      name: "Sprint 1",
+      cwd: ".",
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(board.wipLimits["In Progress"]).toBe(4);
+
+    const card = KanbanCardSchema.parse({
+      id: "c1",
+      boardId: "b1",
+      title: "Build core",
+      workspaceMode: "share",
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(card.column).toBe("Backlog");
+
+    const team = TeamRunSchema.parse({
+      id: "t1",
+      title: "Plexus Init",
+      cwd: ".",
+      specProvider: "none",
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    expect(team.currentStage).toBe("Intake");
+
+    const provider = ProviderProfileSchema.parse({
+      id: "custom-gw",
+      displayName: "Custom Gateway",
+      protocol: "anthropic",
+      baseUrl: "http://127.0.0.1:8848/v1",
+      defaultModel: "test-model",
+      vision: true,
+    });
+    expect(provider.vision).toBe(true);
+    expect(() =>
+      ProviderProfileSchema.parse({
+        ...provider,
+        isLocalGateway: true,
+      }),
+    ).toThrow();
+    expect(() =>
+      HarnessProfileSchema.parse({
+        id: "kimi",
+        displayName: "Kimi Code",
+        command: "kimi",
+        args: ["acp"],
+        autoApprovePermissions: true,
+      }),
+    ).toThrow();
+    const validHarness = HarnessProfileSchema.parse({
+      id: "kimi",
+      displayName: "Kimi Code",
+      command: "kimi",
+      args: ["acp"],
+      permissionPolicy: "full-auto",
+    });
+    expect(validHarness.permissionPolicy).toBe("full-auto");
+    expect(validHarness.advertiseFsWrite).toBe(false);
+  });
+
+  it("classifies HTTP 451 / content-moderation blocks as pausable content_blocked without false positives", () => {
+    const vendor451 = classifyRuntimeError(
+      'Internal error: turn failed: 451 {"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}',
+    );
+    expect(vendor451.kind).toBe("content_blocked");
+    expect(vendor451.retryable).toBe(false);
+    expect(isPausableProviderErrorKind(vendor451.kind)).toBe(true);
+
+    const azureFilter = classifyRuntimeError(
+      'HTTP 400 {"error":{"code":"content_filter","message":"The response was filtered."}}',
+    );
+    expect(azureFilter.kind).toBe("content_blocked");
+    expect(isPausableProviderErrorKind(azureFilter.kind)).toBe(true);
+
+    const legal451 = classifyRuntimeError("upstream error: HTTP 451 Unavailable For Legal Reasons");
+    expect(legal451.kind).toBe("content_blocked");
+
+    const unrelated = classifyRuntimeError("Processed 451 tokens in line 451 before bug");
+    expect(unrelated.kind).toBe("fatal");
+    expect(isPausableProviderErrorKind(unrelated.kind)).toBe(false);
+  });
+
+  it("parses and formats canonical harness:provider/model$effort references uniformly", () => {
+    const agyFull = parseModelRef("antigravity:antigravity/gemini-pro-xhigh");
+    expect(agyFull).toEqual({
+      harnessId: "antigravity",
+      providerId: "antigravity",
+      modelId: "gemini-pro-xhigh",
+      baseValue: "antigravity:antigravity/gemini-pro-xhigh",
+      canonical: "antigravity:antigravity/gemini-pro-xhigh",
+    });
+
+    const dshStep = parseModelRef("dsh:vendorx/model-alpha$max");
+    expect(dshStep).toEqual({
+      harnessId: "dsh",
+      providerId: "vendorx",
+      modelId: "model-alpha",
+      effort: "max",
+      baseValue: "dsh:vendorx/model-alpha",
+      canonical: "dsh:vendorx/model-alpha$max",
+    });
+
+    const dshNestedSlash = parseModelRef("dsh:acme-gateway/deepseek/deepseek-chat-flash$MAX");
+    expect(dshNestedSlash).toEqual({
+      harnessId: "dsh",
+      providerId: "acme-gateway",
+      modelId: "deepseek/deepseek-chat-flash",
+      effort: "max",
+      baseValue: "dsh:acme-gateway/deepseek/deepseek-chat-flash",
+      canonical: "dsh:acme-gateway/deepseek/deepseek-chat-flash$max",
+    });
+
+    const agyTwoSeg = parseModelRef("antigravity/gemini-pro-xhigh", {
+      knownHarnessIds: ["antigravity", "dsh"],
+      defaultExternalHarnessId: "dsh",
+      knownProviderIds: ["vendorx"],
+    });
+    expect(agyTwoSeg).toEqual({
+      harnessId: "antigravity",
+      providerId: "antigravity",
+      modelId: "gemini-pro-xhigh",
+      baseValue: "antigravity:antigravity/gemini-pro-xhigh",
+      canonical: "antigravity:antigravity/gemini-pro-xhigh",
+    });
+
+    const providerOnDefault = parseModelRef("vendorx/model-alpha$high", {
+      knownHarnessIds: ["antigravity", "dsh"],
+      defaultExternalHarnessId: "dsh",
+      knownProviderIds: ["vendorx"],
+    });
+    expect(providerOnDefault).toEqual({
+      harnessId: "dsh",
+      providerId: "vendorx",
+      modelId: "model-alpha",
+      effort: "high",
+      baseValue: "dsh:vendorx/model-alpha",
+      canonical: "dsh:vendorx/model-alpha$high",
+    });
+
+    const harnessColon = parseModelRef("antigravity:gemini-pro-xhigh");
+    expect(harnessColon.baseValue).toBe("antigravity:antigravity/gemini-pro-xhigh");
+
+    expect(
+      formatModelRef({
+        harnessId: "antigravity",
+        providerId: "antigravity",
+        modelId: "gemini-pro-xhigh",
+        effort: "XHIGH",
+      }),
+    ).toBe("antigravity:antigravity/gemini-pro-xhigh$xhigh");
+  });
+
+  it("detects zero-tool plain-text provider error banners without false positives on analytical prose", () => {
+    const agyQuota = detectProviderErrorBannerInText(
+      "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h55m12s.\n",
+    );
+    expect(agyQuota?.kind).toBe("usage_limit");
+    expect(agyQuota?.retryable).toBe(true);
+    expect(agyQuota?.retryAfterMs).toBe(((3 * 60 + 55) * 60 + 12) * 1_000);
+
+    const censorshipBanner = detectProviderErrorBannerInText(
+      '{"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}',
+    );
+    expect(censorshipBanner?.kind).toBe("content_blocked");
+
+    const authBanner = detectProviderErrorBannerInText("Please sign in to continue using this runtime.");
+    expect(authBanner?.kind).toBe("auth");
+
+    // Normal analytical prose or long outputs mentioning "quota" or "rate limit" must NOT false-positive.
+    expect(
+      detectProviderErrorBannerInText(
+        "In this cohort study, individual quota sampling was applied across 400 older adults to balance regional strata.",
+      ),
+    ).toBeUndefined();
+    expect(
+      detectProviderErrorBannerInText(
+        "The paper discusses a rate limit on mitochondrial transport in aging skeletal muscle.",
+      ),
+    ).toBeUndefined();
+    expect(
+      detectProviderErrorBannerInText(`⚠ Individual quota reached. ${"x".repeat(900)}`),
+    ).toBeUndefined();
+  });
+});

@@ -1,0 +1,466 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+
+export interface PlexusDatabaseOptions {
+  /** Path to SQLite file or `:memory:` for ephemeral test databases. */
+  dbPath: string;
+}
+
+const SCHEMA_STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS dwf_run (
+    run_id TEXT PRIMARY KEY,
+    parent_session_id TEXT,
+    cwd TEXT,
+    name TEXT,
+    tool_call_id TEXT,
+    script_text TEXT,
+    script_hash TEXT,
+    args_json TEXT,
+    resumed_from TEXT,
+    caps_max_concurrency INTEGER NOT NULL,
+    spent_tokens INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    stop_reason TEXT,
+    superseded_by TEXT,
+    failure_json TEXT,
+    result_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS dwf_actor (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES dwf_run(run_id) ON DELETE CASCADE,
+    site_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    name TEXT,
+    persona_json TEXT,
+    session_id TEXT,
+    resolved_model TEXT,
+    UNIQUE(run_id, site_id, ordinal)
+  )`,
+  `CREATE TABLE IF NOT EXISTS dwf_node (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES dwf_run(run_id) ON DELETE CASCADE,
+    site_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    actor_site_id TEXT,
+    actor_ordinal INTEGER,
+    actor_seq INTEGER,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    error_json TEXT,
+    stats_json TEXT,
+    artifact_id TEXT,
+    input_json TEXT,
+    message_boundary INTEGER,
+    created_at INTEGER,
+    updated_at INTEGER,
+    UNIQUE(run_id, site_id, ordinal)
+  )`,
+  `CREATE INDEX IF NOT EXISTS dwf_node_run_kind_idx ON dwf_node(run_id, kind, id)`,
+  `CREATE INDEX IF NOT EXISTS dwf_node_run_actor_idx ON dwf_node(run_id, actor_site_id, actor_ordinal, actor_seq)`,
+  `CREATE TABLE IF NOT EXISTS dwf_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES dwf_run(run_id) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    time_created INTEGER NOT NULL,
+    UNIQUE(run_id, sequence)
+  )`,
+  `CREATE INDEX IF NOT EXISTS dwf_event_run_seq_idx ON dwf_event(run_id, sequence)`,
+  `CREATE INDEX IF NOT EXISTS dwf_event_artifact_idx ON dwf_event(run_id, json_extract(payload_json, '$.artifactId'), sequence)`,
+  `CREATE TABLE IF NOT EXISTS dwf_driver_session (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES dwf_run(run_id) ON DELETE CASCADE,
+    site_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    resolved_model TEXT,
+    status TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(run_id, site_id, ordinal)
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_bus_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    sender_id TEXT,
+    target_ids_json TEXT,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS plexus_bus_scope_idx ON plexus_bus_events(scope_type, scope_id, sequence)`,
+  `CREATE TABLE IF NOT EXISTS plexus_sessions (
+    session_id TEXT PRIMARY KEY,
+    harness_id TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    actor_name TEXT,
+    native_session_id TEXT,
+    resolved_model TEXT,
+    status TEXT NOT NULL,
+    workspace_id TEXT,
+    cwd TEXT,
+    metadata_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_messages (
+    message_id TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    from_actor TEXT NOT NULL,
+    to_actors_json TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    qid TEXT,
+    metadata_json TEXT,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_escalations (
+    qid TEXT PRIMARY KEY,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_name TEXT,
+    question TEXT NOT NULL,
+    context TEXT,
+    status TEXT NOT NULL,
+    answer TEXT,
+    asked_at INTEGER NOT NULL,
+    answered_at INTEGER
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_artifacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_type TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT,
+    description TEXT,
+    content_type TEXT,
+    bytes INTEGER,
+    uri TEXT,
+    source_path TEXT,
+    spec_json TEXT,
+    primary_flag INTEGER NOT NULL DEFAULT 0,
+    published_at INTEGER NOT NULL,
+    UNIQUE(scope_type, scope_id, artifact_id, version)
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_kanban_boards (
+    board_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    read_only_orchestrator INTEGER NOT NULL DEFAULT 0,
+    wip_limits_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_kanban_cards (
+    card_id TEXT PRIMARY KEY,
+    board_id TEXT NOT NULL REFERENCES plexus_kanban_boards(board_id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    column_name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    assignee_actor TEXT,
+    harness_id TEXT,
+    model TEXT,
+    blocked_by_json TEXT NOT NULL,
+    workspace_mode TEXT NOT NULL DEFAULT 'inherit',
+    workspace_id TEXT,
+    result_summary TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_kanban_leases (
+    card_id TEXT PRIMARY KEY REFERENCES plexus_kanban_cards(card_id) ON DELETE CASCADE,
+    holder_id TEXT NOT NULL,
+    session_id TEXT,
+    acquired_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_team_runs (
+    team_run_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    spec_provider TEXT NOT NULL,
+    spec_ref TEXT,
+    gate_status_json TEXT NOT NULL,
+    delegations_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_team_roles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_run_id TEXT NOT NULL REFERENCES plexus_team_runs(team_run_id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    model TEXT,
+    session_id TEXT,
+    UNIQUE(team_run_id, role, actor_name)
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_workspaces (
+    workspace_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    repo_root TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    branch_name TEXT,
+    base_ref TEXT,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic TEXT NOT NULL,
+    lane_key TEXT,
+    dedupe_key TEXT,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at INTEGER NOT NULL,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS plexus_outbox_ready_idx ON plexus_outbox(status, available_at, id)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS plexus_outbox_dedupe_idx ON plexus_outbox(dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')`,
+  `CREATE TABLE IF NOT EXISTS plexus_interactions (
+    interaction_id TEXT PRIMARY KEY,
+    scope_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    parent_session_id TEXT,
+    actor_name TEXT,
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    context_json TEXT,
+    options_json TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision_json TEXT,
+    responder_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    resolved_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS plexus_interactions_status_idx ON plexus_interactions(status, scope_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS plexus_worker_jobs (
+    job_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    role TEXT,
+    cwd TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    output_schema_json TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    worker_session_id TEXT,
+    text TEXT,
+    structured_result_json TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS plexus_worker_jobs_status_idx ON plexus_worker_jobs(harness_id, status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS plexus_pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    script_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_workflow_run_settings (
+    run_id TEXT PRIMARY KEY REFERENCES dwf_run(run_id) ON DELETE CASCADE,
+    subagent_model TEXT,
+    group_name TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS plexus_session_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    turn_index INTEGER,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS plexus_session_events_session_seq_idx ON plexus_session_events(session_id, seq)`,
+];
+
+/**
+ * Synchronous `node:sqlite` WAL storage owner for all Plexus platform state and DWF journals.
+ */
+export class PlexusDatabase {
+  readonly dbPath: string;
+  private readonly db: DatabaseSync;
+  private readonly statements = new Map<string, StatementSync>();
+  private txDepth = 0;
+  private readonly commitFrames: Array<Array<() => void>> = [];
+  private open = true;
+
+  constructor(options: PlexusDatabaseOptions) {
+    this.dbPath = options.dbPath;
+    if (options.dbPath !== ":memory:") {
+      mkdirSync(dirname(options.dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(options.dbPath);
+    this.configurePragmas();
+    this.migrate();
+  }
+
+  private configurePragmas(): void {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+    `);
+  }
+
+  private migrate(): void {
+    this.transaction(() => {
+      for (const ddl of SCHEMA_STATEMENTS) {
+        this.db.exec(ddl);
+      }
+      const dwfNodeCols = this.db
+        .prepare(`PRAGMA table_info(dwf_node)`)
+        .all() as Array<{ name?: string }>;
+      const colNames = new Set(dwfNodeCols.map((c) => c.name));
+      if (!colNames.has("created_at")) {
+        this.db.exec(`ALTER TABLE dwf_node ADD COLUMN created_at INTEGER`);
+      }
+      if (!colNames.has("updated_at")) {
+        this.db.exec(`ALTER TABLE dwf_node ADD COLUMN updated_at INTEGER`);
+      }
+      const settingsCols = this.db
+        .prepare(`PRAGMA table_info(plexus_workflow_run_settings)`)
+        .all() as Array<{ name?: string }>;
+      const settingsColNames = new Set(settingsCols.map((c) => c.name));
+      if (!settingsColNames.has("group_name")) {
+        this.db.exec(`ALTER TABLE plexus_workflow_run_settings ADD COLUMN group_name TEXT`);
+      }
+      if (!settingsColNames.has("sort_order")) {
+        this.db.exec(
+          `ALTER TABLE plexus_workflow_run_settings ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`,
+        );
+      }
+    });
+  }
+
+  /** Returns cached prepared statement for hot read/write paths. */
+  prepare(sql: string): StatementSync {
+    let stmt = this.statements.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.statements.set(sql, stmt);
+    }
+    return stmt;
+  }
+
+  /** Executes raw DDL or non-parameterized SQL. */
+  exec(sql: string): void {
+    this.db.exec(sql);
+  }
+
+  /**
+   * Registers a side-effect callback to run only after the outermost transaction commits.
+   * Nested savepoints promote callbacks on release and drop them cleanly on rollback.
+   */
+  afterCommit(fn: () => void): void {
+    const activeFrame = this.commitFrames[this.commitFrames.length - 1];
+    if (activeFrame) {
+      activeFrame.push(fn);
+      return;
+    }
+    try {
+      fn();
+    } catch {
+      // Post-commit hooks run best-effort outside DB durability.
+    }
+  }
+
+  /** Runs `fn` atomically using `BEGIN IMMEDIATE` at depth 0 or savepoints when nested. */
+  transaction<T>(fn: () => T): T {
+    const depth = this.txDepth;
+    const sp = `sp_plexus_${depth}`;
+    if (depth === 0) {
+      this.db.exec("BEGIN IMMEDIATE");
+    } else {
+      this.db.exec(`SAVEPOINT ${sp}`);
+    }
+    const frame: Array<() => void> = [];
+    this.commitFrames.push(frame);
+    this.txDepth += 1;
+    try {
+      const result = fn();
+      this.txDepth -= 1;
+      this.commitFrames.pop();
+      if (depth === 0) {
+        this.db.exec("COMMIT");
+        for (const cb of frame) {
+          try {
+            cb();
+          } catch {
+            // Isolate individual post-commit listeners.
+          }
+        }
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        const parentFrame = this.commitFrames[this.commitFrames.length - 1];
+        if (parentFrame && frame.length > 0) {
+          parentFrame.push(...frame);
+        }
+      }
+      return result;
+    } catch (error) {
+      this.txDepth -= 1;
+      this.commitFrames.pop();
+      if (depth === 0) {
+        this.db.exec("ROLLBACK");
+      } else {
+        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      }
+      throw error;
+    }
+  }
+
+  /** Returns active SQLite journal mode (typically `"wal"` for file DBs, `"memory"` for `:memory:`). */
+  journalMode(): string {
+    const row = this.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
+    return String(row?.journal_mode ?? "");
+  }
+
+  /** Direct escape hatch for tightly scoped SQLite helpers. */
+  raw(): DatabaseSync {
+    return this.db;
+  }
+
+  /** Utility helper for running parameterized queries cleanly. */
+  run(sql: string, ...params: SQLInputValue[]): { changes: number | bigint; lastInsertRowid: number | bigint } {
+    return this.prepare(sql).run(...params);
+  }
+
+  /** Returns whether the underlying SQLite handle is still open. */
+  get isOpen(): boolean {
+    return this.open;
+  }
+
+  close(): void {
+    if (!this.open) return;
+    this.open = false;
+    this.statements.clear();
+    this.db.close();
+  }
+}

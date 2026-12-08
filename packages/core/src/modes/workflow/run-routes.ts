@@ -1,0 +1,511 @@
+import { randomUUID } from "node:crypto";
+import {
+  SwitchModelRequestSchema,
+  WORKFLOW_WORKSPACE_LIMITS,
+  type PermissionPolicy,
+} from "@plexus/protocol";
+import { ModelSwitchValidationError } from "../../runtime/model-switch-service.js";
+import type { PlexusDaemon } from "../../daemon/server.js";
+import type {
+  LaunchWorkflowInput,
+  PendingWorkflowApproval,
+  WorkflowRunService,
+  WorkflowSettingsPatchInput,
+} from "./run-service.js";
+
+/**
+ * Registers all `/api/workflows*` HTTP routes cleanly onto `PlexusDaemon`.
+ */
+export function registerWorkflowRoutes(
+  daemon: PlexusDaemon,
+  service: WorkflowRunService,
+): void {
+  daemon.addRoute(async (ctx) => {
+    if (ctx.pathname === "/api/workflows/hub" && ctx.method === "GET") {
+      const cwd = ctx.url.searchParams.get("cwd") ?? undefined;
+      ctx.sendJson(200, { workflows: service.hub.list(cwd) });
+      return true;
+    }
+
+    if (ctx.pathname === "/api/workflows/hub" && ctx.method === "POST") {
+      try {
+        const body = await ctx.readJsonBody<{
+          name?: string;
+          scriptText?: string;
+          scope?: "project" | "global";
+          cwd?: string;
+          description?: string;
+          defaultConcurrency?: number;
+          overwrite?: boolean;
+        }>();
+        const saved = service.hub.save({
+          name: String(body.name ?? ""),
+          scriptText: String(body.scriptText ?? ""),
+          scope: body.scope === "project" ? "project" : "global",
+          ...(body.cwd ? { cwd: body.cwd } : {}),
+          ...(body.description ? { description: body.description } : {}),
+          ...(body.defaultConcurrency !== undefined
+            ? { defaultConcurrency: body.defaultConcurrency }
+            : {}),
+          overwrite: body.overwrite,
+        });
+        ctx.sendJson(201, { workflow: saved, workflows: service.hub.list(body.cwd) });
+      } catch (err) {
+        ctx.sendJson(400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    const hubDeleteMatch = /^\/api\/workflows\/hub\/(project|global)\/([^/]+)$/.exec(
+      ctx.pathname,
+    );
+    if (hubDeleteMatch && ctx.method === "DELETE") {
+      try {
+        const scope = hubDeleteMatch[1] as "project" | "global";
+        const name = decodeURIComponent(hubDeleteMatch[2]!);
+        const cwd = ctx.url.searchParams.get("cwd") ?? undefined;
+        const deleted = service.hub.delete(name, scope, cwd);
+        if (!deleted) {
+          ctx.sendJson(404, { error: `Template "${name}" not found in ${scope} hub` });
+          return true;
+        }
+        ctx.sendJson(200, { ok: true, deleted: true, workflows: service.hub.list(cwd) });
+      } catch (err) {
+        ctx.sendJson(400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    if (ctx.pathname === "/api/workflows/prepare" && ctx.method === "POST") {
+      const body = await ctx.readJsonBody<
+        Parameters<WorkflowRunService["prepare"]>[0] & {
+          name?: string;
+          parentSessionId?: string;
+          maxConcurrency?: number;
+          fallbackModels?: string[];
+          permissionPolicy?: PermissionPolicy;
+          requestApproval?: boolean;
+        }
+      >();
+      const prepared = await service.prepare(body);
+      const { compiled: _compiled, ...serializable } = prepared;
+      let approvalId: string | undefined;
+      if (prepared.ok && body.requestApproval !== false) {
+        for (const existingAppr of service.listPendingApprovalsByScriptHash(prepared.scriptHash)) {
+          if (existingAppr.cwd === body.cwd) {
+            service.deletePendingApproval(existingAppr.approvalId);
+          }
+        }
+        approvalId = `appr_${randomUUID()}`;
+        const parentSessionId =
+          body.parentSessionId?.trim() || daemon.getLatestHostConversationId(body.cwd);
+        const approval: PendingWorkflowApproval = {
+          approvalId,
+          scriptText: prepared.scriptText,
+          scriptHash: prepared.scriptHash,
+          ...(body.name ? { name: body.name } : {}),
+          cwd: body.cwd,
+          ...(parentSessionId ? { parentSessionId } : {}),
+          ...(body.subagentModel ? { subagentModel: body.subagentModel } : {}),
+          ...(body.defaultModel ? { defaultModel: body.defaultModel } : {}),
+          ...(body.maxConcurrency !== undefined ? { maxConcurrency: body.maxConcurrency } : {}),
+          ...(Object.keys(prepared.resolvedArgs).length > 0 ? { args: prepared.resolvedArgs } : {}),
+          ...(body.fallbackModels ? { fallbackModels: body.fallbackModels } : {}),
+          permissionPolicy: body.permissionPolicy ?? daemon.getInheritedHostPermissionPolicy(),
+          ...(prepared.boundedGraph ? { graph: prepared.boundedGraph } : {}),
+          phaseNames: prepared.phaseNames,
+          modelBindings: prepared.modelBindings,
+          declaredArtifacts: prepared.declaredArtifacts,
+          worldRunCommands: prepared.worldRunCommands,
+          createdAt: Date.now(),
+        };
+        service.savePendingApproval(approval);
+        daemon.bus.publish({
+          scope: "global",
+          type: "workflow.approval_pending",
+          payload: { approval },
+        });
+      }
+      ctx.sendJson(200, { prepared: serializable, ...(approvalId ? { approvalId } : {}) });
+      return true;
+    }
+
+    if (ctx.pathname === "/api/workflows/pending-approvals" && ctx.method === "GET") {
+      ctx.sendJson(200, { approvals: service.listPendingApprovals() });
+      return true;
+    }
+
+    const approveMatch = /^\/api\/workflows\/pending-approvals\/([^/]+)\/approve$/.exec(
+      ctx.pathname,
+    );
+    if (approveMatch && ctx.method === "POST") {
+      const approvalId = decodeURIComponent(approveMatch[1]!);
+      const approval = service.getPendingApproval(approvalId);
+      if (!approval) {
+        ctx.sendJson(404, {
+          error: `Pending approval "${approvalId}" not found or already resolved`,
+        });
+        return true;
+      }
+      const body = await ctx.readJsonBody<{
+        subagentModel?: string;
+        maxConcurrency?: number;
+        cwd?: string;
+      }>();
+      service.deletePendingApproval(approvalId);
+      const handle = await service.launch({
+        scriptText: approval.scriptText,
+        cwd: body.cwd ?? approval.cwd,
+        name: approval.name,
+        parentSessionId: approval.parentSessionId,
+        subagentModel: body.subagentModel ?? approval.subagentModel,
+        defaultModel: approval.defaultModel,
+        maxConcurrency: body.maxConcurrency ?? approval.maxConcurrency,
+        args: approval.args,
+        fallbackModels: approval.fallbackModels,
+        permissionPolicy: approval.permissionPolicy,
+        confirmed: true,
+      });
+      daemon.bus.publish({
+        scope: "global",
+        type: "workflow.approval_resolved",
+        payload: {
+          approvalId,
+          scriptHash: approval.scriptHash,
+          approved: true,
+          runId: handle.runId,
+          ...(approval.parentSessionId ? { parentSessionId: approval.parentSessionId } : {}),
+          ...(approval.name ? { runName: approval.name } : {}),
+        },
+      });
+      ctx.sendJson(202, { runId: handle.runId, status: "running" });
+      return true;
+    }
+
+    const rejectMatch = /^\/api\/workflows\/pending-approvals\/([^/]+)\/reject$/.exec(ctx.pathname);
+    if (rejectMatch && ctx.method === "POST") {
+      const approvalId = decodeURIComponent(rejectMatch[1]!);
+      const approval = service.getPendingApproval(approvalId);
+      if (!approval) {
+        ctx.sendJson(404, {
+          error: `Pending approval "${approvalId}" not found or already resolved`,
+        });
+        return true;
+      }
+      const body = await ctx.readJsonBody<{ reason?: string }>();
+      service.deletePendingApproval(approvalId);
+      daemon.bus.publish({
+        scope: "global",
+        type: "workflow.approval_resolved",
+        payload: {
+          approvalId,
+          scriptHash: approval.scriptHash,
+          approved: false,
+          ...(body.reason ? { reason: body.reason } : {}),
+          ...(approval.parentSessionId ? { parentSessionId: approval.parentSessionId } : {}),
+          ...(approval.name ? { runName: approval.name } : {}),
+        },
+      });
+      ctx.sendJson(200, { ok: true, approvalId });
+      return true;
+    }
+
+    if (ctx.pathname === "/api/workflows/launch" && ctx.method === "POST") {
+      const body = await ctx.readJsonBody<LaunchWorkflowInput>();
+      const handle = await service.launch(body);
+      ctx.sendJson(202, { runId: handle.runId, status: "running" });
+      return true;
+    }
+
+    if (ctx.pathname === "/api/workflows/reorder" && ctx.method === "POST") {
+      const body = await ctx.readJsonBody<{ runIds?: unknown }>();
+      if (!Array.isArray(body.runIds) || body.runIds.some((id) => typeof id !== "string")) {
+        ctx.sendJson(400, { error: "runIds must be an array of run ID strings" });
+        return true;
+      }
+      daemon.journal.reorderRuns(body.runIds as string[]);
+      daemon.bus.publish({
+        scope: "global",
+        type: "workflow.metadata_updated",
+        payload: { runIds: body.runIds },
+      });
+      ctx.sendJson(200, { ok: true, summaries: daemon.journal.listRunSummaries() });
+      return true;
+    }
+
+    if (ctx.pathname === "/api/workflows" && ctx.method === "GET") {
+      const includeDetails =
+        ctx.url.searchParams.get("includeDetails") === "1" ||
+        ctx.url.searchParams.get("includeDetails") === "true";
+      const limitParam = ctx.url.searchParams.get("limit");
+      const limit = limitParam !== null ? Number(limitParam) : undefined;
+      ctx.sendJson(200, service.getBatchedWorkflowPayload(includeDetails, limit));
+      return true;
+    }
+
+    const holeDecisionMatch = /^\/api\/workflows\/([^/]+)\/holes\/([^/]+)\/decision$/.exec(
+      ctx.pathname,
+    );
+    if (holeDecisionMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(holeDecisionMatch[1]!);
+      const siteId = decodeURIComponent(holeDecisionMatch[2]!);
+      const run = daemon.journal.getRun(runId);
+      if (!run) {
+        ctx.sendJson(404, { error: `Workflow run "${runId}" not found` });
+        return true;
+      }
+      const body = await ctx.readJsonBody<{ decision?: string }>();
+      const decision = String(body.decision ?? "").trim();
+      if (!decision) {
+        ctx.sendJson(400, { error: "Decision message is required" });
+        return true;
+      }
+      const parentSessionId = run.parentSessionId ?? daemon.getLatestHostConversationId(run.cwd);
+      daemon.bus.publish({
+        scope: `run:${runId}`,
+        type: "workflow.hole_decision",
+        payload: {
+          runId,
+          siteId,
+          ...(run.name ? { runName: run.name } : {}),
+          decision,
+          ...(parentSessionId ? { parentSessionId } : {}),
+        },
+      });
+      ctx.sendJson(200, { ok: true, runId, siteId });
+      return true;
+    }
+
+    const metadataMatch = /^\/api\/workflows\/([^/]+)\/metadata$/.exec(ctx.pathname);
+    if (metadataMatch && ctx.method === "PATCH") {
+      const runId = decodeURIComponent(metadataMatch[1]!);
+      const body = await ctx.readJsonBody<{
+        groupName?: string | null;
+        sortOrder?: number;
+        title?: string;
+      }>();
+      const updated = daemon.journal.updateRunMetadata(runId, {
+        ...(body.groupName !== undefined ? { groupName: body.groupName } : {}),
+        ...(body.sortOrder !== undefined ? { sortOrder: body.sortOrder } : {}),
+        ...(body.title !== undefined ? { title: body.title } : {}),
+      });
+      if (!updated) {
+        ctx.sendJson(404, { error: `Run "${runId}" not found` });
+        return true;
+      }
+      const meta = daemon.journal.getRunMetadata(runId);
+      daemon.bus.publish({
+        scope: `run:${runId}`,
+        type: "workflow.metadata_updated",
+        payload: { runId, meta },
+      });
+      ctx.sendJson(200, { ok: true, meta });
+      return true;
+    }
+
+    const saveTemplateMatch = /^\/api\/workflows\/([^/]+)\/save-template$/.exec(ctx.pathname);
+    if (saveTemplateMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(saveTemplateMatch[1]!);
+      const run = daemon.journal.getRun(runId);
+      if (!run || !run.scriptText) {
+        ctx.sendJson(404, { error: `Run "${runId}" not found or has no scriptText` });
+        return true;
+      }
+      try {
+        const body = await ctx.readJsonBody<{
+          name?: string;
+          scope?: "project" | "global";
+          cwd?: string;
+          description?: string;
+          overwrite?: boolean;
+        }>();
+        const scope = body.scope === "global" ? "global" : "project";
+        const effectiveCwd = body.cwd?.trim() || run.cwd;
+        const saved = service.hub.save({
+          name: body.name?.trim() || run.name || run.runId,
+          scriptText: run.scriptText,
+          scope,
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          ...(body.description ? { description: body.description } : {}),
+          defaultConcurrency: run.caps.maxConcurrency,
+          overwrite: body.overwrite,
+        });
+        ctx.sendJson(201, {
+          workflow: saved,
+          workflows: service.hub.list(effectiveCwd),
+        });
+      } catch (err) {
+        ctx.sendJson(400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    const artifactDetailMatch = /^\/api\/workflows\/([^/]+)\/artifacts\/([^/]+)$/.exec(
+      ctx.pathname,
+    );
+    if (artifactDetailMatch && ctx.method === "GET") {
+      const runId = decodeURIComponent(artifactDetailMatch[1]!);
+      const artifactId = decodeURIComponent(artifactDetailMatch[2]!);
+      const detail = daemon.journal.getWorkflowArtifactDetail(runId, artifactId);
+      if (!detail) {
+        ctx.sendJson(404, {
+          error: `Artifact "${artifactId}" not found for workflow run "${runId}"`,
+        });
+        return true;
+      }
+      ctx.sendJson(200, detail);
+      return true;
+    }
+
+    const actorSwitchMatch = /^\/api\/workflows\/([^/]+)\/actors\/([^/]+)\/([^/]+)\/switch-model$/.exec(
+      ctx.pathname,
+    );
+    if (actorSwitchMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(actorSwitchMatch[1]!);
+      const siteId = decodeURIComponent(actorSwitchMatch[2]!);
+      const ordinalRaw = decodeURIComponent(actorSwitchMatch[3]!);
+      if (!/^\d+$/.test(ordinalRaw)) {
+        ctx.sendJson(400, { error: `Invalid actor ordinal "${ordinalRaw}"` });
+        return true;
+      }
+      const ordinal = Number(ordinalRaw);
+      try {
+        const body = SwitchModelRequestSchema.parse(await ctx.readJsonBody());
+        const res = await service.switchActorModel(runId, siteId, ordinal, body.target);
+        ctx.sendJson(200, { ok: true, ...res });
+      } catch (err) {
+        const status = err instanceof ModelSwitchValidationError ? err.status : 400;
+        ctx.sendJson(status, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    const runMatch = /^\/api\/workflows\/([^/]+)$/.exec(ctx.pathname);
+    if (runMatch && ctx.method === "GET") {
+      const runId = decodeURIComponent(runMatch[1]!);
+      const run = daemon.journal.getRun(runId);
+      if (!run) {
+        ctx.sendJson(404, { error: `Run "${runId}" not found` });
+        return true;
+      }
+      ctx.sendJson(200, {
+        run,
+        projection: service.getLiveRunState(runId) ?? service.projectColdRunState(runId),
+        graph: service.getRunGraph(runId),
+        meta: daemon.journal.getRunMetadata(runId),
+        events: daemon.journal.listEvents(runId, { types: "all", reportItems: "all" }),
+      });
+      return true;
+    }
+    if (runMatch && ctx.method === "DELETE") {
+      const runId = decodeURIComponent(runMatch[1]!);
+      const deleted = await service.deleteRun(runId);
+      if (!deleted) {
+        ctx.sendJson(404, { error: `Run "${runId}" not found` });
+        return true;
+      }
+      ctx.sendJson(200, { ok: true, deleted: true, runId });
+      return true;
+    }
+
+    const resumeMatch = /^\/api\/workflows\/([^/]+)\/resume$/.exec(ctx.pathname);
+    if (resumeMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(resumeMatch[1]!);
+      const body = await ctx.readJsonBody<Record<string, unknown>>();
+      const res = await service.resume(runId, body);
+      ctx.sendJson(res.ok ? 202 : 409, res.ok ? { ok: true, runId: res.handle.runId } : res);
+      return true;
+    }
+
+    const amendMatch = /^\/api\/workflows\/([^/]+)\/amend$/.exec(ctx.pathname);
+    if (amendMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(amendMatch[1]!);
+      const body = await ctx.readJsonBody<{
+        scriptText?: string;
+        name?: string;
+        subagentModel?: string;
+        maxConcurrency?: number;
+      }>();
+      const handle = await service.amend(runId, body.scriptText, body);
+      ctx.sendJson(202, { runId: handle.runId, resumedFrom: runId });
+      return true;
+    }
+
+    const fillMatch = /^\/api\/workflows\/([^/]+)\/holes\/([^/]+)\/fill$/.exec(ctx.pathname);
+    if (fillMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(fillMatch[1]!);
+      const siteId = decodeURIComponent(fillMatch[2]!);
+      const body = await ctx.readJsonBody<{ body: string; filledBy?: string }>();
+      const res = service.fillHole(runId, siteId, body.body, body.filledBy);
+      ctx.sendJson(res.ok ? 200 : 400, res);
+      return true;
+    }
+
+    const stopMatch = /^\/api\/workflows\/([^/]+)\/stop$/.exec(ctx.pathname);
+    if (stopMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(stopMatch[1]!);
+      const body = await ctx.readJsonBody<{ reason?: "user" | "model" | "interrupted" }>();
+      const stopped = await service.stop(runId, body.reason ?? "user");
+      ctx.sendJson(200, { stopped });
+      return true;
+    }
+
+    const settingsMatch = /^\/api\/workflows\/([^/]+)\/settings$/.exec(ctx.pathname);
+    if (settingsMatch && ctx.method === "PATCH") {
+      const runId = decodeURIComponent(settingsMatch[1]!);
+      const body = await ctx.readJsonBody<WorkflowSettingsPatchInput>();
+      const res = await service.updateSettings(runId, body);
+      ctx.sendJson(res.ok ? 200 : res.status, res);
+      return true;
+    }
+
+    const workspaceMatch = /^\/api\/workflows\/([^/]+)\/workspace$/.exec(ctx.pathname);
+    if (workspaceMatch && ctx.method === "GET") {
+      const runId = decodeURIComponent(workspaceMatch[1]!);
+      const run = daemon.journal.getRun(runId);
+      if (!run) {
+        ctx.sendJson(404, { error: `Run "${runId}" not found` });
+        return true;
+      }
+      ctx.sendJson(200, daemon.journal.listWorkspaceNodes(runId));
+      return true;
+    }
+
+    const nodeResultMatch = /^\/api\/workflows\/([^/]+)\/nodes\/([^/]+)\/([^/]+)\/result$/.exec(
+      ctx.pathname,
+    );
+    if (nodeResultMatch && ctx.method === "GET") {
+      const runId = decodeURIComponent(nodeResultMatch[1]!);
+      const siteId = decodeURIComponent(nodeResultMatch[2]!);
+      const ordinalRaw = decodeURIComponent(nodeResultMatch[3]!);
+      if (!/^\d+$/.test(ordinalRaw)) {
+        ctx.sendJson(400, { error: `Invalid node ordinal "${ordinalRaw}"` });
+        return true;
+      }
+      const ordinal = Number(ordinalRaw);
+      const maxBytesParam = ctx.url.searchParams.get("maxBytes");
+      let maxBytes: number = WORKFLOW_WORKSPACE_LIMITS.resultMaxBytes;
+      if (maxBytesParam !== null) {
+        if (!/^\d+$/.test(maxBytesParam) || Number(maxBytesParam) <= 0) {
+          ctx.sendJson(400, { error: `Invalid maxBytes "${maxBytesParam}"` });
+          return true;
+        }
+        maxBytes = Math.min(WORKFLOW_WORKSPACE_LIMITS.resultMaxBytes, Number(maxBytesParam));
+      }
+      const run = daemon.journal.getRun(runId);
+      if (!run) {
+        ctx.sendJson(404, { error: `Run "${runId}" not found` });
+        return true;
+      }
+      const nodeResult = daemon.journal.getWorkspaceNodeResult(runId, siteId, ordinal, maxBytes);
+      if (!nodeResult) {
+        ctx.sendJson(404, { error: `Workspace node "${siteId}@${ordinal}" not found` });
+        return true;
+      }
+      ctx.sendJson(200, nodeResult);
+      return true;
+    }
+
+    return false;
+  });
+}

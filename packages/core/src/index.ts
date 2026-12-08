@@ -1,0 +1,20 @@
+export const PLEXUS_CORE_VERSION = "0.1.1";
+
+export * from "./kernel/index.js";
+export * from "./config/index.js";
+export * from "./storage/index.js";
+export * from "./bus/index.js";
+export * from "./daemon/index.js";
+export * from "./modes/workflow/index.js";
+export * from "./modes/kanban/index.js";
+export * from "./workspace/index.js";
+export * from "./modes/teamwork/index.js";
+export * from "./gateway/model-gateway.js";
+export * from "./runtime/acp-driver.js";
+export * from "./runtime/host-pull-driver.js";
+export * from "./runtime/mcp-injection.js";
+export * from "./runtime/model-catalog.js";
+export * from "./runtime/model-switch-service.js";
+export * from "./runtime/transport-registry.js";
+export * from "./runtime/turn-utils.js";
+export * from "./runtime/zcode-app-server-driver.js";

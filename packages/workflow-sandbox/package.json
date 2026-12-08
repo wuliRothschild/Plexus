@@ -1,0 +1,33 @@
+﻿{
+  "name": "@plexus/workflow-sandbox",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "clean": "node -e \"import('node:fs').then(fs=>fs.rmSync('dist',{recursive:true,force:true}))\"",
+    "pretypecheck": "pnpm --filter @plexus/workflow-engine build",
+    "typecheck": "tsc --noEmit",
+    "pretest": "pnpm --filter @plexus/workflow-engine build",
+    "test": "vitest run tests --reporter=verbose",
+    "coverage": "vitest run tests --coverage",
+    "lint": "oxlint src tests",
+    "lint:fix": "oxlint --write src tests"
+  },
+  "dependencies": {
+    "@plexus/workflow-engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.12",
+    "vitest": "^4.1.5"
+  }
+}

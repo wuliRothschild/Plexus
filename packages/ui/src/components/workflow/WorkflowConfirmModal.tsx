@@ -1,0 +1,319 @@
+import React, { useState } from "react";
+import type { RuntimeModelCatalogEntry } from "@plexus/protocol";
+import { buildWorkflowTimeline, type CreateWorkflowCausalityGraph } from "@plexus/workflow-engine/projections";
+import { getMessages } from "../../i18n/messages.js";
+import { usePlexusStore } from "../../store/plexus-store.js";
+import { RuntimeModelSelector } from "../sessions/RuntimeModelSelector.js";
+
+export interface WorkflowApprovalCardProps {
+  name?: string;
+  scriptHash: string;
+  scriptText?: string;
+  cwd?: string;
+  graph?: CreateWorkflowCausalityGraph;
+  phaseNames: string[];
+  modelBindings: Record<string, string>;
+  declaredArtifacts: Array<{ id: string; kind: string }>;
+  worldRunCommands: string[];
+  runtimeCatalog?: RuntimeModelCatalogEntry[];
+  availableModels?: string[];
+  catalogLoading?: boolean;
+  onRefreshCatalog?: () => Promise<void> | void;
+  defaultMaxConcurrency?: number;
+  variant?: "modal" | "inline";
+  onConfirm: (opts: { subagentModel?: string; maxConcurrency: number }) => void;
+  onCancel: (reason?: string) => void;
+}
+
+export interface WorkflowConfirmModalProps extends Omit<WorkflowApprovalCardProps, "variant"> {
+  open: boolean;
+}
+
+/**
+ * Shared workflow pre-flight approval card supporting both non-blocking inline inbox review
+ * (`variant="inline"`) and standalone modal usage (`WorkflowConfirmModal`).
+ */
+export function WorkflowApprovalCard({
+  name,
+  scriptHash,
+  scriptText,
+  cwd,
+  graph,
+  phaseNames,
+  modelBindings,
+  declaredArtifacts,
+  worldRunCommands,
+  runtimeCatalog,
+  availableModels = [],
+  catalogLoading = false,
+  onRefreshCatalog,
+  defaultMaxConcurrency = 4,
+  variant = "modal",
+  onConfirm,
+  onCancel,
+}: WorkflowApprovalCardProps) {
+  const hasCatalog = Boolean(runtimeCatalog && runtimeCatalog.some((r) => r.models.length > 0));
+  const hasPresetOptions = hasCatalog || availableModels.length > 0;
+  const firstCatalogModel = runtimeCatalog?.find((r) => r.models.length > 0)?.models[0]?.value ?? "";
+
+  const [modelMode, setModelMode] = useState<"unset" | "preset" | "custom">("unset");
+  const [selectedModel, setSelectedModel] = useState<string>(firstCatalogModel || availableModels[0] || "");
+  const [customModel, setCustomModel] = useState<string>("");
+  const [maxConcurrency, setMaxConcurrency] = useState<number>(defaultMaxConcurrency);
+  const [rejectReason, setRejectReason] = useState<string>("");
+  const [showScript, setShowScript] = useState<boolean>(false);
+  const locale = usePlexusStore((s) => s.locale);
+  const allMsg = getMessages(locale);
+  const msg = allMsg.workflow;
+  const inboxMsg = allMsg.inbox;
+
+  const timeline = graph ? buildWorkflowTimeline(graph, undefined) : undefined;
+  const effectivePresetModel = hasCatalog
+    ? selectedModel || firstCatalogModel || availableModels[0] || ""
+    : availableModels.includes(selectedModel)
+      ? selectedModel
+      : (availableModels[0] ?? "");
+  const resolvedSubagentModel =
+    modelMode === "unset"
+      ? undefined
+      : modelMode === "preset"
+        ? effectivePresetModel || undefined
+        : customModel.trim() || undefined;
+
+  return (
+    <div className={variant === "inline" ? "plexus-approval-inline" : "plexus-modal-card"}>
+      <div className="plexus-modal-header">
+        <div>
+          <h3 style={variant === "inline" ? { margin: 0, fontSize: 14 } : undefined}>
+            {name ? `${msg.confirmDialogTitle}: ${name}` : msg.confirmDialogTitle}
+          </h3>
+          <span className="plexus-mono-muted">
+            sha256:{scriptHash.slice(0, 12)}
+            {cwd ? ` · ${cwd}` : ""}
+          </span>
+        </div>
+        <span className="plexus-badge">
+          {(timeline?.stations.length ?? phaseNames.length)} {msg.stagesUnit}
+        </span>
+      </div>
+
+      {variant === "inline" ? (
+        <div className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+          {inboxMsg.approvalShelveHint}
+        </div>
+      ) : null}
+
+      {timeline && timeline.stations.length > 0 ? (
+        <div className="plexus-confirm-section">
+          <div className="plexus-section-label">{msg.executionPlan}</div>
+          <div className="plexus-confirm-stations">
+            {timeline.stations.map((st, idx) => (
+              <div key={st.id} className="plexus-confirm-station">
+                <span className="plexus-station-index">{idx + 1}.</span>
+                <span>{st.naming.name ?? st.id}</span>
+                <span className="plexus-mono-muted">
+                  ({st.pills.length} {msg.actorsUnit})
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="plexus-confirm-section">
+        <div className="plexus-section-label">{msg.modelPolicyLabel}</div>
+        <div className="plexus-radio-row">
+          <label>
+            <input
+              type="radio"
+              name={`wf-model-mode-${scriptHash.slice(0, 8)}`}
+              checked={modelMode === "unset"}
+              onChange={() => setModelMode("unset")}
+            />
+            {msg.policyUnset}
+          </label>
+          <label>
+            <input
+              type="radio"
+              name={`wf-model-mode-${scriptHash.slice(0, 8)}`}
+              checked={modelMode === "preset"}
+              onChange={() => setModelMode("preset")}
+              disabled={!hasPresetOptions}
+            />
+            {msg.policyPreset}
+          </label>
+          <label>
+            <input
+              type="radio"
+              name={`wf-model-mode-${scriptHash.slice(0, 8)}`}
+              checked={modelMode === "custom"}
+              onChange={() => setModelMode("custom")}
+            />
+            {msg.policyCustom}
+          </label>
+        </div>
+        {modelMode === "preset" && hasPresetOptions ? (
+          hasCatalog ? (
+            <RuntimeModelSelector
+              compact
+              showCustomToggle={false}
+              value={effectivePresetModel}
+              onChange={setSelectedModel}
+              runtimeCatalog={runtimeCatalog}
+              availableModels={availableModels}
+              catalogLoading={catalogLoading}
+              onRefreshCatalog={onRefreshCatalog}
+            />
+          ) : (
+            <select
+              aria-label={msg.policyPreset}
+              className="plexus-select"
+              value={effectivePresetModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+            >
+              {availableModels.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          )
+        ) : null}
+        {modelMode === "custom" ? (
+          <input
+            aria-label={msg.policyCustom}
+            className="plexus-input"
+            placeholder={msg.customModelPlaceholder}
+            value={customModel}
+            onChange={(e) => setCustomModel(e.target.value)}
+          />
+        ) : null}
+      </div>
+
+      <div className="plexus-confirm-section plexus-row-between">
+        <div>
+          <div className="plexus-section-label">{msg.maxConcurrency}</div>
+          <div className="plexus-mono-muted">{msg.defaultParallelHint}</div>
+        </div>
+        <div className="plexus-stepper">
+          <button
+            type="button"
+            aria-label={msg.decreaseConcurrency}
+            onClick={() => setMaxConcurrency((c) => Math.max(1, c - 1))}
+          >
+            −
+          </button>
+          <span data-testid="confirm-concurrency-value">{maxConcurrency}</span>
+          <button
+            type="button"
+            aria-label={msg.increaseConcurrency}
+            onClick={() => setMaxConcurrency((c) => Math.min(32, c + 1))}
+          >
+            +
+          </button>
+        </div>
+      </div>
+
+      {Object.keys(modelBindings).length > 0 ? (
+        <div className="plexus-confirm-section">
+          <div className="plexus-section-label">{msg.explicitBindings}</div>
+          <div className="plexus-chip-list">
+            {Object.entries(modelBindings).map(([alias, canonical]) => (
+              <span key={alias} className="plexus-chip">
+                {alias} → {canonical}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {worldRunCommands.length > 0 ? (
+        <div className="plexus-confirm-section">
+          <div className="plexus-section-label">{msg.authorizedCommands}</div>
+          <div className="plexus-chip-list">
+            {worldRunCommands.map((cmd) => (
+              <code key={cmd} className="plexus-chip">
+                {cmd}
+              </code>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {declaredArtifacts.length > 0 ? (
+        <div className="plexus-confirm-section">
+          <div className="plexus-section-label">{msg.declaredArtifacts}</div>
+          <div className="plexus-chip-list">
+            {declaredArtifacts.map((art) => (
+              <span key={art.id} className="plexus-chip">
+                {art.id} ({art.kind})
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {scriptText ? (
+        <div className="plexus-confirm-section">
+          <div>
+            <button
+              type="button"
+              className="plexus-btn-xs"
+              onClick={() => setShowScript((v) => !v)}
+            >
+              {showScript ? inboxMsg.hideScriptToggle : inboxMsg.viewScriptToggle}
+            </button>
+          </div>
+          {showScript ? (
+            <pre className="plexus-code-block" style={{ margin: 0, maxHeight: 220, overflow: "auto" }}>
+              {scriptText}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
+
+      {variant === "inline" ? (
+        <input
+          aria-label={inboxMsg.rejectReasonPlaceholder}
+          className="plexus-input"
+          placeholder={inboxMsg.rejectReasonPlaceholder}
+          value={rejectReason}
+          onChange={(e) => setRejectReason(e.target.value)}
+        />
+      ) : null}
+
+      <div className="plexus-modal-actions">
+        <button
+          type="button"
+          className="plexus-btn-secondary"
+          onClick={() => onCancel(rejectReason.trim() || undefined)}
+        >
+          {msg.cancelBtn}
+        </button>
+        <button
+          type="button"
+          className="plexus-btn-primary"
+          onClick={() => onConfirm({ subagentModel: resolvedSubagentModel, maxConcurrency })}
+        >
+          {msg.approveAndRunBtn}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Modal wrapper around {@link WorkflowApprovalCard} preserved for standalone confirmation flows.
+ */
+export function WorkflowConfirmModal({ open, ...cardProps }: WorkflowConfirmModalProps) {
+  const locale = usePlexusStore((s) => s.locale);
+  const msg = getMessages(locale).workflow;
+
+  if (!open) return null;
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label={msg.confirmDialogTitle} className="plexus-modal-backdrop">
+      <WorkflowApprovalCard {...cardProps} variant="modal" />
+    </div>
+  );
+}

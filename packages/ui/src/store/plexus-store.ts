@@ -1,0 +1,719 @@
+import { create } from "zustand";
+import type { SessionTranscriptEntry } from "@plexus/protocol";
+import type {
+  AgentMessage,
+  BusEventEnvelope,
+  CardLease,
+  InteractionRequest,
+  KanbanBoard,
+  KanbanCard,
+  ProviderProfile,
+  SessionRecord,
+  TeamRun,
+} from "@plexus/protocol";
+import {
+  reduceWorkflowRunsState,
+  type CreateWorkflowCausalityGraph,
+  type WorkflowRunProgressEnvelope,
+  type WorkflowRunsState,
+} from "@plexus/workflow-engine/projections";
+import { persistLocale, readInitialLocale, type Locale } from "../i18n/messages.js";
+
+export interface SavedWorkflowHubItem {
+  id: string;
+  name: string;
+  description: string;
+  source: "project" | "global";
+  filePath: string;
+  defaultConcurrency?: number;
+}
+
+export interface PendingConfirmWorkflow {
+  approvalId?: string;
+  scriptText: string;
+  scriptHash: string;
+  name?: string;
+  cwd: string;
+  parentSessionId?: string;
+  graph?: CreateWorkflowCausalityGraph;
+  phaseNames: string[];
+  modelBindings: Record<string, string>;
+  declaredArtifacts: Array<{ id: string; kind: string }>;
+  worldRunCommands: string[];
+  createdAt?: number;
+}
+
+export interface EscalationItem {
+  qid: string;
+  scope: string;
+  actorId: string;
+  actorName?: string;
+  question: string;
+  context?: string;
+  status: "pending" | "resolved";
+  answer?: string;
+  askedAt: number;
+}
+
+export interface WorkflowMetaItem {
+  name?: string;
+  scriptText?: string;
+  cwd?: string;
+  groupName?: string | null;
+  sortOrder?: number;
+  maxConcurrency?: number;
+  subagentModel?: string | null;
+  createdAt?: number;
+  updatedAt?: number;
+  spentTokens?: number;
+  nodesSettled?: number;
+  nodesTotal?: number;
+  actorsTotal?: number;
+}
+
+export type WorkflowSubView = "overview" | "canvas" | "templates";
+
+function readStorageJsonMap<T extends Record<string, unknown>>(key: string): T {
+  if (typeof window === "undefined") return {} as T;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return {} as T;
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as T)
+      : ({} as T);
+  } catch {
+    return {} as T;
+  }
+}
+
+function writeStorageJsonMap(key: string, map: Record<string, unknown>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(map));
+  } catch {
+    // Ignore storage restriction.
+  }
+}
+
+export interface PlexusUiState {
+  locale: Locale;
+  baseUrl?: string;
+  token?: string;
+  connected: boolean;
+  lastSeq: number;
+  workflowRuns: WorkflowRunsState;
+  workflowGraphs: Record<string, CreateWorkflowCausalityGraph>;
+  workflowMeta: Record<string, WorkflowMetaItem>;
+  workflowSubView: WorkflowSubView;
+  selectedProjectCwd: string | null;
+  workflowSearch: string;
+  rightTabByRunId: Record<string, string>;
+  workspaceTabOpenByRunId: Record<string, boolean>;
+  openedArtifactsByRunId: Record<string, string[]>;
+  savedWorkflows: SavedWorkflowHubItem[];
+  pendingApprovals: PendingConfirmWorkflow[];
+  kanbanBoards: KanbanBoard[];
+  kanbanCards: Record<string, KanbanCard[]>;
+  kanbanLeases: Record<string, CardLease>;
+  teamRuns: TeamRun[];
+  sessions: SessionRecord[];
+  sessionStreams: Record<string, string>;
+  sessionTranscripts: Record<string, SessionTranscriptEntry[]>;
+  messages: AgentMessage[];
+  escalations: EscalationItem[];
+  interactions: InteractionRequest[];
+  providers: ProviderProfile[];
+
+  setLocale: (locale: Locale) => void;
+  setConnection: (baseUrl: string, token: string) => void;
+  setWorkflowRuns: (state: WorkflowRunsState) => void;
+  setWorkflowGraph: (runId: string, graph: CreateWorkflowCausalityGraph) => void;
+  setWorkflowMeta: (runId: string, meta: Partial<WorkflowMetaItem>) => void;
+  setWorkflowSubView: (view: WorkflowSubView) => void;
+  setSelectedProjectCwd: (cwd: string | null) => void;
+  setWorkflowSearch: (query: string) => void;
+  setRightTabForRun: (runId: string, tab: string) => void;
+  setWorkspaceTabOpenForRun: (runId: string, open: boolean) => void;
+  setOpenedArtifactsForRun: (runId: string, artifactIds: string[]) => void;
+  setSessionTranscript: (sessionId: string, entries: SessionTranscriptEntry[]) => void;
+  upsertSessionTranscriptEntry: (sessionId: string, entry: SessionTranscriptEntry) => void;
+  setSavedWorkflows: (items: SavedWorkflowHubItem[]) => void;
+  setPendingApprovals: (items: PendingConfirmWorkflow[]) => void;
+  upsertPendingApproval: (item: PendingConfirmWorkflow) => void;
+  removePendingApproval: (approvalId?: string, scriptHash?: string) => void;
+  removeWorkflowRun: (runId: string) => void;
+  setKanbanBoards: (boards: KanbanBoard[]) => void;
+  setKanbanCards: (boardId: string, cards: KanbanCard[]) => void;
+  setTeamRuns: (runs: TeamRun[]) => void;
+  setSessions: (sessions: SessionRecord[]) => void;
+  setEscalations: (items: EscalationItem[]) => void;
+  setInteractions: (items: InteractionRequest[]) => void;
+  setProviders: (items: ProviderProfile[]) => void;
+  applyWorkflowProgress: (env: WorkflowRunProgressEnvelope) => void;
+  applyBusEnvelope: (envelope: BusEventEnvelope) => void;
+  connectStream: (opts: { baseUrl: string; token: string; scope?: string }) => () => void;
+}
+
+function normalizePendingApprovals(items: PendingConfirmWorkflow[]): PendingConfirmWorkflow[] {
+  return [...items].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+}
+
+function isRunScoped(scope: string | undefined, runId: string): boolean {
+  return scope === runId || scope === `run:${runId}`;
+}
+
+function stripDeletedWorkflowRun(s: PlexusUiState, runId: string): Partial<PlexusUiState> {
+  const nextGraphs = { ...s.workflowGraphs };
+  delete nextGraphs[runId];
+  const nextMeta = { ...s.workflowMeta };
+  delete nextMeta[runId];
+  const wfSessionPrefix = `wf_${runId}_`;
+  const nextRightTab = { ...s.rightTabByRunId };
+  delete nextRightTab[runId];
+  const nextWsOpen = { ...s.workspaceTabOpenByRunId };
+  delete nextWsOpen[runId];
+  const nextOpenedArts = { ...s.openedArtifactsByRunId };
+  delete nextOpenedArts[runId];
+  writeStorageJsonMap("plexus.rightTabByRunId", nextRightTab);
+  writeStorageJsonMap("plexus.workspaceTabOpenByRunId", nextWsOpen);
+  writeStorageJsonMap("plexus.openedArtifactsByRunId", nextOpenedArts);
+  const nextTranscripts = { ...s.sessionTranscripts };
+  for (const key of Object.keys(nextTranscripts)) {
+    if (key.startsWith(wfSessionPrefix)) delete nextTranscripts[key];
+  }
+  return {
+    workflowRuns: {
+      revision: s.workflowRuns.revision + 1,
+      runs: s.workflowRuns.runs.filter((r) => r.runId !== runId),
+    },
+    workflowGraphs: nextGraphs,
+    workflowMeta: nextMeta,
+    rightTabByRunId: nextRightTab,
+    workspaceTabOpenByRunId: nextWsOpen,
+    openedArtifactsByRunId: nextOpenedArts,
+    sessionTranscripts: nextTranscripts,
+    interactions: s.interactions.filter((item) => !isRunScoped(item.scope, runId)),
+    escalations: s.escalations.filter((item) => !isRunScoped(item.scope, runId)),
+    messages: s.messages.filter((item) => !isRunScoped(item.scope, runId)),
+    sessions: s.sessions.filter(
+      (sess) => sess.parentSessionId !== runId && !sess.sessionId.startsWith(wfSessionPrefix),
+    ),
+  };
+}
+
+export const usePlexusStore = create<PlexusUiState>((set, get) => ({
+  locale: readInitialLocale(),
+  connected: false,
+  lastSeq: 0,
+  workflowRuns: { revision: 0, runs: [] },
+  workflowGraphs: {},
+  workflowMeta: {},
+  workflowSubView: "overview",
+  selectedProjectCwd: null,
+  workflowSearch: "",
+  rightTabByRunId: readStorageJsonMap<Record<string, string>>("plexus.rightTabByRunId"),
+  workspaceTabOpenByRunId: readStorageJsonMap<Record<string, boolean>>("plexus.workspaceTabOpenByRunId"),
+  openedArtifactsByRunId: readStorageJsonMap<Record<string, string[]>>("plexus.openedArtifactsByRunId"),
+  savedWorkflows: [],
+  pendingApprovals: [],
+  kanbanBoards: [],
+  kanbanCards: {},
+  kanbanLeases: {},
+  teamRuns: [],
+  sessions: [],
+  sessionStreams: {},
+  sessionTranscripts: {},
+  messages: [],
+  escalations: [],
+  interactions: [],
+  providers: [],
+
+  setLocale: (locale) => {
+    persistLocale(locale);
+    set({ locale });
+  },
+  setConnection: (baseUrl, token) => set({ baseUrl, token }),
+  setWorkflowRuns: (workflowRuns) => set({ workflowRuns }),
+  setWorkflowGraph: (runId, graph) =>
+    set((s) => ({ workflowGraphs: { ...s.workflowGraphs, [runId]: graph } })),
+  setWorkflowMeta: (runId, meta) =>
+    set((s) => ({ workflowMeta: { ...s.workflowMeta, [runId]: { ...s.workflowMeta[runId], ...meta } } })),
+  setWorkflowSubView: (workflowSubView) => set({ workflowSubView }),
+  setSelectedProjectCwd: (selectedProjectCwd) => set({ selectedProjectCwd }),
+  setWorkflowSearch: (workflowSearch) => set({ workflowSearch }),
+  setRightTabForRun: (runId, tab) =>
+    set((s) => {
+      const next = { ...s.rightTabByRunId, [runId]: tab };
+      writeStorageJsonMap("plexus.rightTabByRunId", next);
+      return { rightTabByRunId: next };
+    }),
+  setWorkspaceTabOpenForRun: (runId, open) =>
+    set((s) => {
+      const next = { ...s.workspaceTabOpenByRunId, [runId]: open };
+      writeStorageJsonMap("plexus.workspaceTabOpenByRunId", next);
+      return { workspaceTabOpenByRunId: next };
+    }),
+  setOpenedArtifactsForRun: (runId, artifactIds) =>
+    set((s) => {
+      const next = { ...s.openedArtifactsByRunId, [runId]: artifactIds };
+      writeStorageJsonMap("plexus.openedArtifactsByRunId", next);
+      return { openedArtifactsByRunId: next };
+    }),
+  setSessionTranscript: (sessionId, entries) =>
+    set((s) => ({
+      sessionTranscripts: {
+        ...s.sessionTranscripts,
+        [sessionId]: [...entries].sort((a, b) => a.seq - b.seq),
+      },
+    })),
+  upsertSessionTranscriptEntry: (sessionId, entry) =>
+    set((s) => {
+      const list = s.sessionTranscripts[sessionId] ?? [];
+      const existingIdx = list.findIndex((item) => item.id === entry.id || item.seq === entry.seq);
+      const nextList =
+        existingIdx >= 0
+          ? list.map((item, idx) => (idx === existingIdx ? entry : item))
+          : [...list, entry].sort((a, b) => a.seq - b.seq);
+      return {
+        sessionTranscripts: {
+          ...s.sessionTranscripts,
+          [sessionId]: nextList,
+        },
+      };
+    }),
+  setSavedWorkflows: (savedWorkflows) => set({ savedWorkflows }),
+  setPendingApprovals: (items) => set({ pendingApprovals: normalizePendingApprovals(items) }),
+  upsertPendingApproval: (item) =>
+    set((s) => {
+      const rest = s.pendingApprovals.filter(
+        (x) =>
+          !(
+            (item.approvalId && x.approvalId === item.approvalId) ||
+            (!item.approvalId && x.scriptHash === item.scriptHash && x.cwd === item.cwd)
+          ),
+      );
+      return { pendingApprovals: normalizePendingApprovals([item, ...rest]) };
+    }),
+  removePendingApproval: (approvalId, scriptHash) =>
+    set((s) => ({
+      pendingApprovals: s.pendingApprovals.filter(
+        (x) =>
+          !(
+            (approvalId && x.approvalId === approvalId) ||
+            (!approvalId && scriptHash && x.scriptHash === scriptHash)
+          ),
+      ),
+    })),
+  removeWorkflowRun: (runId) => set((s) => stripDeletedWorkflowRun(s, runId)),
+  setKanbanBoards: (kanbanBoards) => set({ kanbanBoards }),
+  setKanbanCards: (boardId, cards) =>
+    set((s) => ({ kanbanCards: { ...s.kanbanCards, [boardId]: cards } })),
+  setTeamRuns: (teamRuns) => set({ teamRuns }),
+  setSessions: (sessions) => set({ sessions }),
+  setEscalations: (escalations) => set({ escalations }),
+  setInteractions: (interactions) => set({ interactions }),
+  setProviders: (providers) => set({ providers }),
+
+  applyWorkflowProgress: (env) =>
+    set((s) => {
+      const next = reduceWorkflowRunsState(s.workflowRuns, env);
+      return next ? { workflowRuns: next } : {};
+    }),
+
+  applyBusEnvelope: (envelope) => {
+    set((s) => {
+      const updates: Partial<PlexusUiState> = {
+        lastSeq: Math.max(s.lastSeq, envelope.sequence),
+      };
+
+      if (envelope.type === "workflow.approval_pending") {
+        const p = envelope.payload as {
+          approval?: PendingConfirmWorkflow & {
+            boundedGraph?: CreateWorkflowCausalityGraph;
+          };
+        };
+        if (p.approval) {
+          const a = p.approval;
+          const nextItem: PendingConfirmWorkflow = {
+            ...(a.approvalId ? { approvalId: a.approvalId } : {}),
+            scriptText: a.scriptText,
+            scriptHash: a.scriptHash,
+            ...(a.name ? { name: a.name } : {}),
+            cwd: a.cwd,
+            ...(a.parentSessionId ? { parentSessionId: a.parentSessionId } : {}),
+            graph: a.graph ?? a.boundedGraph,
+            phaseNames: a.phaseNames ?? [],
+            modelBindings: a.modelBindings ?? {},
+            declaredArtifacts: a.declaredArtifacts ?? [],
+            worldRunCommands: a.worldRunCommands ?? [],
+            createdAt: a.createdAt ?? envelope.createdAt,
+          };
+          const rest = s.pendingApprovals.filter(
+            (x) =>
+              !(
+                (nextItem.approvalId && x.approvalId === nextItem.approvalId) ||
+                (!nextItem.approvalId &&
+                  x.scriptHash === nextItem.scriptHash &&
+                  x.cwd === nextItem.cwd)
+              ),
+          );
+          updates.pendingApprovals = normalizePendingApprovals([nextItem, ...rest]);
+        }
+      } else if (envelope.type === "workflow.approval_resolved") {
+        const p = envelope.payload as { approvalId?: string; scriptHash?: string };
+        updates.pendingApprovals = s.pendingApprovals.filter(
+          (x) =>
+            !(
+              (p.approvalId && x.approvalId === p.approvalId) ||
+              (p.scriptHash && !p.approvalId && x.scriptHash === p.scriptHash)
+            ),
+        );
+      } else if (envelope.type === "workflow.deleted") {
+        const p = envelope.payload as { runId?: string };
+        if (p.runId) {
+          Object.assign(updates, stripDeletedWorkflowRun(s, p.runId));
+        }
+      } else if (envelope.type === "workflow.graph") {
+        const g = envelope.payload as {
+          runId?: string;
+          graph?: CreateWorkflowCausalityGraph;
+        };
+        if (g.runId && g.graph) {
+          updates.workflowGraphs = { ...s.workflowGraphs, [g.runId]: g.graph };
+        }
+      } else if (envelope.type === "workflow.settings_updated") {
+        const p = envelope.payload as {
+          runId?: string;
+          maxConcurrency?: number;
+          projection?: PlexusUiState["workflowRuns"]["runs"][number];
+        };
+        if (p.runId) {
+          if (typeof p.maxConcurrency === "number") {
+            updates.workflowMeta = {
+              ...s.workflowMeta,
+              [p.runId]: { ...s.workflowMeta[p.runId], maxConcurrency: p.maxConcurrency },
+            };
+          }
+          if (p.projection) {
+            const exists = s.workflowRuns.runs.some((x) => x.runId === p.runId);
+            const runs = exists
+              ? s.workflowRuns.runs.map((x) => (x.runId === p.runId ? p.projection! : x))
+              : [p.projection, ...s.workflowRuns.runs];
+            updates.workflowRuns = { revision: s.workflowRuns.revision + 1, runs };
+          }
+        }
+      } else if (envelope.type === "workflow.progress") {
+        const p = envelope.payload as {
+          envelope?: WorkflowRunProgressEnvelope;
+        };
+        if (p.envelope) {
+          const reduced = reduceWorkflowRunsState(s.workflowRuns, p.envelope);
+          if (reduced) updates.workflowRuns = reduced;
+        }
+      } else if (envelope.type === "workflow.actor_model_switched") {
+        const p = envelope.payload as {
+          runId?: string;
+          projection?: PlexusUiState["workflowRuns"]["runs"][number];
+        };
+        if (p.runId && p.projection) {
+          const exists = s.workflowRuns.runs.some((r) => r.runId === p.runId);
+          updates.workflowRuns = {
+            revision: s.workflowRuns.revision + 1,
+            runs: exists
+              ? s.workflowRuns.runs.map((r) => (r.runId === p.runId ? p.projection! : r))
+              : [p.projection, ...s.workflowRuns.runs],
+          };
+        }
+      } else if (envelope.type === "workflow.metadata_updated") {
+        const p = envelope.payload as { runId?: string; meta?: WorkflowMetaItem };
+        if (p.runId && p.meta) {
+          updates.workflowMeta = {
+            ...s.workflowMeta,
+            [p.runId]: { ...s.workflowMeta[p.runId], ...p.meta },
+          };
+        }
+      } else if (
+        envelope.type.startsWith("workflow.") &&
+        envelope.type !== "workflow.notification" &&
+        envelope.type !== "workflow.hole_decision"
+      ) {
+        const raw = envelope.payload as {
+          runId?: string;
+          event?: { type?: string } & Record<string, unknown>;
+        };
+        if (raw.runId && raw.event?.type) {
+          const reduced = reduceWorkflowRunsState(s.workflowRuns, {
+            runId: raw.runId,
+            sequence: envelope.sequence,
+            eventType: raw.event.type,
+            payload: raw.event,
+          });
+          if (reduced) updates.workflowRuns = reduced;
+        }
+      }
+
+      if (envelope.type === "session.transcript") {
+        const p = envelope.payload as {
+          sessionId?: string;
+          entry?: SessionTranscriptEntry;
+        };
+        if (p.sessionId && p.entry) {
+          const list = s.sessionTranscripts[p.sessionId] ?? [];
+          const existingIdx = list.findIndex(
+            (item) => item.id === p.entry!.id || item.seq === p.entry!.seq,
+          );
+          const nextList =
+            existingIdx >= 0
+              ? list.map((item, idx) => (idx === existingIdx ? p.entry! : item))
+              : [...list, p.entry].sort((a, b) => a.seq - b.seq);
+          updates.sessionTranscripts = {
+            ...s.sessionTranscripts,
+            [p.sessionId]: nextList,
+          };
+        }
+      }
+
+      if (envelope.type === "session.transcript_pruned") {
+        const p = envelope.payload as {
+          sessionId?: string;
+          removedSeqs?: number[];
+          updatedEntry?: SessionTranscriptEntry;
+        };
+        if (p.sessionId) {
+          const removedSet = new Set(Array.isArray(p.removedSeqs) ? p.removedSeqs : []);
+          const list = s.sessionTranscripts[p.sessionId] ?? [];
+          let nextList = list.filter((item) => !removedSet.has(item.seq));
+          if (p.updatedEntry) {
+            const idx = nextList.findIndex(
+              (item) => item.id === p.updatedEntry!.id || item.seq === p.updatedEntry!.seq,
+            );
+            nextList =
+              idx >= 0
+                ? nextList.map((item, i) => (i === idx ? p.updatedEntry! : item))
+                : [...nextList, p.updatedEntry].sort((a, b) => a.seq - b.seq);
+          }
+          updates.sessionTranscripts = {
+            ...s.sessionTranscripts,
+            [p.sessionId]: nextList,
+          };
+        }
+      }
+
+      if (envelope.type === "session.token" || envelope.type === "session.reasoning") {
+        const p = envelope.payload as { sessionId?: string; delta?: string };
+        if (p.sessionId && typeof p.delta === "string") {
+          const prevText = s.sessionStreams[p.sessionId] ?? "";
+          updates.sessionStreams = {
+            ...s.sessionStreams,
+            [p.sessionId]: `${prevText}${p.delta}`,
+          };
+        }
+      }
+
+      if (envelope.type === "session.updated") {
+        const p = envelope.payload as { session?: SessionRecord };
+        if (p.session) {
+          const idx = s.sessions.findIndex((x) => x.sessionId === p.session!.sessionId);
+          updates.sessions =
+            idx >= 0
+              ? s.sessions.map((x, i) => (i === idx ? p.session! : x))
+              : [p.session, ...s.sessions];
+        }
+      }
+
+      if (envelope.type.startsWith("kanban.")) {
+        const p = envelope.payload as {
+          board?: KanbanBoard;
+          card?: KanbanCard;
+          lease?: CardLease;
+          cardId?: string;
+          boardId?: string;
+        };
+        if (p.board) {
+          const others = s.kanbanBoards.filter((b) => b.id !== p.board!.id);
+          updates.kanbanBoards = [p.board, ...others];
+        }
+        if (p.card) {
+          const existing = s.kanbanCards[p.card.boardId] ?? [];
+          const nextCards = [...existing.filter((c) => c.id !== p.card!.id), p.card];
+          updates.kanbanCards = { ...s.kanbanCards, [p.card.boardId]: nextCards };
+        }
+        if (p.lease) {
+          updates.kanbanLeases = { ...s.kanbanLeases, [p.lease.cardId]: p.lease };
+        } else if (envelope.type === "kanban.lease_expired" && p.cardId) {
+          const nextLeases = { ...s.kanbanLeases };
+          delete nextLeases[p.cardId];
+          updates.kanbanLeases = nextLeases;
+        }
+      }
+
+      if (envelope.type.startsWith("team.")) {
+        const p = envelope.payload as { teamRun?: TeamRun };
+        if (p.teamRun) {
+          const others = s.teamRuns.filter((r) => r.id !== p.teamRun!.id);
+          updates.teamRuns = [p.teamRun, ...others];
+        }
+      }
+
+      if (envelope.type === "escalation.raised") {
+        const p = envelope.payload as Omit<EscalationItem, "status">;
+        const nextItem: EscalationItem = {
+          qid: p.qid,
+          scope: envelope.scope,
+          actorId: p.actorId,
+          actorName: p.actorName,
+          question: p.question,
+          context: p.context,
+          status: "pending",
+          askedAt: p.askedAt,
+        };
+        updates.escalations = [
+          ...s.escalations.filter((e) => e.qid !== nextItem.qid),
+          nextItem,
+        ];
+      }
+
+      if (envelope.type === "escalation.resolved") {
+        const p = envelope.payload as { qid: string; answer: string };
+        updates.escalations = s.escalations.map((e) =>
+          e.qid === p.qid ? { ...e, status: "resolved", answer: p.answer } : e,
+        );
+        const baseWf = updates.workflowRuns ?? s.workflowRuns;
+        const scopedRunId = envelope.scope.startsWith("run:")
+          ? envelope.scope.slice("run:".length)
+          : undefined;
+        let nextWf = baseWf;
+        for (const run of baseWf.runs) {
+          if (scopedRunId !== undefined && run.runId !== scopedRunId) continue;
+          if (!run.pendingQuestions?.some((q) => q.qid === p.qid)) continue;
+          const reduced = reduceWorkflowRunsState(nextWf, {
+            runId: run.runId,
+            sequence: run.lastEventSequence,
+            eventType: "escalation-resolved",
+            payload: { type: "escalation-resolved", qid: p.qid, answer: p.answer },
+          });
+          if (reduced) nextWf = reduced;
+        }
+        if (nextWf !== baseWf) {
+          updates.workflowRuns = nextWf;
+        }
+      }
+
+      if (
+        envelope.type === "interaction.raised" ||
+        envelope.type === "interaction.updated" ||
+        envelope.type === "interaction.resolved"
+      ) {
+        const p = envelope.payload as { interaction?: InteractionRequest };
+        if (p.interaction) {
+          const item = p.interaction;
+          const idx = s.interactions.findIndex((x) => x.interactionId === item.interactionId);
+          if (idx === -1) {
+            updates.interactions = [item, ...s.interactions];
+          } else {
+            const next = [...s.interactions];
+            next[idx] = item;
+            updates.interactions = next;
+          }
+        }
+      }
+
+      if (envelope.type.startsWith("message.")) {
+        const p = envelope.payload as {
+          messageId?: string;
+          kind?: AgentMessage["kind"];
+          fromSessionId?: string;
+          fromName?: string;
+          toSessionId?: string;
+          mentions?: string[];
+          qid?: string;
+          body?: string;
+        };
+        if (p.messageId && typeof p.body === "string") {
+          const msg: AgentMessage = {
+            id: p.messageId,
+            scope: envelope.scope,
+            sequence: envelope.sequence,
+            kind: p.kind ?? "peer_send",
+            fromSessionId: p.fromSessionId ?? "unknown",
+            fromName: p.fromName,
+            toSessionId: p.toSessionId,
+            mentions: p.mentions,
+            qid: p.qid,
+            body: p.body,
+            createdAt: envelope.createdAt,
+          };
+          updates.messages = [...s.messages.filter((m) => m.id !== msg.id), msg].slice(-200);
+        }
+      }
+
+      return updates;
+    });
+  },
+
+  connectStream: ({ baseUrl, token, scope }) => {
+    const cleanUrl = baseUrl.replace(/\/+$/, "");
+    set({ baseUrl: cleanUrl, token });
+
+    const scopeQuery = scope ? `&scope=${encodeURIComponent(scope)}` : "";
+    let es: EventSource | undefined;
+    let ws: WebSocket | undefined;
+    let closed = false;
+
+    const connectSse = () => {
+      if (closed || typeof EventSource === "undefined") return;
+      const afterSeq = get().lastSeq;
+      const sseUrl = `${cleanUrl}/events?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}`;
+      es = new EventSource(sseUrl);
+      es.onopen = () => set({ connected: true });
+      es.addEventListener("bus", (evt) => {
+        const parsed = JSON.parse((evt as MessageEvent<string>).data) as BusEventEnvelope;
+        get().applyBusEnvelope(parsed);
+      });
+      es.onerror = () => {
+        set({ connected: false });
+      };
+    };
+
+    if (typeof WebSocket !== "undefined") {
+      const wsProto = cleanUrl.startsWith("https://") ? "wss://" : "ws://";
+      const hostPart = cleanUrl.replace(/^https?:\/\//, "");
+      const afterSeq = get().lastSeq;
+      ws = new WebSocket(
+        `${wsProto}${hostPart}/ws?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}`,
+      );
+      ws.onopen = () => set({ connected: true });
+      ws.onmessage = (evt) => {
+        try {
+          const parsed = JSON.parse(String(evt.data)) as { kind?: string; event?: BusEventEnvelope };
+          if (parsed.kind === "bus_event" && parsed.event) {
+            get().applyBusEnvelope(parsed.event);
+          }
+        } catch {
+          // Ignore malformed frame cleanly.
+        }
+      };
+      ws.onerror = () => {
+        set({ connected: false });
+        ws?.close();
+        connectSse();
+      };
+      ws.onclose = () => {
+        if (!closed && !es) {
+          set({ connected: false });
+          connectSse();
+        }
+      };
+    } else {
+      connectSse();
+    }
+
+    return () => {
+      closed = true;
+      set({ connected: false });
+      ws?.close();
+      es?.close();
+    };
+  },
+}));
