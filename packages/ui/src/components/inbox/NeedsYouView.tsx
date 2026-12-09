@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, Check, GripVertical, Inbox, ShieldAlert, X } from "lucide-react";
+import { AlertCircle, Bell, Check, GripVertical, Inbox, ShieldAlert, X } from "lucide-react";
 import type {
   InteractionDecision,
   InteractionOption,
@@ -9,7 +9,10 @@ import type {
 import { getMessages, type Locale } from "../../i18n/messages.js";
 import type { PendingConfirmWorkflow } from "../../store/plexus-store.js";
 import { CollapsiblePanel } from "../layout/CollapsiblePanel.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
+import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
+import { MarkdownBlocks } from "../sessions/MarkdownBlocks.js";
 import { WorkflowApprovalCard } from "../workflow/WorkflowConfirmModal.js";
 
 export interface NeedsYouViewProps {
@@ -22,6 +25,7 @@ export interface NeedsYouViewProps {
   initialSelectedKey?: string;
   locale?: Locale;
   onRespond?: (interactionId: string, decision: InteractionDecision) => void;
+  onNudgeHole?: (runId: string, holeSiteId: string) => Promise<void> | void;
   onApproveWorkflow?: (
     approval: PendingConfirmWorkflow,
     opts: { subagentModel?: string; maxConcurrency: number },
@@ -67,12 +71,14 @@ export function NeedsYouView({
   initialSelectedKey,
   locale = "zh-CN",
   onRespond,
+  onNudgeHole,
   onApproveWorkflow,
   onRejectWorkflow,
 }: NeedsYouViewProps) {
   const allMsg = getMessages(locale);
   const msg = allMsg.inbox;
   const wfMsg = allMsg.workflow;
+  const [nudgedById, setNudgedById] = useState<Record<string, boolean>>({});
 
   const { combinedPending, resolvedItems } = useMemo(() => {
     const approvalEntries: CombinedPendingEntry[] = [...pendingApprovals]
@@ -231,27 +237,31 @@ export function NeedsYouView({
 
   return (
     <div
-      className="plexus-inbox-layout plexus-view-enter"
+      className="plexus-stage-root plexus-inbox-layout plexus-view-enter"
       tabIndex={0}
       aria-label={msg.title}
       onKeyDown={handleKeyDown}
     >
-      <div className="plexus-panel plexus-row-between" style={{ gap: 10, flexWrap: "wrap" }}>
-        <div className="plexus-row-gap" style={{ gap: 8 }}>
-          <Inbox size={15} style={{ color: "var(--plexus-accent)" }} />
-          <strong style={{ fontSize: 13 }}>{msg.title}</strong>
-          <span className="plexus-badge">{orderedPending.length}</span>
-        </div>
-        <span className="plexus-row-gap plexus-mono-muted" style={{ gap: 6, fontSize: 11 }} title={msg.shortcutsHint}>
-          <kbd className="plexus-kbd">J</kbd>
-          <kbd className="plexus-kbd">K</kbd>
-          <span>{locale === "zh-CN" ? "切换" : "nav"}</span>
-          <kbd className="plexus-kbd">1-9</kbd>
-          <span>{locale === "zh-CN" ? "选项" : "pick"}</span>
-          <kbd className="plexus-kbd">Enter</kbd>
-          <span>{locale === "zh-CN" ? "提交" : "submit"}</span>
-        </span>
-      </div>
+      <WorkbenchViewHeader
+        icon={<Inbox size={15} />}
+        title={msg.title}
+        badge={orderedPending.length}
+        actions={
+          <span
+            className="plexus-row-gap plexus-mono-muted"
+            style={{ gap: 6, fontSize: 11 }}
+            title={msg.shortcutsHint}
+          >
+            <kbd className="plexus-kbd">J</kbd>
+            <kbd className="plexus-kbd">K</kbd>
+            <span>{msg.shortcutNav}</span>
+            <kbd className="plexus-kbd">1-9</kbd>
+            <span>{msg.shortcutPick}</span>
+            <kbd className="plexus-kbd">Enter</kbd>
+            <span>{msg.shortcutSubmit}</span>
+          </span>
+        }
+      />
 
       {orderedPending.length === 0 ? (
         <section className="plexus-panel">
@@ -261,7 +271,13 @@ export function NeedsYouView({
         </section>
       ) : (
         <div className="plexus-inbox-grid">
-          <div className="plexus-inbox-list" role="listbox" aria-label={msg.queueLabel}>
+          <ResizableViewport
+            storageKey="inbox-queue"
+            defaultHeight={560}
+            minHeight={220}
+            className="plexus-inbox-queue-frame"
+          >
+            <div className="plexus-inbox-list" role="listbox" aria-label={msg.queueLabel}>
             {orderedPending.map((entry) => {
               const isActive = activeEntry?.key === entry.key;
               if (entry.kind === "approval") {
@@ -317,19 +333,25 @@ export function NeedsYouView({
                     <span className="plexus-row-nowrap" style={{ gap: 4 }}>
                       <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
                       <span className="plexus-badge">{msg.kindLabels[item.sourceKind]}</span>
+                      {item.sourceKind === "workflow_hole" && item.briefState === "awaiting_agent" ? (
+                        <span className="plexus-mono-muted" style={{ fontSize: 10.5 }}>
+                          {msg.awaitingAgentBriefBadge}
+                        </span>
+                      ) : null}
                     </span>
                     <span
                       className="plexus-mono-muted plexus-row-title-ellipsis"
                       style={{ textAlign: "right" }}
                     >
-                      {item.actorName ?? item.sessionId.slice(0, 12)}
+                      {item.summaryLabel ?? item.actorName ?? item.sessionId.slice(0, 12)}
                     </span>
                   </div>
                   <div className="plexus-inbox-row-title">{item.title}</div>
                 </button>
               );
             })}
-          </div>
+            </div>
+          </ResizableViewport>
 
           {activeEntry?.kind === "approval" ? (
             <section className="plexus-panel plexus-inbox-detail">
@@ -358,6 +380,22 @@ export function NeedsYouView({
           {activeEntry?.kind === "interaction" ? (
             (() => {
               const activeItem = activeEntry.interaction;
+              const isHoleBrief = activeItem.sourceKind === "workflow_hole";
+              const isAwaitingBrief = isHoleBrief && activeItem.briefState === "awaiting_agent";
+              const statusBadgeText = isHoleBrief
+                ? activeItem.briefState === "ready"
+                  ? msg.briefReadyBadge
+                  : msg.awaitingAgentBriefBadge
+                : msg.statusLabels[activeItem.status];
+              const metaParts = [
+                msg.kindLabels[activeItem.sourceKind],
+                ...(activeItem.summaryLabel ? [activeItem.summaryLabel] : []),
+                ...(activeItem.actorName
+                  ? [activeItem.actorName]
+                  : !activeItem.summaryLabel
+                    ? [activeItem.sessionId]
+                    : []),
+              ];
               return (
                 <section className="plexus-panel plexus-inbox-detail">
                   <div className="plexus-row-between" style={{ gap: 8 }}>
@@ -365,25 +403,53 @@ export function NeedsYouView({
                       <ShieldAlert size={14} style={{ color: "var(--plexus-warning)" }} />
                       <strong>{activeItem.title}</strong>
                     </div>
-                    <span className="plexus-badge">{msg.statusLabels[activeItem.status]}</span>
+                    <span className="plexus-badge">{statusBadgeText}</span>
                   </div>
 
                   <div className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
-                    {msg.kindLabels[activeItem.sourceKind]} ·{" "}
-                    {activeItem.actorName ?? activeItem.sessionId}
+                    {metaParts.join(" · ")}
                   </div>
 
-                  <p style={{ margin: 0, lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
-                    {activeItem.prompt}
-                  </p>
+                  <ResizableViewport
+                    storageKey="inbox-brief"
+                    defaultHeight={360}
+                    minHeight={140}
+                    className="plexus-inbox-brief-frame"
+                    bodyClassName="plexus-inbox-brief"
+                  >
+                    <MarkdownBlocks
+                      markdown={activeItem.prompt}
+                      copyLabel={wfMsg.script.copyBtn}
+                      copiedLabel={wfMsg.script.copiedBtn}
+                    />
+                  </ResizableViewport>
 
-                  {activeItem.context ? (
-                    <pre
-                      className="plexus-code-block"
-                      style={{ margin: 0, maxHeight: 160, overflow: "auto" }}
-                    >
-                      {activeItem.context}
-                    </pre>
+                  {isAwaitingBrief ? (
+                    <div className="plexus-confirm-section" style={{ gap: 8 }}>
+                      <div className="plexus-mono-muted" style={{ fontSize: 12 }}>
+                        {msg.awaitingAgentBriefHint}
+                      </div>
+                      {onNudgeHole && activeItem.runId && activeItem.holeSiteId ? (
+                        <div className="plexus-row-gap" style={{ gap: 8 }}>
+                          <button
+                            type="button"
+                            className="plexus-btn"
+                            onClick={() => {
+                              setNudgedById((prev) => ({ ...prev, [activeItem.interactionId]: true }));
+                              void onNudgeHole(activeItem.runId!, activeItem.holeSiteId!);
+                            }}
+                          >
+                            <Bell size={13} />
+                            <span>{msg.nudgeMainAgentBtn}</span>
+                          </button>
+                          {nudgedById[activeItem.interactionId] ? (
+                            <span className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+                              {msg.nudgeSentHint}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
                   ) : null}
 
                   {activeItem.options && activeItem.options.length > 0 ? (
@@ -466,15 +532,42 @@ export function NeedsYouView({
                       <Check size={13} />
                       <span>{msg.submitBtn}</span>
                     </button>
-                    <button
-                      type="button"
-                      className="plexus-btn"
-                      onClick={() => declineItem(activeItem)}
-                    >
-                      <X size={13} />
-                      <span>{msg.cancelBtn}</span>
-                    </button>
+                    {!isAwaitingBrief ? (
+                      <button
+                        type="button"
+                        className="plexus-btn"
+                        onClick={() => declineItem(activeItem)}
+                      >
+                        <X size={13} />
+                        <span>{msg.cancelBtn}</span>
+                      </button>
+                    ) : null}
                   </div>
+
+                  {activeItem.context || activeItem.holeSiteId || activeItem.runId ? (
+                    <CollapsiblePanel title={msg.technicalDetailsToggle} defaultOpen={false}>
+                      <div className="plexus-confirm-section" style={{ gap: 6 }}>
+                        {activeItem.runId || activeItem.holeSiteId ? (
+                          <div className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+                            {activeItem.runId ? `runId: ${activeItem.runId}` : null}
+                            {activeItem.runId && activeItem.holeSiteId ? " · " : null}
+                            {activeItem.holeSiteId ? `holeSiteId: ${activeItem.holeSiteId}` : null}
+                          </div>
+                        ) : null}
+                        {activeItem.context ? (
+                          <ResizableViewport
+                            storageKey="inbox-context"
+                            defaultHeight={220}
+                            minHeight={110}
+                          >
+                            <pre className="plexus-code-block" style={{ margin: 0 }}>
+                              {activeItem.context}
+                            </pre>
+                          </ResizableViewport>
+                        ) : null}
+                      </div>
+                    </CollapsiblePanel>
+                  ) : null}
                 </section>
               );
             })()

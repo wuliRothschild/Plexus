@@ -18,6 +18,7 @@ import {
 import type { SessionTranscriptEntry } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
 import { MarkdownBlocks } from "./MarkdownBlocks.js";
 
 export interface SessionTranscriptListProps {
@@ -223,9 +224,16 @@ function ToolCallCard({ item }: { item: MergedToolCallItem }) {
                   copiedLabel={msg.copiedCodeBtn}
                 />
               </div>
-              <pre className="sc-tool-pre">
-                <code>{formattedArgs}</code>
-              </pre>
+              <ResizableViewport
+                storageKey="session-tool-args"
+                defaultHeight={280}
+                minHeight={110}
+                className="sc-tool-viewport"
+              >
+                <pre className="sc-tool-pre">
+                  <code>{formattedArgs}</code>
+                </pre>
+              </ResizableViewport>
             </div>
           ) : null}
           {item.output ? (
@@ -238,9 +246,16 @@ function ToolCallCard({ item }: { item: MergedToolCallItem }) {
                   copiedLabel={msg.copiedCodeBtn}
                 />
               </div>
-              <pre className="sc-tool-pre is-wrap">
-                <code>{item.output}</code>
-              </pre>
+              <ResizableViewport
+                storageKey="session-tool-output"
+                defaultHeight={300}
+                minHeight={110}
+                className="sc-tool-viewport"
+              >
+                <pre className="sc-tool-pre is-wrap">
+                  <code>{item.output}</code>
+                </pre>
+              </ResizableViewport>
             </div>
           ) : null}
           {item.error ? (
@@ -255,9 +270,16 @@ function ToolCallCard({ item }: { item: MergedToolCallItem }) {
                   copiedLabel={msg.copiedCodeBtn}
                 />
               </div>
-              <pre className="sc-tool-pre is-wrap is-error">
-                <code>{item.error}</code>
-              </pre>
+              <ResizableViewport
+                storageKey="session-tool-error"
+                defaultHeight={260}
+                minHeight={110}
+                className="sc-tool-viewport"
+              >
+                <pre className="sc-tool-pre is-wrap is-error">
+                  <code>{item.error}</code>
+                </pre>
+              </ResizableViewport>
             </div>
           ) : null}
         </div>
@@ -286,7 +308,16 @@ function ReasoningBlock({ text }: { text: string }) {
         </span>
         {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
       </button>
-      {open ? <div className="sc-thinking-body">{text}</div> : null}
+      {open ? (
+        <ResizableViewport
+          storageKey="session-thinking"
+          defaultHeight={280}
+          minHeight={110}
+          className="sc-thinking-viewport"
+        >
+          <div className="sc-thinking-body">{text}</div>
+        </ResizableViewport>
+      ) : null}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-node_modules/
+﻿node_modules/
 **/node_modules/
 dist/
 **/dist/
@@ -15,3 +15,4 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+鏈垎绫讳复鏃舵枃浠跺嵆灏嗗垹闄?

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRightLeft, Check, Globe, LayoutGrid, Palette, RotateCcw } from "lucide-react";
+import { ArrowRightLeft, Check, Globe, LayoutGrid, Palette, RotateCcw, SlidersHorizontal } from "lucide-react";
 import {
   DEFAULT_HANDOFF_BUDGET_RATIO,
   MAX_HANDOFF_BUDGET_RATIO,
@@ -8,6 +8,8 @@ import {
 } from "@plexus/protocol";
 import { getMessages, type Locale } from "../../i18n/messages.js";
 import { CollapsiblePanel } from "../layout/CollapsiblePanel.js";
+import { clearAllSavedViewportSizes } from "../layout/ResizableViewport.js";
+import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { clearAllSavedOrders } from "../layout/sortable.js";
 
 export interface SettingsViewProps {
@@ -57,7 +59,6 @@ export function SettingsView({
   onResetLayout,
 }: SettingsViewProps) {
   const msg = getMessages(locale).settings;
-  const isZh = locale === "zh-CN";
 
   const [mode, setMode] = useState<HandoffPolicy["mode"]>(handoffPolicy?.mode ?? "ratio");
   const [ratioPercent, setRatioPercent] = useState<string>(() =>
@@ -138,28 +139,27 @@ export function SettingsView({
     {
       value: "full",
       label: msg.motionFull,
-      desc: isZh
-        ? "弹性入场、卡片交错浮现、悬停抬升、流光与脉冲状态灯。"
-        : "Spring enter, staggered cards, hover lift, shimmer & pulse beacons.",
+      desc: msg.motionFullDesc,
     },
     {
       value: "subtle",
       label: msg.motionSubtle,
-      desc: isZh
-        ? "仅保留克制的透明度与色彩过渡，关闭位移抬升与循环动画。"
-        : "Calm opacity & color fades only; zero lift, bounce, or loops.",
+      desc: msg.motionSubtleDesc,
     },
     {
       value: "reduced",
       label: msg.motionReduced,
-      desc: isZh
-        ? "即时切换，关闭所有过渡与动画（无障碍优先）。"
-        : "Instant transitions with animations disabled (accessibility).",
+      desc: msg.motionReducedDesc,
     },
   ];
 
   return (
-    <div className="plexus-settings-layout plexus-view-enter">
+    <div className="plexus-stage-root plexus-settings-layout plexus-view-enter">
+      <WorkbenchViewHeader
+        icon={<SlidersHorizontal size={15} />}
+        title={msg.title}
+      />
+
       {/* 1. Appearance: Live Theme Swatches + Live Animated Motion Comparison Lab */}
       <CollapsiblePanel
         title={msg.appearanceTitle}
@@ -418,15 +418,14 @@ export function SettingsView({
         >
           <div className="plexus-row-between" style={{ gap: 12, flexWrap: "wrap" }}>
             <span className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
-              {isZh
-                ? "恢复默认分栏宽度，并重置所有自定义拖拽排序顺序。"
-                : "Restore default pane widths and reset all custom drag-and-drop list orders."}
+              {msg.resetLayoutDesc}
             </span>
             <button
               type="button"
               className="plexus-btn"
               onClick={() => {
                 clearAllSavedOrders();
+                clearAllSavedViewportSizes();
                 onResetLayout();
               }}
             >

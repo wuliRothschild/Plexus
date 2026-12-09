@@ -214,7 +214,7 @@ describe("4-in-1 InteractionStore, InteractionReactor, Bounded Wait/Read & Scope
       kind: "peer_send",
       fromSessionId: "s-a",
       toSessionId: "s-b",
-      body: "临床病例基线表已完成统计，",
+      body: "基准性能汇总表已完成统计，",
     });
     const m2 = broker.send({
       scope: "room:1",

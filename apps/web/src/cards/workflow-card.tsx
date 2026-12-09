@@ -1,7 +1,7 @@
 import React, { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import "@plexus/ui/styles";
-import { WorkflowRunDigest, usePlexusStore } from "@plexus/ui";
+import { GlobalOverlayScrollbars, WorkflowRunDigest, usePlexusStore } from "@plexus/ui";
 import type { CreateWorkflowCausalityGraph, WorkflowRunState } from "@plexus/workflow-engine/projections";
 import { connectMcpAppCard } from "./mcp-bridge.js";
 
@@ -41,6 +41,7 @@ function WorkflowCardApp() {
         run={run}
         graph={workflowGraphs[run.runId] ?? { steps: [], lanes: [], participants: [], handoffs: [] }}
       />
+      <GlobalOverlayScrollbars />
     </div>
   );
 }

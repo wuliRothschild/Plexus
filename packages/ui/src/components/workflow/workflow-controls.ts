@@ -5,6 +5,30 @@ export interface WorkflowRunControlFlags {
   canResume: boolean;
 }
 
+export type EffectiveWorkflowStatus = WorkflowRunState["status"] | "waiting";
+
+/**
+ * Returns true when an active run has one or more checkpoints (`hole<T>()`) waiting on human review.
+ */
+export function isWorkflowWaitingForHole(
+  run: Pick<WorkflowRunState, "status" | "holes">,
+): boolean {
+  return (
+    (run.status === "running" || run.status === "pending") &&
+    Boolean(run.holes?.some((h) => h.state === "waiting"))
+  );
+}
+
+/**
+ * Resolves the UI-facing status of a workflow run so paused-on-hole runs surface as `"waiting"`
+ * rather than misleadingly claiming `"running"`.
+ */
+export function getEffectiveWorkflowStatus(
+  run: Pick<WorkflowRunState, "status" | "holes">,
+): EffectiveWorkflowStatus {
+  return isWorkflowWaitingForHole(run) ? "waiting" : run.status;
+}
+
 export interface WorkflowRunSettingsUpdate {
   maxConcurrency: number;
   subagentModel: string | null;

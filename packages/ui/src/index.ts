@@ -7,13 +7,46 @@ export {
   type CollapsiblePanelProps,
 } from "./components/layout/CollapsiblePanel.js";
 export {
+  ContextMenu,
+  type ContextMenuItem,
+  type ContextMenuProps,
+} from "./components/layout/ContextMenu.js";
+export {
   HoverPreviewCard,
   type HoverPreviewCardProps,
 } from "./components/layout/HoverPreviewCard.js";
 export {
+  GlobalOverlayScrollbars,
+  computeThumbMetrics,
+  intersectRects,
+  isPointerNearRail,
+  isScrollableAxis,
+  type GlobalOverlayScrollbarsProps,
+  type OverlayRailAxis,
+  type OverlayRailVisualState,
+  type ScrollRect,
+} from "./components/layout/OverlayScrollbars.js";
+export {
   ResizableSplitter,
   type ResizableSplitterProps,
 } from "./components/layout/ResizableSplitter.js";
+export {
+  WorkbenchViewHeader,
+  type WorkbenchViewHeaderProps,
+} from "./components/layout/WorkbenchViewHeader.js";
+export {
+  PLEXUS_VIEWPORT_KEY_PREFIX,
+  ResizableViewport,
+  ViewportWidthResizeProvider,
+  clampViewportHeight,
+  clearAllSavedViewportSizes,
+  clearSavedViewportHeight,
+  persistSavedViewportHeight,
+  readSavedViewportHeight,
+  useViewportWidthResize,
+  type ResizableViewportProps,
+  type ViewportWidthResizeContextValue,
+} from "./components/layout/ResizableViewport.js";
 export {
   PLEXUS_ORDER_KEY_PREFIX,
   PLEXUS_SORT_MIME,
@@ -82,8 +115,11 @@ export {
 } from "./components/workflow/WorkflowRunDigest.js";
 export {
   canEditWorkflowRunSettings,
+  getEffectiveWorkflowStatus,
   getWorkflowRunConcurrency,
   getWorkflowRunControlFlags,
+  isWorkflowWaitingForHole,
+  type EffectiveWorkflowStatus,
   type WorkflowRunConcurrencyDisplay,
   type WorkflowRunControlFlags,
   type WorkflowRunSettingsUpdate,
@@ -92,6 +128,10 @@ export {
   WorkflowCompletionCard,
   type WorkflowCompletionCardProps,
 } from "./components/workflow/WorkflowCompletionCard.js";
+export {
+  WorkflowReportList,
+  type WorkflowReportListProps,
+} from "./components/workflow/WorkflowReportList.js";
 export {
   WorkflowScriptTranscriptTab,
   type WorkflowScriptTranscriptTabProps,

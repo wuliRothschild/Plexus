@@ -9,6 +9,8 @@ import {
 } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
+import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import {
   reorderById,
   usePersistedOrder,
@@ -100,12 +102,13 @@ export function KanbanBoardView({
   });
 
   return (
-    <section className="plexus-panel plexus-view-enter" aria-label={msg.title}>
-      <div className="plexus-digest-header">
-        <div className="plexus-row-gap" style={{ gap: 8 }}>
-          <Kanban size={15} style={{ color: "var(--plexus-accent)" }} />
-          <strong>{msg.title}</strong>
-          {boards.length > 0 ? (
+    <section className="plexus-stage-root plexus-view-enter" aria-label={msg.title}>
+      <WorkbenchViewHeader
+        icon={<Kanban size={15} />}
+        title={msg.title}
+        badge={`${boardCards.length} ${msg.cardsUnit}`}
+        actions={
+          boards.length > 0 ? (
             <select
               aria-label={msg.title}
               className="plexus-select"
@@ -120,19 +123,12 @@ export function KanbanBoardView({
             </select>
           ) : (
             <span className="plexus-mono-muted">{msg.noBoard}</span>
-          )}
-        </div>
-        <span className="plexus-badge">
-          {boardCards.length} {msg.cardsUnit}
-        </span>
-      </div>
+          )
+        }
+      />
 
       {onCreateCard && currentBoard ? (
-        <form
-          onSubmit={handleCreate}
-          className="plexus-row-gap"
-          style={{ marginTop: 10, flexWrap: "wrap", gap: 6 }}
-        >
+        <form onSubmit={handleCreate} className="plexus-subcard plexus-kanban-quick-add">
           <input
             aria-label={msg.newCardPlaceholder}
             className="plexus-input"
@@ -160,7 +156,15 @@ export function KanbanBoardView({
         </form>
       ) : null}
 
-      <div className="plexus-kanban-grid" style={{ marginTop: 12 }}>
+      <div className="plexus-panel plexus-kanban-board-panel">
+        <ResizableViewport
+          storageKey="kanban-board"
+          defaultHeight={580}
+          minHeight={260}
+          className="plexus-kanban-viewport-frame"
+          bodyClassName="plexus-kanban-viewport"
+        >
+          <div className="plexus-kanban-grid">
         {KANBAN_COLUMNS.map((column) => {
           const colCards = boardCards.filter((c) => c.column === column);
           const colCollapsed = collapsedCols[column] === true;
@@ -291,6 +295,8 @@ export function KanbanBoardView({
             </div>
           );
         })}
+          </div>
+        </ResizableViewport>
       </div>
     </section>
   );

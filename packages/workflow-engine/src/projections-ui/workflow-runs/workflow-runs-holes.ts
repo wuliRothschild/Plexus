@@ -83,7 +83,14 @@ export function reduceHoleReached(
   const ordinal = typeof ordinalRaw === "number" && Number.isInteger(ordinalRaw) ? ordinalRaw : 0;
   const name = boundedPhaseName(nonEmptyString(payload.name));
   if (siteId === undefined || name === undefined) return run;
-  const type = nonEmptyString(payload.type)?.slice(0, WORKFLOW_RUNS_LIMITS.maxHoleTypeLength);
+  const candidateType =
+    nonEmptyString(payload.valueType) ??
+    nonEmptyString(payload.holeType) ??
+    (() => {
+      const rawType = nonEmptyString(payload.type);
+      return rawType !== undefined && rawType !== "hole-reached" ? rawType : undefined;
+    })();
+  const type = candidateType?.slice(0, WORKFLOW_RUNS_LIMITS.maxHoleTypeLength);
   const prompt = boundedHolePrompt(nonEmptyString(payload.prompt));
   // 到达时刻只能由事件携带（本模块无时钟）；两个键名都认：`reachedAt` 是通知载荷的词，`since` 是投影的词。
   const since = readEpoch(payload.reachedAt) ?? readEpoch(payload.since);

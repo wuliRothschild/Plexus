@@ -1,4 +1,4 @@
-export const PLEXUS_CORE_VERSION = "0.1.1";
+export { PLEXUS_CORE_VERSION } from "./version.js";
 
 export * from "./kernel/index.js";
 export * from "./config/index.js";

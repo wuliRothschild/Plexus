@@ -1,14 +1,19 @@
 import React, { useEffect, useState } from "react";
-import { ChevronRight, FileCode2, GitBranch } from "lucide-react";
+import { ChevronRight, FileCode2, FileText, GitBranch } from "lucide-react";
 import { workflowRunStepCounts, type WorkflowRunState } from "@plexus/workflow-engine/projections";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
+import { getEffectiveWorkflowStatus } from "./workflow-controls.js";
+import { WorkflowReportList } from "./WorkflowReportList.js";
 import { ZCodeArtifactSheetPreview, ZCodeLamp } from "./ZCodePrimitives.js";
 
 export interface WorkflowCompletionCardProps {
   run: WorkflowRunState;
   durationMs?: number;
   title?: string;
+  defaultExpanded?: boolean;
+  defaultReportsExpanded?: boolean;
   onOpenArtifact?: (artifactId: string) => void;
 }
 
@@ -73,10 +78,18 @@ export function WorkflowCompletionCard({
   run,
   durationMs,
   title,
+  defaultExpanded = true,
+  defaultReportsExpanded = false,
   onOpenArtifact,
 }: WorkflowCompletionCardProps) {
   const locale = usePlexusStore((s) => s.locale);
   const msg = getMessages(locale).workflow;
+  const [cardOpen, setCardOpen] = useState(defaultExpanded);
+  const [reportsOpen, setReportsOpen] = useState(defaultReportsExpanded);
+
+  useEffect(() => {
+    setReportsOpen(defaultReportsExpanded);
+  }, [run.runId, defaultReportsExpanded]);
 
   const counts = workflowRunStepCounts(run);
   const artifacts = run.artifacts ?? [];
@@ -100,98 +113,182 @@ export function WorkflowCompletionCard({
   const durationFmt = animDuration !== undefined ? formatDurationParts(animDuration) : undefined;
 
   const baseDelay = 30 * (artifacts.length + 1);
+  const compactSummaryParts = [
+    stepsNum,
+    tokensFmt ? `${tokensFmt.num}${tokensFmt.unit} ${msg.metricTokens}` : undefined,
+  ].filter(Boolean);
 
   return (
     <section
       className="plexus-completion-card wf-motion wf-arrive"
       aria-label={msg.completionTitle}
       data-workflow-completion-card="true"
+      data-collapsed={cardOpen ? "false" : "true"}
     >
-      <header className="wf-card-header" style={{ cursor: "default", paddingBottom: 2 }}>
-        <GitBranch size={14} className="wf-card-icon" />
-        <span className="wf-card-kind">{title ?? msg.completionTitle}</span>
-        <span className="wf-card-actions" style={{ marginLeft: "auto" }}>
-          <ZCodeLamp status={run.status === "completed" ? "done" : run.status === "errored" ? "failed" : "pending"} />
-          <span className={`wf-status-text is-${run.status}`}>{msg.statusLabel[run.status]}</span>
-        </span>
-      </header>
-
-      {artifacts.length > 0 ? (
-        <div className="plexus-artifact-grid" style={{ marginTop: 4 }}>
-          {artifacts.map((art, idx) => {
-            const label = art.title ?? art.id;
-            return (
-              <div key={art.id} className="wf-tile" data-variant="tile">
-                <div
-                  aria-hidden="true"
-                  className="wf-tile-frame wf-arrive"
-                  style={{ animationDelay: `${30 * idx}ms`, animationFillMode: "backwards" }}
-                >
-                  <ZCodeArtifactSheetPreview badge={art.kind} />
-                </div>
-                <button
-                  type="button"
-                  className={`wf-tile-hit ${onOpenArtifact ? "wf-tile-open" : ""}`}
-                  disabled={!onOpenArtifact}
-                  onClick={onOpenArtifact ? () => onOpenArtifact(art.id) : undefined}
-                  style={{ animationDelay: `${30 * idx}ms`, animationFillMode: "backwards" }}
-                  title={`${art.kind} · ${label}`}
-                >
-                  <FileCode2 size={13} className="wf-pill-tile" />
-                  <span className="wf-pill-name is-active">{label}</span>
-                  <span className="wf-mono-tag">v{art.version}</span>
-                  {onOpenArtifact ? (
-                    <span className="wf-pill-go">
-                      <ChevronRight size={12} />
-                    </span>
-                  ) : null}
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-
-      <div className="wf-completion-figures" data-testid="completion-metric-grid">
-        <FigureCell
-          delayMs={baseDelay}
-          label={msg.metricSteps}
-          num={stepsNum}
-        />
-        <FigureCell
-          delayMs={baseDelay + 30}
-          label={msg.metricTokens}
-          num={tokensFmt?.num}
-          unit={tokensFmt?.unit}
-          title={rawTokens !== undefined ? rawTokens.toLocaleString() : undefined}
-        />
-        <FigureCell
-          delayMs={baseDelay + 60}
-          label={msg.metricSubagents}
-          num={actorsFmt?.num}
-          unit={actorsFmt?.unit}
-        />
-        <FigureCell
-          delayMs={baseDelay + 90}
-          label={msg.metricDuration}
-          num={durationFmt?.num}
-          unit={durationFmt?.unit}
-        />
+      <div className="wf-completion-head">
+        <button
+          type="button"
+          className="wf-card-header wf-completion-toggle"
+          aria-expanded={cardOpen}
+          data-testid="completion-card-toggle"
+          onClick={() => setCardOpen((v) => !v)}
+        >
+          <ChevronRight
+            size={13}
+            className="wf-completion-chevron"
+            style={{
+              transform: cardOpen ? "rotate(90deg)" : "none",
+              transition: "transform 160ms var(--wf-ease)",
+            }}
+          />
+          <GitBranch size={14} className="wf-card-icon" />
+          <span className="wf-card-kind">{title ?? msg.completionTitle}</span>
+          {!cardOpen && compactSummaryParts.length > 0 ? (
+            <span className="wf-completion-compact-meta" data-testid="completion-compact-summary">
+              {compactSummaryParts.join(" · ")}
+            </span>
+          ) : null}
+          <span className="wf-card-actions" style={{ marginLeft: "auto" }}>
+            {(() => {
+              const effectiveStatus = getEffectiveWorkflowStatus(run);
+              return (
+                <>
+                  <ZCodeLamp
+                    status={
+                      effectiveStatus === "waiting"
+                        ? undefined
+                        : effectiveStatus === "completed"
+                          ? "done"
+                          : effectiveStatus === "errored"
+                            ? "failed"
+                            : "pending"
+                    }
+                    holeState={effectiveStatus === "waiting" ? "waiting" : undefined}
+                  />
+                  <span className={`wf-status-text is-${effectiveStatus}`}>
+                    {msg.statusLabel[effectiveStatus]}
+                  </span>
+                </>
+              );
+            })()}
+          </span>
+        </button>
       </div>
 
-      {reports.length > 0 ? (
-        <div className="plexus-confirm-section" style={{ marginTop: 8 }}>
-          <div className="plexus-section-label">
-            {msg.reportsTitle} ({reports.length})
+      {cardOpen ? (
+        <ResizableViewport
+          storageKey="completion-body"
+          defaultHeight={460}
+          minHeight={180}
+          bodyClassName="wf-completion-body-scroll"
+        >
+          {artifacts.length > 0 ? (
+            <div className="plexus-artifact-grid" style={{ marginTop: 4 }}>
+              {artifacts.map((art, idx) => {
+                const label = art.title ?? art.id;
+                return (
+                  <div key={art.id} className="wf-tile" data-variant="tile">
+                    <div
+                      aria-hidden="true"
+                      className="wf-tile-frame wf-arrive"
+                      style={{ animationDelay: `${30 * idx}ms`, animationFillMode: "backwards" }}
+                    >
+                      <ZCodeArtifactSheetPreview badge={art.kind} />
+                    </div>
+                    <button
+                      type="button"
+                      className={`wf-tile-hit ${onOpenArtifact ? "wf-tile-open" : ""}`}
+                      disabled={!onOpenArtifact}
+                      onClick={onOpenArtifact ? () => onOpenArtifact(art.id) : undefined}
+                      style={{ animationDelay: `${30 * idx}ms`, animationFillMode: "backwards" }}
+                      title={`${art.kind} · ${label}`}
+                    >
+                      <FileCode2 size={13} className="wf-pill-tile" />
+                      <span className="wf-pill-name is-active">{label}</span>
+                      <span className="wf-mono-tag">v{art.version}</span>
+                      {onOpenArtifact ? (
+                        <span className="wf-pill-go">
+                          <ChevronRight size={12} />
+                        </span>
+                      ) : null}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          <div className="wf-completion-figures" data-testid="completion-metric-grid">
+            <FigureCell
+              delayMs={baseDelay}
+              label={msg.metricSteps}
+              num={stepsNum}
+            />
+            <FigureCell
+              delayMs={baseDelay + 30}
+              label={msg.metricTokens}
+              num={tokensFmt?.num}
+              unit={tokensFmt?.unit}
+              title={rawTokens !== undefined ? rawTokens.toLocaleString() : undefined}
+            />
+            <FigureCell
+              delayMs={baseDelay + 60}
+              label={msg.metricSubagents}
+              num={actorsFmt?.num}
+              unit={actorsFmt?.unit}
+            />
+            <FigureCell
+              delayMs={baseDelay + 90}
+              label={msg.metricDuration}
+              num={durationFmt?.num}
+              unit={durationFmt?.unit}
+            />
           </div>
-          <ul className="plexus-report-list">
-            {reports.map((rep) => (
-              <li key={`${rep.siteId}@${rep.ordinal}`} className="plexus-report-item">
-                <code>{rep.preview}</code>
-              </li>
-            ))}
-          </ul>
-        </div>
+
+          {reports.length > 0 ? (
+            <div className="plexus-confirm-section wf-completion-reports" style={{ marginTop: 8 }}>
+              <div className="wf-completion-reports-head">
+                <button
+                  type="button"
+                  className="wf-completion-reports-toggle"
+                  aria-expanded={reportsOpen}
+                  data-testid="completion-reports-toggle"
+                  onClick={() => setReportsOpen((v) => !v)}
+                >
+                  <ChevronRight
+                    size={12}
+                    style={{
+                      transform: reportsOpen ? "rotate(90deg)" : "none",
+                      transition: "transform 160ms var(--wf-ease)",
+                    }}
+                  />
+                  <FileText size={12} />
+                  <span>{msg.reportsTitle}</span>
+                  <span className="plexus-badge">{reports.length}</span>
+                </button>
+                {onOpenArtifact ? (
+                  <button
+                    type="button"
+                    className="plexus-btn-xs"
+                    data-testid="completion-reports-open-all"
+                    onClick={() => onOpenArtifact("__reports__")}
+                  >
+                    {msg.viewFullReportsBtn}
+                  </button>
+                ) : null}
+              </div>
+              {reportsOpen ? (
+                <WorkflowReportList
+                  key={run.runId}
+                  reports={reports}
+                  testId="completion-reports-list"
+                  storageKey="completion-reports"
+                  defaultHeight={420}
+                />
+              ) : null}
+            </div>
+          ) : null}
+        </ResizableViewport>
       ) : null}
     </section>
   );

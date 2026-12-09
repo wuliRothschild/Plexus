@@ -8,6 +8,8 @@ import type { CreateWorkflowCausalityGraph, WorkflowRunState } from "@plexus/wor
 import {
   FACE_COLORS,
   WorkflowAgentFace,
+  WorkflowArtifactViewer,
+  WorkflowArtifactsDock,
   WorkflowCompletionCard,
   WorkflowConfirmModal,
   WorkflowHubView,
@@ -25,7 +27,12 @@ afterEach(() => {
   cleanup();
   resetWorkspaceEntryOpenState();
   resetWorkspaceResultCache();
-  usePlexusStore.setState({ locale: "zh-CN" });
+  usePlexusStore.setState({
+    locale: "zh-CN",
+    lastSeq: 0,
+    workflowMeta: {},
+    interactions: [],
+  });
 });
 
 function walkFiles(dir: string): string[] {
@@ -253,7 +260,7 @@ describe("@plexus/ui workflow components", () => {
     );
 
     expect(screen.getByText("Release Pipeline")).toBeInTheDocument();
-    expect(screen.getByText("运行中")).toBeInTheDocument();
+    expect(screen.getByText("等待确认")).toBeInTheDocument();
     expect(container.querySelector(".wf-timeline")).toBeInTheDocument();
     expect(container.querySelector(".plexus-station-card")).not.toBeInTheDocument();
     expect(container.querySelectorAll('[data-testid="workflow-agent-pill"].wf-pill').length).toBeGreaterThanOrEqual(2);
@@ -364,6 +371,13 @@ describe("@plexus/ui workflow components", () => {
     fireEvent.click(screen.getByText("回复"));
     expect(onReplyEscalation).toHaveBeenCalledWith("q-ui-1", "Use SQLite WAL");
 
+    // Frontstage keeps raw hole prompt, hole# id, and TS code input tucked inside Developer Options
+    expect(screen.queryByText("Provide release approval note")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Fill code for hole-review")).not.toBeInTheDocument();
+    expect(screen.getByText(/等待确认/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("开发者选项"));
+    expect(screen.getByText("Provide release approval note")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Fill code for hole-review"), {
       target: { value: "Approved v1.0" },
     });
@@ -381,14 +395,37 @@ describe("@plexus/ui workflow components", () => {
 
   it("switches UI locale cleanly between zh-CN and en", () => {
     usePlexusStore.getState().setLocale("en");
-    render(
+    const { rerender } = render(
       <WorkflowRunSidePane
-        run={sampleRun}
+        run={{ ...sampleRun, holes: [] }}
         graph={sampleGraph}
       />,
     );
     expect(screen.getByText("Running")).toBeInTheDocument();
     expect(screen.getByText(/turn 3 · ReadFile/)).toBeInTheDocument();
+
+    rerender(<WorkflowRunSidePane run={sampleRun} graph={sampleGraph} />);
+    expect(screen.getByText("Waiting for review")).toBeInTheDocument();
+  });
+
+  it("hydrates live workflowMeta title from workflow.notification started events", () => {
+    usePlexusStore.setState({ workflowMeta: {} });
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 101,
+      createdAt: 1700000000000,
+      scope: "run:dwfrun-live-meta",
+      type: "workflow.notification",
+      payload: {
+        kind: "started",
+        runId: "dwfrun-live-meta",
+        name: "架构重构实时工作流",
+        cwd: "/repo/demo-workspace",
+        maxConcurrency: 6,
+      },
+    });
+    const meta = usePlexusStore.getState().workflowMeta["dwfrun-live-meta"];
+    expect(meta?.name).toBe("架构重构实时工作流");
+    expect(meta?.maxConcurrency).toBe(6);
   });
 
   it("renders WorkflowCompletionCard unavailable figures as '—' never '0'", () => {
@@ -968,7 +1005,7 @@ describe("@plexus/ui workflow components", () => {
           qid: "esc_stale_123",
           actorSiteId: "lane-arch",
           actorOrdinal: 1,
-          actorName: "worker-2",
+          actorName: "文献查重员·2",
           question: "子代理因提供方拦截已暂停",
           context: "451 censorship_blocked",
           askedAt: Date.now(),
@@ -1017,5 +1054,107 @@ describe("@plexus/ui workflow components", () => {
       .getState()
       .workflowRuns.runs.find((r) => r.runId === sampleRun.runId);
     expect(updatedRun?.pendingQuestions ?? []).toHaveLength(0);
+  });
+
+  it("normalizes workflow.metadata_updated title into workflowMeta.name and clears empty titles", () => {
+    const runId = "dwfrun_meta_sync_test";
+    usePlexusStore.setState({ workflowMeta: {} });
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 60,
+      createdAt: Date.now(),
+      scope: `run:${runId}`,
+      type: "workflow.metadata_updated",
+      payload: { runId, meta: { runId, title: "重命名后的工作流" } },
+    });
+    expect(usePlexusStore.getState().workflowMeta[runId]?.name).toBe("重命名后的工作流");
+
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 61,
+      createdAt: Date.now(),
+      scope: `run:${runId}`,
+      type: "workflow.metadata_updated",
+      payload: { runId, meta: { runId, name: "" } },
+    });
+    expect(usePlexusStore.getState().workflowMeta[runId]?.name).toBeUndefined();
+  });
+
+  it("supports collapsible WorkflowCompletionCard, default-collapsed bounded stage reports, and collapsible transcript sections", () => {
+    usePlexusStore.setState({ locale: "zh-CN" });
+    const onOpenArtifact = vi.fn();
+    const longPreview = "阶段分析结果摘要行\n".repeat(12) + "A".repeat(120);
+    const runWithLongReports: WorkflowRunState = {
+      ...sampleRun,
+      runId: "dwfrun-collapse-ui",
+      status: "completed",
+      usage: { spentTokens: 12_400, nodesUsed: 3 },
+      reports: [
+        { siteId: "phase-explore", ordinal: 1, preview: longPreview },
+        { siteId: "phase-verify", ordinal: 2, preview: "复核通过" },
+      ],
+    };
+
+    const { container } = render(
+      <>
+        <WorkflowCompletionCard run={runWithLongReports} onOpenArtifact={onOpenArtifact} />
+        <WorkflowArtifactsDock
+          run={runWithLongReports}
+          defaultExpanded={true}
+          onOpenArtifact={onOpenArtifact}
+        />
+        <WorkflowArtifactViewer
+          runId={runWithLongReports.runId}
+          artifactId="__reports__"
+          run={runWithLongReports}
+        />
+        <WorkflowScriptTranscriptTab
+          run={runWithLongReports}
+          scriptText={'phase("调研");'}
+          onOpenWorkspaceTab={vi.fn()}
+        />
+      </>,
+    );
+
+    // 1. Completion card starts expanded with figures visible & top-right /// resize handle, and stage reports start collapsed.
+    const cardToggle = screen.getByTestId("completion-card-toggle");
+    expect(cardToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".wf-completion-figures")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-completion-body")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-artifacts-dock")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-artifact-viewer")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-transcript-script")).toBeInTheDocument();
+    expect(screen.queryByTestId("completion-reports-list")).not.toBeInTheDocument();
+
+    // 2. Clicking reports toggle opens bounded stage report list & allows expanding/collapsing long preview item.
+    const reportsToggle = screen.getByTestId("completion-reports-toggle");
+    expect(reportsToggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(reportsToggle);
+    expect(reportsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId("completion-reports-list")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-completion-reports")).toBeInTheDocument();
+
+    const expandItemBtns = screen.getAllByRole("button", { name: "展开" });
+    expect(expandItemBtns.length).toBeGreaterThanOrEqual(1);
+    const firstCodeEl = screen.getByTestId("completion-reports-list").querySelector(".plexus-report-code");
+    expect(firstCodeEl?.classList.contains("is-clamped")).toBe(true);
+    fireEvent.click(expandItemBtns[0]!);
+    expect(firstCodeEl?.classList.contains("is-clamped")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "收起" }));
+    expect(firstCodeEl?.classList.contains("is-clamped")).toBe(true);
+
+    // 3. View-all button opens reports summary tab without collapsing header.
+    fireEvent.click(screen.getByTestId("completion-reports-open-all"));
+    expect(onOpenArtifact).toHaveBeenCalledWith("__reports__");
+
+    // 4. Collapsing WorkflowCompletionCard hides figures/reports and shows compact summary.
+    fireEvent.click(cardToggle);
+    expect(cardToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".wf-completion-figures")).not.toBeInTheDocument();
+    expect(screen.getByTestId("completion-compact-summary")).toBeInTheDocument();
+
+    // 5. Transcript tab starts with Stage Reports collapsed and expands on click with its /// handle.
+    expect(screen.queryByTestId("transcript-reports-list")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /阶段汇报 \(2\)/ }));
+    expect(screen.getByTestId("transcript-reports-list")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-transcript-reports")).toBeInTheDocument();
   });
 });

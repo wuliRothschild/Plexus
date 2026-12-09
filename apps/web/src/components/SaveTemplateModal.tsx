@@ -56,11 +56,7 @@ export function SaveTemplateModal({
     const trimmedName = name.trim();
     const trimmedScript = scriptText.trim();
     if (!trimmedName || !trimmedScript) {
-      setError(
-        locale === "zh-CN"
-          ? "请填写模板名称和工作流脚本内容"
-          : "Template name and script text are required",
-      );
+      setError(msg.workflow.templateRequiredError);
       return;
     }
     setBusy(true);

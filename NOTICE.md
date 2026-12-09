@@ -8,10 +8,6 @@ Plexus integrates and adapts components from upstream ZCode (Apache License 2.0)
   - apps/zcode-cli/packages/dynamic-workflow-runtime -> packages/workflow-sandbox
   - Pure display bounds & workflow timeline projections -> packages/workflow-engine & packages/ui
 
-Additional design acknowledgments (no upstream code copied):
-- Hermes Agent (https://github.com/NousResearch/hermes-agent, MIT License)
-- Antigravity (Kanban, Swarm, and Teamwork orchestration inspiration)
-
 ---
 # ZCode 相关功能说明与第三方组件声明
 

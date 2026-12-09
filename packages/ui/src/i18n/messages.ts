@@ -47,11 +47,21 @@ export interface PlexusMessages {
     expandPaneWidth: string;
     restorePaneWidth: string;
     splitterTooltip: string;
+    viewportResizeLabel: string;
+    viewportResizeHint: string;
     projectAll: string;
     filterByProject: string;
     searchRunsPlaceholder: string;
-    moveUp: string;
-    moveDown: string;
+    rename: string;
+    renamePlaceholder: string;
+    copyRunId: string;
+    runIdCopied: string;
+    openCanvas: string;
+    updatedLabel: string;
+    modelLabel: string;
+    sessionIdLabel: string;
+    dragReorderHint: string;
+    contextMenuHint: string;
     groupAssign: string;
     ungrouped: string;
     groupPlaceholder: string;
@@ -93,14 +103,13 @@ export interface PlexusMessages {
     };
   };
   workflow: {
-    statusLabel: Record<"pending" | "running" | "completed" | "errored" | "stopped", string>;
+    statusLabel: Record<"pending" | "running" | "waiting" | "completed" | "errored" | "stopped", string>;
     defaultTitle: string;
     phasesUnit: string;
     holesUnit: string;
     subagentsUnit: string;
     stepsUnit: string;
-    moreActorsPrefix: string;
-    moreActorsSuffix: string;
+    moreActorsLabel: string;
     configBtn: string;
     pauseBtn: string;
     resumeBtn: string;
@@ -162,18 +171,27 @@ export interface PlexusMessages {
     workingSubagents: string;
     artifactsUnit: string;
     tasksUnit: string;
-    turnLabel: string;
+    turnToolLabel: string;
     sessionBtn: string;
     holeHoverPrefix: string;
     holeHoverSuffix: string;
-    openHoleTitle: string;
+    waitingReviewTitle: string;
+    waitingAgentBriefBadge: string;
+    briefReadyBadge: string;
+    waitingAgentBriefNotice: string;
+    briefReadyNotice: string;
+    openNeedsYouBtn: string;
+    nudgeMainAgentBtn: string;
+    holeNudgeSent: string;
+    developerOptionsToggle: string;
+    internalPromptLabel: string;
+    holeIdLabel: string;
     fillHoleBtn: string;
     fillHolePlaceholder: string;
     holeDecisionLabel: string;
     holeDecisionPlaceholder: string;
     sendHoleDecisionBtn: string;
     holeDecisionSent: string;
-    advancedCodeFillToggle: string;
     providerPausedTitle: string;
     resumeRetryBtn: string;
     escalationTitle: string;
@@ -255,6 +273,10 @@ export interface PlexusMessages {
     createTemplateBtn: string;
     deleteTemplateBtn: string;
     confirmDeleteTemplate: string;
+    viewFullReportsBtn: string;
+    expandItemBtn: string;
+    collapseItemBtn: string;
+    templateRequiredError: string;
   };
   kanban: {
     title: string;
@@ -340,8 +362,18 @@ export interface PlexusMessages {
     filterAll: string;
     openingNative: string;
     closeLightbox: string;
+    usageSummaryTitle: string;
+    usageThought: string;
+    reorderHint: string;
+    openedNativeExact: string;
+    openedNativeCopiedHint: string;
+    openedNativeWindow: string;
   };
   providers: {
+    title: string;
+    kpiRuntimes: string;
+    kpiProviders: string;
+    kpiMcp: string;
     runtimesTitle: string;
     adaptersTitle: string;
     gatewayLabel: string;
@@ -428,6 +460,7 @@ export interface PlexusMessages {
     saveBtn: string;
   };
   settings: {
+    title: string;
     appearanceTitle: string;
     themeLabel: string;
     themeSlate: string;
@@ -435,8 +468,11 @@ export interface PlexusMessages {
     themeLight: string;
     motionLabel: string;
     motionFull: string;
+    motionFullDesc: string;
     motionSubtle: string;
+    motionSubtleDesc: string;
     motionReduced: string;
+    motionReducedDesc: string;
     densityLabel: string;
     densityComfortable: string;
     densityCompact: string;
@@ -454,6 +490,7 @@ export interface PlexusMessages {
     handoffSavedNote: string;
     handoffInvalidError: string;
     layoutTitle: string;
+    resetLayoutDesc: string;
     resetLayoutBtn: string;
   };
   inbox: {
@@ -461,6 +498,9 @@ export interface PlexusMessages {
     queueLabel: string;
     emptyHint: string;
     shortcutsHint: string;
+    shortcutNav: string;
+    shortcutPick: string;
+    shortcutSubmit: string;
     resolvedTitle: string;
     submitBtn: string;
     cancelBtn: string;
@@ -478,9 +518,16 @@ export interface PlexusMessages {
       workflow_approval: string;
       acp_permission: string;
       workflow_ask: string;
+      workflow_hole: string;
       broker_escalation: string;
       teamwork_gate: string;
     };
+    awaitingAgentBriefBadge: string;
+    briefReadyBadge: string;
+    awaitingAgentBriefHint: string;
+    nudgeMainAgentBtn: string;
+    nudgeSentHint: string;
+    technicalDetailsToggle: string;
     statusLabels: {
       pending: string;
       escalated: string;
@@ -517,11 +564,21 @@ const ZH_CN: PlexusMessages = {
     expandPaneWidth: "加宽分栏",
     restorePaneWidth: "还原分栏",
     splitterTooltip: "拖拽调整宽度，双击恢复默认",
+    viewportResizeLabel: "拖拽调整展示区大小",
+    viewportResizeHint: "拖拽右上角条纹三角调整大小，双击恢复默认",
     projectAll: "全部项目",
     filterByProject: "按项目筛选",
     searchRunsPlaceholder: "搜索工作流名称、路径或 ID...",
-    moveUp: "上移",
-    moveDown: "下移",
+    rename: "重命名",
+    renamePlaceholder: "输入新名称...",
+    copyRunId: "复制运行 ID",
+    runIdCopied: "已复制运行 ID",
+    openCanvas: "打开运行画布",
+    updatedLabel: "更新",
+    modelLabel: "模型",
+    sessionIdLabel: "会话 ID",
+    dragReorderHint: "拖拽可调整顺序或拖至分组标题归组",
+    contextMenuHint: "右键打开更多操作",
     groupAssign: "分组",
     ungrouped: "默认分组",
     groupPlaceholder: "输入分组名（留空取消分组）",
@@ -542,7 +599,7 @@ const ZH_CN: PlexusMessages = {
     switchModelDefaultRuntime: "默认外部运行时",
     switchModelCurrentPrefix: "当前",
     switchModelPreviewLabel: "目标标识",
-    switchModelRunningWarning: "该代理当前正在执行任务：切换后将安全中断当前轮次、回滚本轮尚未提交的文件改动、清理专属临时会话状态，并在新模型/运行时上自动重新执行。",
+    switchModelRunningWarning: "该代理正在执行任务。切换后会中断当前轮次并回滚本轮未提交的文件改动，随后在新模型或运行时上重新执行。",
     switchModelConfirm: "确认切换并重跑",
     switchModelConfirmIdle: "确认切换",
     saveTemplateTitle: "保存为工作流模板",
@@ -566,6 +623,7 @@ const ZH_CN: PlexusMessages = {
     statusLabel: {
       pending: "等待",
       running: "运行中",
+      waiting: "等待确认",
       completed: "已完成",
       errored: "出错",
       stopped: "已暂停",
@@ -575,8 +633,7 @@ const ZH_CN: PlexusMessages = {
     holesUnit: "待填节点",
     subagentsUnit: "子代理",
     stepsUnit: "步",
-    moreActorsPrefix: "+",
-    moreActorsSuffix: "其余",
+    moreActorsLabel: "展开其余 {count} 个",
     configBtn: "配置",
     pauseBtn: "暂停",
     resumeBtn: "继续",
@@ -597,18 +654,27 @@ const ZH_CN: PlexusMessages = {
     workingSubagents: "工作中",
     artifactsUnit: "产物",
     tasksUnit: "任务",
-    turnLabel: "第",
+    turnToolLabel: "第 {turn} 轮 · {tool}",
     sessionBtn: "会话",
     holeHoverPrefix: "待填节点",
     holeHoverSuffix: "· 由主代理补全",
-    openHoleTitle: "待补全节点：",
+    waitingReviewTitle: "等待确认",
+    waitingAgentBriefBadge: "整理中",
+    briefReadyBadge: "可确认",
+    waitingAgentBriefNotice: "工作流已暂停，主代理正在整理当前阶段的确认说明与选项。",
+    briefReadyNotice: "确认说明已就绪，请前往「待我处理」查看并选择下一步。",
+    openNeedsYouBtn: "前往「待我处理」",
+    nudgeMainAgentBtn: "提醒主代理",
+    holeNudgeSent: "已提醒主代理，稍后将同步至「待我处理」。",
+    developerOptionsToggle: "开发者选项",
+    internalPromptLabel: "内部节点提示（仅代理流转用）",
+    holeIdLabel: "节点标识",
     fillHoleBtn: "提交",
     fillHolePlaceholder: 'const w = agent("worker"); return await w.ask("...");',
-    holeDecisionLabel: "拍板意见（发给主会话继续生长）",
-    holeDecisionPlaceholder: "输入你的拍板/筛选决定，将自动推送至主会话并填入留白...",
+    holeDecisionLabel: "决策说明（发给主会话）",
+    holeDecisionPlaceholder: "输入决定，将推送至主会话继续执行...",
     sendHoleDecisionBtn: "发送至主会话",
-    holeDecisionSent: "已推送至主会话，主会话正在编写后续阶段...",
-    advancedCodeFillToggle: "高级：直接填写 TypeScript 代码",
+    holeDecisionSent: "已推送至主会话，等待继续执行。",
     providerPausedTitle: "工作流已自动暂停（额度耗尽 / 网络中断 / 上游模型暂不可用）",
     resumeRetryBtn: "恢复并重试",
     escalationTitle: "待确认",
@@ -690,6 +756,10 @@ const ZH_CN: PlexusMessages = {
     createTemplateBtn: "新建模板",
     deleteTemplateBtn: "删除模板",
     confirmDeleteTemplate: "确认删除",
+    viewFullReportsBtn: "查看汇总",
+    expandItemBtn: "展开",
+    collapseItemBtn: "收起",
+    templateRequiredError: "请填写模板名称和工作流脚本内容",
     tabWorkspace: "脚本步骤",
     readsUnit: "次读取",
     script: {
@@ -800,7 +870,7 @@ const ZH_CN: PlexusMessages = {
     attachFileBtn: "文件",
     skillsBtn: "Skill",
     skillsEmpty: "当前工作区未发现可用 Skill",
-    steerLabel: "插话引导",
+    steerLabel: "补充引导",
     copyCodeBtn: "复制",
     copiedCodeBtn: "已复制",
     composerHint: "Enter 发送 · Shift+Enter 换行 · / 调用 Skill · Ctrl+V 粘贴图片",
@@ -820,8 +890,18 @@ const ZH_CN: PlexusMessages = {
     filterAll: "全部",
     openingNative: "正在打开原生窗口...",
     closeLightbox: "关闭预览",
+    usageSummaryTitle: "会话总用量（{turns} 轮）",
+    usageThought: "思考",
+    reorderHint: "拖拽调整会话排序 · Alt+↑/↓ 键盘排序",
+    openedNativeExact: "已定位原生会话：{target}",
+    openedNativeCopiedHint: "（该客户端协议仅支持唤起窗口/工作区，已自动复制会话 ID：{sessionId}）",
+    openedNativeWindow: "已唤起 {harness} 原生窗口{hint}",
   },
   providers: {
+    title: "模型与运行时",
+    kpiRuntimes: "运行时",
+    kpiProviders: "模型提供方",
+    kpiMcp: "宿主 MCP",
     runtimesTitle: "Agent Harness 与运行时",
     adaptersTitle: "运行时",
     gatewayLabel: "本地模型路由网关",
@@ -908,6 +988,7 @@ const ZH_CN: PlexusMessages = {
     saveBtn: "保存",
   },
   settings: {
+    title: "设置",
     appearanceTitle: "外观",
     themeLabel: "色彩主题",
     themeSlate: "石板钛灰",
@@ -915,8 +996,11 @@ const ZH_CN: PlexusMessages = {
     themeLight: "明净浅色",
     motionLabel: "动效档位",
     motionFull: "完整动效",
+    motionFullDesc: "包含入场弹性、悬停抬升、流光与状态灯脉冲。",
     motionSubtle: "微动效",
+    motionSubtleDesc: "仅保留透明度与色彩过渡，关闭位移动画与循环动效。",
     motionReduced: "无动效",
+    motionReducedDesc: "关闭所有过渡与动画。",
     densityLabel: "排版密度",
     densityComfortable: "舒适",
     densityCompact: "紧凑",
@@ -934,13 +1018,17 @@ const ZH_CN: PlexusMessages = {
     handoffSavedNote: "已保存",
     handoffInvalidError: "请输入大于 0 的有限正数（比例需在 1%–80% 之间，固定上限须为正整数）。",
     layoutTitle: "工作区布局",
+    resetLayoutDesc: "恢复默认分栏宽度，并重置所有自定义拖拽排序顺序。",
     resetLayoutBtn: "重置全部面板宽度与展开状态",
   },
   inbox: {
     title: "待我处理",
     queueLabel: "待处理队列",
-    emptyHint: "当前没有需要人工拍板或授权的请求。",
+    emptyHint: "当前没有待确认或待授权的请求。",
     shortcutsHint: "快捷键：J/K 切换条目，1-9 选择方案，Enter 提交确认",
+    shortcutNav: "切换",
+    shortcutPick: "选项",
+    shortcutSubmit: "提交",
     resolvedTitle: "已处理记录",
     submitBtn: "确认提交",
     cancelBtn: "拒绝 / 取消",
@@ -958,9 +1046,16 @@ const ZH_CN: PlexusMessages = {
       workflow_approval: "启动审批",
       acp_permission: "权限确认",
       workflow_ask: "流程决策",
+      workflow_hole: "阶段决策",
       broker_escalation: "代理求助",
       teamwork_gate: "阶段闸口",
     },
+    awaitingAgentBriefBadge: "整理中",
+    briefReadyBadge: "待确认",
+    awaitingAgentBriefHint: "主代理正在整理确认说明。可以稍候、点击下方提醒，或直接输入指令。",
+    nudgeMainAgentBtn: "提醒主代理",
+    nudgeSentHint: "已提醒主代理。",
+    technicalDetailsToggle: "技术详情",
     statusLabels: {
       pending: "等待处理",
       escalated: "已转人工",
@@ -997,11 +1092,21 @@ const EN: PlexusMessages = {
     expandPaneWidth: "Widen pane",
     restorePaneWidth: "Restore width",
     splitterTooltip: "Drag to resize, double-click to reset",
+    viewportResizeLabel: "Resize viewport",
+    viewportResizeHint: "Drag top-right corner grip to resize, double-click to reset",
     projectAll: "All Projects",
     filterByProject: "Filter by project",
     searchRunsPlaceholder: "Search workflow title, path, or ID...",
-    moveUp: "Move up",
-    moveDown: "Move down",
+    rename: "Rename",
+    renamePlaceholder: "Enter new name...",
+    copyRunId: "Copy Run ID",
+    runIdCopied: "Run ID copied",
+    openCanvas: "Open Canvas",
+    updatedLabel: "Updated",
+    modelLabel: "Model",
+    sessionIdLabel: "Session",
+    dragReorderHint: "Drag to reorder or drop onto a group header",
+    contextMenuHint: "Right-click for more actions",
     groupAssign: "Group",
     ungrouped: "Ungrouped",
     groupPlaceholder: "Group name (blank to ungroup)",
@@ -1022,7 +1127,7 @@ const EN: PlexusMessages = {
     switchModelDefaultRuntime: "Default External Runtime",
     switchModelCurrentPrefix: "Current",
     switchModelPreviewLabel: "Resolved target",
-    switchModelRunningWarning: "This agent is currently executing: switching cleanly aborts the active turn, rolls back its uncommitted file edits, removes Plexus-owned transient session artifacts, and restarts on the new model.",
+    switchModelRunningWarning: "This agent is currently running. Switching aborts the active turn, rolls back its uncommitted file edits, and restarts on the new model or runtime.",
     switchModelConfirm: "Switch & Restart",
     switchModelConfirmIdle: "Confirm Switch",
     saveTemplateTitle: "Save as Workflow Template",
@@ -1046,6 +1151,7 @@ const EN: PlexusMessages = {
     statusLabel: {
       pending: "Pending",
       running: "Running",
+      waiting: "Waiting for review",
       completed: "Completed",
       errored: "Errored",
       stopped: "Paused",
@@ -1055,8 +1161,7 @@ const EN: PlexusMessages = {
     holesUnit: "open",
     subagentsUnit: "agents",
     stepsUnit: "steps",
-    moreActorsPrefix: "+",
-    moreActorsSuffix: "more",
+    moreActorsLabel: "+{count} more",
     configBtn: "Settings",
     pauseBtn: "Pause",
     resumeBtn: "Resume",
@@ -1077,18 +1182,27 @@ const EN: PlexusMessages = {
     workingSubagents: "active",
     artifactsUnit: "artifacts",
     tasksUnit: "tasks",
-    turnLabel: "turn",
+    turnToolLabel: "turn {turn} · {tool}",
     sessionBtn: "Session",
     holeHoverPrefix: "Node",
     holeHoverSuffix: "· lead agent fills",
-    openHoleTitle: "Open Node:",
+    waitingReviewTitle: "Awaiting Review",
+    waitingAgentBriefBadge: "Preparing",
+    briefReadyBadge: "Ready",
+    waitingAgentBriefNotice: "Workflow paused while the lead agent prepares the summary and options.",
+    briefReadyNotice: "Summary is ready. Open Needs You to review and choose the next step.",
+    openNeedsYouBtn: "Open in Needs You",
+    nudgeMainAgentBtn: "Nudge Lead Agent",
+    holeNudgeSent: "Lead agent nudged. Updates will appear in Needs You.",
+    developerOptionsToggle: "Developer Options",
+    internalPromptLabel: "Internal node note (agent-only)",
+    holeIdLabel: "Node ID",
     fillHoleBtn: "Submit",
     fillHolePlaceholder: 'const w = agent("worker"); return await w.ask("...");',
     holeDecisionLabel: "Decision for Main Session",
-    holeDecisionPlaceholder: "Describe your decision to forward to the main session...",
+    holeDecisionPlaceholder: "Enter your decision to forward to the main session...",
     sendHoleDecisionBtn: "Send to Main Session",
-    holeDecisionSent: "Sent to main session for continuation.",
-    advancedCodeFillToggle: "Advanced: fill TypeScript directly",
+    holeDecisionSent: "Sent to main session.",
     providerPausedTitle: "Workflow auto-paused (quota exhausted / network disconnect / upstream unavailable)",
     resumeRetryBtn: "Resume & Retry",
     escalationTitle: "Needs Input",
@@ -1211,6 +1325,10 @@ const EN: PlexusMessages = {
     createTemplateBtn: "New Template",
     deleteTemplateBtn: "Delete",
     confirmDeleteTemplate: "Confirm",
+    viewFullReportsBtn: "View all",
+    expandItemBtn: "Expand",
+    collapseItemBtn: "Collapse",
+    templateRequiredError: "Template name and script text are required",
   },
   kanban: {
     title: "Kanban",
@@ -1300,8 +1418,18 @@ const EN: PlexusMessages = {
     filterAll: "All",
     openingNative: "Opening native window...",
     closeLightbox: "Close preview",
+    usageSummaryTitle: "Session usage ({turns} turns)",
+    usageThought: "Thought",
+    reorderHint: "Drag to reorder · Alt+Up/Down for keyboard",
+    openedNativeExact: "Opened native session: {target}",
+    openedNativeCopiedHint: " (window focused; session ID copied: {sessionId})",
+    openedNativeWindow: "{label}{hint}",
   },
   providers: {
+    title: "Models & Runtimes",
+    kpiRuntimes: "Runtimes",
+    kpiProviders: "Providers",
+    kpiMcp: "Host MCP",
     runtimesTitle: "Agent Harnesses & Runtimes",
     adaptersTitle: "Runtimes",
     gatewayLabel: "Local Model Gateway",
@@ -1388,6 +1516,7 @@ const EN: PlexusMessages = {
     saveBtn: "Save",
   },
   settings: {
+    title: "Settings",
     appearanceTitle: "Appearance",
     themeLabel: "Theme",
     themeSlate: "Slate",
@@ -1395,8 +1524,11 @@ const EN: PlexusMessages = {
     themeLight: "Light",
     motionLabel: "Motion",
     motionFull: "Full",
+    motionFullDesc: "Spring entrance, hover lift, shimmer, and pulsing status dots.",
     motionSubtle: "Subtle",
+    motionSubtleDesc: "Opacity and color fades only; disables lift, bounce, and loops.",
     motionReduced: "Reduced",
+    motionReducedDesc: "Disables all transitions and animations.",
     densityLabel: "Density",
     densityComfortable: "Comfortable",
     densityCompact: "Compact",
@@ -1414,13 +1546,17 @@ const EN: PlexusMessages = {
     handoffSavedNote: "Saved",
     handoffInvalidError: "Enter a finite positive value (ratio within 1–80%, fixed cap positive integer).",
     layoutTitle: "Workspace Layout",
+    resetLayoutDesc: "Restore default pane widths and reset all custom drag-and-drop list orders.",
     resetLayoutBtn: "Reset All Panel Widths & Toggles",
   },
   inbox: {
     title: "Needs you",
     queueLabel: "Pending queue",
-    emptyHint: "No pending approvals or escalations.",
+    emptyHint: "No pending approvals or requests.",
     shortcutsHint: "Shortcuts: J/K navigate, 1-9 select option, Enter submit",
+    shortcutNav: "nav",
+    shortcutPick: "pick",
+    shortcutSubmit: "submit",
     resolvedTitle: "Resolved",
     submitBtn: "Submit",
     cancelBtn: "Decline",
@@ -1438,9 +1574,16 @@ const EN: PlexusMessages = {
       workflow_approval: "Launch Approval",
       acp_permission: "Permission",
       workflow_ask: "Decision",
+      workflow_hole: "Stage Decision",
       broker_escalation: "Escalation",
       teamwork_gate: "Stage Gate",
     },
+    awaitingAgentBriefBadge: "Preparing",
+    briefReadyBadge: "Ready for review",
+    awaitingAgentBriefHint: "Waiting for the lead agent's summary. Wait a moment, nudge below, or send an instruction directly.",
+    nudgeMainAgentBtn: "Nudge Lead Agent",
+    nudgeSentHint: "Lead agent nudged.",
+    technicalDetailsToggle: "Technical Details",
     statusLabels: {
       pending: "Pending",
       escalated: "Escalated",

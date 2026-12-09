@@ -63,7 +63,7 @@ async function forwardDaemon(
 export function createPlexusMcpServer(
   getEndpoint: () => DaemonEndpoint | Promise<DaemonEndpoint> = () => ensureDaemonEndpoint(),
 ): McpServer {
-  const server = new McpServer({ name: "plexus", version: "0.1.1" });
+  const server = new McpServer({ name: "plexus", version: "0.1.2" });
   const textOk = (data: string) => ({ content: [{ type: "text" as const, text: data }] });
   const q = (val?: string) => (val ? encodeURIComponent(val) : "");
 
@@ -172,9 +172,10 @@ export function createPlexusMcpServer(
   server.registerTool(
     "plexus_message",
     {
-      description: "Send messages, wait/read channels, manage unified interactions, and reply to escalations.",
+      description:
+        "Send messages, wait/read channels, publish human decision briefs (`request_decision`) to Needs You, manage unified interactions, and reply to escalations.",
       inputSchema: {
-        action: z.enum(["send", "list", "wait", "read", "escalate", "reply", "list_escalations", "list_interactions", "respond_interaction", "escalate_interaction"]),
+        action: z.enum(["send", "list", "wait", "read", "escalate", "reply", "list_escalations", "list_interactions", "respond_interaction", "escalate_interaction", "request_decision"]),
         scope: z.string().optional(),
         kind: z.enum(["mention", "peer_send", "escalate", "reply", "artifact"]).optional(),
         fromSessionId: z.string().optional(),
@@ -194,6 +195,22 @@ export function createPlexusMcpServer(
         reason: z.string().optional(),
         outcome: z.enum(["selected", "answered", "cancelled"]).optional(),
         status: z.string().optional(),
+        title: z.string().optional(),
+        prompt: z.string().optional(),
+        context: z.string().optional(),
+        runId: z.string().optional(),
+        holeSiteId: z.string().optional(),
+        parentSessionId: z.string().optional(),
+        actorName: z.string().optional(),
+        summaryLabel: z.string().optional(),
+        options: z.array(z.object({
+          value: z.string(),
+          label: z.string(),
+          optionId: z.string().optional(),
+          kind: z.enum(["allow_once", "allow_always", "reject_once", "reject_always"]).optional(),
+          description: z.string().optional(),
+          requireReason: z.boolean().optional(),
+        })).optional(),
       },
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeMessageAction(input))),

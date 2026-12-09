@@ -202,14 +202,14 @@ describe("ZCodeAppServerHarnessAdapter (native app-server --stdio)", () => {
           providerConfigRules: {
             providerRules: [
               { providerId: "ds-uuid", providerName: "DeepSeek", config: { personalModelIds: ["deepseek-flash"] } },
-              { providerId: "acme-uuid", providerName: "Acme Messages", config: { personalModelIds: ["ai-studio/gemini-pro"] } },
+              { providerId: "magpie-uuid", providerName: "Magpie Messages", config: { personalModelIds: ["ai-studio/gemini-4-hydrogen"] } },
             ],
           },
           modelConfigRules: {
             manualProviderModelRules: [
               {
-                providerId: "acme-uuid",
-                modelId: "ai-studio/gemini-pro",
+                providerId: "magpie-uuid",
+                modelId: "ai-studio/gemini-4-hydrogen",
                 config: { optionSpecs: { reasoningLevel: { values: ["low", "medium", "high", "xhigh"] } } },
               },
             ],
@@ -233,25 +233,25 @@ describe("ZCodeAppServerHarnessAdapter (native app-server --stdio)", () => {
 
     expect(
       resolveZCodeModelSelection(
-        { harnessId: "zcode", providerId: "acme-messages", modelId: "ai-studio/gemini-pro" },
+        { harnessId: "zcode", providerId: "magpie-messages", modelId: "ai-studio/gemini-4-hydrogen" },
         personalPath,
         builtinPath,
       ),
     ).toEqual({
-      providerId: "acme-uuid",
-      modelId: "ai-studio/gemini-pro",
+      providerId: "magpie-uuid",
+      modelId: "ai-studio/gemini-4-hydrogen",
       options: { reasoningLevel: "xhigh" },
     });
 
     expect(
       resolveZCodeModelSelection(
-        { harnessId: "zcode", providerId: "acme-messages", modelId: "ai-studio/gemini-pro$low" },
+        { harnessId: "zcode", providerId: "magpie-messages", modelId: "ai-studio/gemini-4-hydrogen$low" },
         personalPath,
         builtinPath,
       ),
     ).toEqual({
-      providerId: "acme-uuid",
-      modelId: "ai-studio/gemini-pro",
+      providerId: "magpie-uuid",
+      modelId: "ai-studio/gemini-4-hydrogen",
       options: { reasoningLevel: "low" },
     });
   });

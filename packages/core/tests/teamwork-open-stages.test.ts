@@ -48,16 +48,16 @@ describe("Open N-stage Teamwork, custom roles, loopBackTo & InteractionStore gat
       { id: "deep-analysis", label: "精细分析打磨", mode: "workflow", roles: ["高级统计师"], loopBackTo: ["data-clean"], requiresHumanApproval: false },
       { id: "stats-figures", label: "统计核算绘图", mode: "workflow", roles: ["可视化工程师"], loopBackTo: ["deep-analysis"], requiresHumanApproval: false },
       { id: "outline", label: "制定写作大纲", mode: "manual", roles: ["通讯作者"], loopBackTo: ["stats-figures"], requiresHumanApproval: false },
-      { id: "writing", label: "论文撰写", mode: "kanban", roles: ["医学撰稿人"], loopBackTo: ["outline"], requiresHumanApproval: false },
+      { id: "writing", label: "文档撰写", mode: "kanban", roles: ["技术撰稿人"], loopBackTo: ["outline"], requiresHumanApproval: false },
       { id: "polish", label: "核查润色规范化", mode: "workflow", roles: ["语言润色员"], loopBackTo: ["writing"], requiresHumanApproval: false },
-      { id: "devil-review", label: "魔鬼审稿人盲审", mode: "workflow", roles: ["骨科方法学审稿人"], loopBackTo: ["deep-analysis", "writing"], requiresHumanApproval: false },
-      { id: "revision", label: "返修完善", mode: "kanban", roles: ["医学撰稿人"], loopBackTo: ["writing"], requiresHumanApproval: false },
-      { id: "re-review", label: "复审终核", mode: "workflow", roles: ["骨科方法学审稿人"], loopBackTo: ["revision"], requiresHumanApproval: false },
-      { id: "bundle-pack", label: "构建交付包", mode: "manual", roles: ["投稿秘书"], loopBackTo: [], requiresHumanApproval: false },
+      { id: "devil-review", label: "独立盲审", mode: "workflow", roles: ["独立方法学审稿人"], loopBackTo: ["deep-analysis", "writing"], requiresHumanApproval: false },
+      { id: "revision", label: "返修完善", mode: "kanban", roles: ["技术撰稿人"], loopBackTo: ["writing"], requiresHumanApproval: false },
+      { id: "re-review", label: "复审终核", mode: "workflow", roles: ["独立方法学审稿人"], loopBackTo: ["revision"], requiresHumanApproval: false },
+      { id: "bundle-pack", label: "构建交付包", mode: "manual", roles: ["发布协调员"], loopBackTo: [], requiresHumanApproval: false },
     ];
 
     const run = await team.createRun({
-      title: "骨科临床研究 14 阶段全流程",
+      title: "多阶段研发交付 14 阶段全流程",
       cwd: repo,
       specProvider: "none",
       stages,
@@ -65,7 +65,7 @@ describe("Open N-stage Teamwork, custom roles, loopBackTo & InteractionStore gat
         {
           id: "r1",
           name: "gemini-lead",
-          role: "骨科方法学审稿人",
+          role: "独立方法学审稿人",
           target: { harnessId: "acp-claude", providerId: "google", modelId: "gemini-2.5-pro" },
         },
         {
@@ -135,7 +135,7 @@ describe("Open N-stage Teamwork, custom roles, loopBackTo & InteractionStore gat
     daemon.interactions.respond(
       req1.interaction.interactionId,
       { outcome: "selected", value: "approve", reason: "Intake verified" },
-      "chief-md",
+      "lead-reviewer",
     );
     const afterApprove = team.getRun(run.id)!;
     expect(afterApprove.gates.find((g) => g.id === intakeGate.id)?.passed).toBe(true);
@@ -145,7 +145,7 @@ describe("Open N-stage Teamwork, custom roles, loopBackTo & InteractionStore gat
     // Gate 2: choose loop_back:Intake via InteractionStore
     const specGate = team.getRun(run.id)!.gates.find((g) => g.stage === "Specification")!;
     const req2 = team.requestGateApproval(run.id, specGate.id, {
-      prompt: "Verify clinical endpoint spec",
+      prompt: "Verify API specification coverage",
     });
     daemon.interactions.respond(
       req2.interaction.interactionId,

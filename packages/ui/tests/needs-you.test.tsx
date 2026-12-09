@@ -37,7 +37,7 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
         sessionId: "sess-2",
         actorName: "审稿人",
         title: "补充纳入排除标准说明",
-        prompt: "请提供骨科术后随访最小月数：",
+        prompt: "请提供灰度发布观察最小小时数：",
         status: "escalated",
         createdAt: 2000,
         updatedAt: 2000,
@@ -51,6 +51,9 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
     expect(ssrHtml).toContain("检验方法选择");
 
     render(<NeedsYouView interactions={items} locale="zh-CN" onRespond={onRespond} />);
+    expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-inbox-queue")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-inbox-brief")).toBeInTheDocument();
     const container = screen.getByLabelText("待我处理");
 
     // Pick option 2 (requireReason: true) via shortcut '2', attempt Enter -> blocked by validation alert
@@ -97,7 +100,7 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
             scope: "run:10",
             sourceKind: "workflow_ask",
             sessionId: "sess-10",
-            actorName: "临床研究员",
+            actorName: "系统架构师",
             title: "选择敏感性分析窗口",
             prompt: "请确认时间窗：",
             status: "pending",
@@ -108,19 +111,19 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
         ]}
         pendingApprovals={[
           {
-            approvalId: "appr-sample-1",
+            approvalId: "appr-demo-1",
             scriptText: 'phase("Discovery");\nconst a = agent("coder");\nreturn await a.ask("hi");',
             scriptHash: "abcdef1234567890",
-            name: "核心分析工作流",
+            name: "主分支发布流水线",
             cwd: ".",
             phaseNames: ["Discovery"],
-            modelBindings: { coder: "dsh:acme-gateway/deepseek/deepseek-chat-flash$max" },
+            modelBindings: { coder: "dsh:custom-gateway/deepseek/deepseek-v4.1-flash$max" },
             declaredArtifacts: [{ id: "table1", kind: "markdown" }],
-            worldRunCommands: ["Rscript run.R"],
+            worldRunCommands: ["pnpm test"],
             createdAt: 2000,
           },
         ]}
-        availableModels={["dsh/acme-gateway/deepseek/deepseek-chat-flash"]}
+        availableModels={["dsh/custom-gateway/deepseek/deepseek-v4.1-flash"]}
         locale="zh-CN"
         onApproveWorkflow={onApproveWorkflow}
         onRejectWorkflow={onRejectWorkflow}
@@ -136,7 +139,7 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
     // Approve with defaults
     fireEvent.click(screen.getByRole("button", { name: "开始运行" }));
     expect(onApproveWorkflow).toHaveBeenCalledOnce();
-    expect(onApproveWorkflow.mock.calls[0]?.[0].approvalId).toBe("appr-sample-1");
+    expect(onApproveWorkflow.mock.calls[0]?.[0].approvalId).toBe("appr-demo-1");
 
     // Reject with reason
     fireEvent.change(screen.getByLabelText("拒绝原因（可选）..."), {
@@ -144,7 +147,7 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(onRejectWorkflow).toHaveBeenCalledWith(
-      expect.objectContaining({ approvalId: "appr-sample-1" }),
+      expect.objectContaining({ approvalId: "appr-demo-1" }),
       "需先补充暴露定义",
     );
 
@@ -157,5 +160,86 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
       value: "2y",
       optionId: "opt-2y",
     });
+  });
+
+  it("renders workflow_hole awaiting_agent nudge state and ready Markdown executive brief with collapsed technical details", () => {
+    const onNudgeHole = vi.fn();
+    const onRespond = vi.fn();
+
+    const holeItems: InteractionRequest[] = [
+      {
+        interactionId: "holeint_dwfrun-2_hole#def",
+        scope: "run:dwfrun-2",
+        sourceKind: "workflow_hole",
+        sessionId: "dwfrun-2",
+        actorName: "主代理",
+        title: "最终方向确认",
+        prompt: "## 阶段总结\n\n- **核心结论**：两组基线均衡，推荐采用主分析方案。\n\n请选择下一步方向：",
+        context: "internal-path: C:\\secret\\ledger.csv",
+        status: "pending",
+        runId: "dwfrun-2",
+        holeSiteId: "hole#def",
+        briefState: "ready",
+        summaryLabel: "立项工作流",
+        options: [
+          { value: "plan_a", label: "推荐：采用方案 A", optionId: "opt-a", description: "直接进入主分析" },
+          { value: "plan_b", label: "补充 sensitivity 检验", optionId: "opt-b" },
+        ],
+        createdAt: 2000,
+        updatedAt: 2000,
+      },
+      {
+        interactionId: "holeint_dwfrun-1_hole#abc",
+        scope: "run:dwfrun-1",
+        sourceKind: "workflow_hole",
+        sessionId: "dwfrun-1",
+        actorName: "主代理",
+        title: "确认立项选题",
+        prompt: "主代理正在整理该人工确认节点的决策简报与推荐方案，完成后将推送至此。",
+        status: "pending",
+        runId: "dwfrun-1",
+        holeSiteId: "hole#abc",
+        briefState: "awaiting_agent",
+        summaryLabel: "发布流水线",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    render(
+      <NeedsYouView
+        interactions={holeItems}
+        locale="zh-CN"
+        onNudgeHole={onNudgeHole}
+        onRespond={onRespond}
+      />,
+    );
+
+    // Highest-createdAt ready brief is selected first; Markdown brief & clean summary label show, context stays collapsed
+    expect(screen.getByText("待确认")).toBeInTheDocument();
+    expect(screen.getByText("核心结论")).toBeInTheDocument();
+    expect(screen.queryByText(/secret\\ledger\.csv/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("技术详情"));
+    expect(screen.getByText(/secret\\ledger\.csv/)).toBeInTheDocument();
+
+    // Select option A and add supplementary reason
+    fireEvent.change(screen.getByLabelText("填写选择原因或补充说明..."), {
+      target: { value: "按推荐执行" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "确认提交" }));
+    expect(onRespond).toHaveBeenCalledWith("holeint_dwfrun-2_hole#def", {
+      outcome: "selected",
+      value: "plan_a",
+      optionId: "opt-a",
+      reason: "按推荐执行",
+      text: "按推荐执行",
+    });
+
+    // Navigate to awaiting_agent entry: Decline button hidden, nudge button triggers callback
+    fireEvent.keyDown(screen.getByLabelText("待我处理"), { key: "j" });
+    expect(screen.queryByRole("button", { name: "拒绝 / 取消" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "提醒主代理" }));
+    expect(onNudgeHole).toHaveBeenCalledWith("dwfrun-1", "hole#abc");
   });
 });

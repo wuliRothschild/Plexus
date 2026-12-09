@@ -6,6 +6,7 @@ import type {
 } from "@plexus/workflow-engine/projections";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { getEffectiveWorkflowStatus } from "./workflow-controls.js";
 import { ZCodeLamp } from "./ZCodePrimitives.js";
 import {
   useWorkflowRunWorkspace,
@@ -268,10 +269,20 @@ export const WorkflowWorkspaceSidePane = memo(function WorkflowWorkspaceSidePane
             </span>
           </div>
           <span className="wf-ws-head-status" data-testid="workflow-workspace-run-status">
-            <ZCodeLamp status={lampStatusForRun(run.status)} />
-            <span className={`wf-status-text is-${run.status} wf-swap`} key={run.status}>
-              {wfMsg.statusLabel[run.status]}
-            </span>
+            {(() => {
+              const effectiveStatus = getEffectiveWorkflowStatus(run);
+              return (
+                <>
+                  <ZCodeLamp
+                    status={effectiveStatus === "waiting" ? undefined : lampStatusForRun(run.status)}
+                    holeState={effectiveStatus === "waiting" ? "waiting" : undefined}
+                  />
+                  <span className={`wf-status-text is-${effectiveStatus} wf-swap`} key={effectiveStatus}>
+                    {wfMsg.statusLabel[effectiveStatus]}
+                  </span>
+                </>
+              );
+            })()}
           </span>
         </div>
         {summaryParts.length > 0 ? (

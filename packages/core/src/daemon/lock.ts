@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import type { PlexusPaths } from "../config/paths.js";
+import { PLEXUS_CORE_VERSION } from "../version.js";
 
 export interface DaemonLockInfo {
   pid: number;
@@ -69,7 +70,7 @@ export function readDaemonLock(lockPath: string): DaemonLockInfo | undefined {
         pid: parsed.pid,
         host: parsed.host,
         port: parsed.port,
-        version: typeof parsed.version === "string" ? parsed.version : "0.1.1",
+        version: typeof parsed.version === "string" ? parsed.version : PLEXUS_CORE_VERSION,
         ...(typeof parsed.buildHash === "string" && parsed.buildHash
           ? { buildHash: parsed.buildHash }
           : {}),

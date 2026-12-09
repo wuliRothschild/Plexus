@@ -108,6 +108,8 @@ describe("@plexus/ui Kanban, Teamwork & Session Inspector", () => {
       />,
     );
 
+    expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-kanban-board")).toBeInTheDocument();
     expect(screen.getByText("Backlog")).toBeInTheDocument();
     expect(screen.getByText("Ready")).toBeInTheDocument();
     expect(screen.getByText("In Progress")).toBeInTheDocument();
@@ -165,6 +167,9 @@ describe("@plexus/ui Kanban, Teamwork & Session Inspector", () => {
     };
 
     const { container } = render(<TeamworkView runs={[nonSpecRun]} />);
+    expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-teamwork-roster")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-teamwork-gates")).toBeInTheDocument();
     expect(container.textContent).not.toMatch(/openspec/i);
     expect(container.innerHTML).not.toMatch(/openspec/i);
     expect(screen.getByText("直接模式")).toBeInTheDocument();
@@ -208,7 +213,7 @@ describe("@plexus/ui Kanban, Teamwork & Session Inspector", () => {
     const onLoopBack = vi.fn();
     const customRun: TeamRun = {
       id: "team-clinical",
-      title: "骨科临床研究 7 阶段",
+      title: "多阶段研发协同 7 阶段",
       cwd: "/repo",
       specProvider: "none",
       stages: [
@@ -231,7 +236,7 @@ describe("@plexus/ui Kanban, Teamwork & Session Inspector", () => {
     const ssr = renderToString(
       React.createElement(TeamworkView, { runs: [customRun], onLoopBack }),
     );
-    expect(ssr).toContain("骨科临床研究 7 阶段");
+    expect(ssr).toContain("多阶段研发协同 7 阶段");
     expect(ssr).toContain("魔鬼盲审");
     expect(ssr).toContain("方法学审稿人");
 
@@ -286,6 +291,7 @@ describe("@plexus/ui Kanban, Teamwork & Session Inspector", () => {
       />,
     );
 
+    expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
     expect(screen.getByTestId("session-stream-output")).toHaveTextContent(
       "Streaming AGY response...",
     );

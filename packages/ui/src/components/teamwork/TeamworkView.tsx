@@ -1,5 +1,5 @@
-import React, { useCallback, useMemo, useState } from "react";
-import { Check, ChevronDown, ChevronRight, GripVertical, Users } from "lucide-react";
+import React, { useCallback, useMemo } from "react";
+import { Check, GitBranch, GripVertical, ShieldCheck, Users } from "lucide-react";
 import {
   DEFAULT_TEAMWORK_STAGE_SPECS,
   resolveTeamStages,
@@ -8,6 +8,9 @@ import {
 } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { CollapsiblePanel } from "../layout/CollapsiblePanel.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
+import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
 
 export interface TeamworkViewProps {
@@ -44,10 +47,6 @@ export function TeamworkView({
   const msg = allMsg.teamwork;
   const activeRun = runs.find((r) => r.id === activeRunId) ?? runs[0];
 
-  const [stagesOpen, setStagesOpen] = useState(true);
-  const [rosterOpen, setRosterOpen] = useState(true);
-  const [gatesOpen, setGatesOpen] = useState(true);
-
   const getRosterId = useCallback((m: TeamRun["roster"][number]) => m.id, []);
   const getGateId = useCallback((g: TeamRun["gates"][number]) => g.id, []);
   const rosterSource = useMemo(() => activeRun?.roster ?? [], [activeRun?.roster]);
@@ -75,14 +74,13 @@ export function TeamworkView({
 
   if (!activeRun) {
     return (
-      <section className="plexus-panel plexus-view-enter" aria-label={msg.title}>
-        <div className="plexus-row-gap" style={{ gap: 8, marginBottom: 6 }}>
-          <Users size={15} style={{ color: "var(--plexus-accent)" }} />
-          <strong>{msg.title}</strong>
+      <section className="plexus-stage-root plexus-view-enter" aria-label={msg.title}>
+        <WorkbenchViewHeader icon={<Users size={15} />} title={msg.title} />
+        <div className="plexus-panel">
+          <p className="plexus-mono-muted" style={{ margin: 0 }}>
+            {msg.emptyHint}
+          </p>
         </div>
-        <p className="plexus-mono-muted" style={{ margin: 0 }}>
-          {msg.emptyHint}
-        </p>
       </section>
     );
   }
@@ -110,161 +108,149 @@ export function TeamworkView({
         : activeRun.status;
 
   return (
-    <section className="plexus-panel plexus-view-enter" aria-label={msg.title}>
-      <div className="plexus-digest-header">
-        <div className="plexus-row-gap" style={{ gap: 8, flexWrap: "wrap" }}>
-          <Users size={15} style={{ color: "var(--plexus-accent)" }} />
-          <strong>{activeRun.title}</strong>
+    <section className="plexus-stage-root plexus-view-enter" aria-label={msg.title}>
+      <WorkbenchViewHeader
+        icon={<Users size={15} />}
+        title={activeRun.title}
+        badge={
           <span className="plexus-badge" data-status={semanticStatus}>
             {statusText}
           </span>
-          <span className="plexus-chip" data-spec-mode={activeRun.specProvider}>
-            {msg.specBadges[activeRun.specProvider]}
-          </span>
-          {activeRun.specProvider === "openspec" && activeRun.specChangeId ? (
-            <span className="plexus-chip">
-              {msg.openspecChangePrefix}
-              {activeRun.specChangeId}
+        }
+        meta={
+          <>
+            <span className="plexus-chip" data-spec-mode={activeRun.specProvider}>
+              {msg.specBadges[activeRun.specProvider]}
             </span>
-          ) : null}
-          {activeRun.specProvider === "markdown" && activeRun.specChangeId ? (
-            <span className="plexus-chip">
-              {msg.markdownDocPrefix}
-              {activeRun.specChangeId}
-            </span>
-          ) : null}
-        </div>
-
-        <div className="plexus-row-gap" style={{ flexWrap: "wrap", gap: 6 }}>
-          {runs.length > 1 && onSelectRun ? (
-            <select
-              aria-label={msg.title}
-              className="plexus-select"
-              value={activeRun.id}
-              onChange={(e) => onSelectRun(e.target.value)}
-            >
-              {runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.title}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          {nextStage && onAdvanceStage ? (
-            <button
-              type="button"
-              className="plexus-btn-primary"
-              onClick={() => onAdvanceStage(activeRun.id, nextStage.id)}
-            >
-              {msg.advanceToPrefix}
-              {nextStage.label ?? nextStage.id}
-            </button>
-          ) : null}
-          {onLoopBack
-            ? loopBackTargets.map((targetId) => (
-                <button
-                  key={targetId}
-                  type="button"
-                  className="plexus-btn-xs"
-                  onClick={() => onLoopBack(activeRun.id, targetId)}
-                >
-                  {msg.loopBackPrefix}
-                  {stages.find((s) => s.id === targetId)?.label ?? targetId}
-                </button>
-              ))
-            : null}
-          {onDelegateWorkflow ? (
-            <button
-              type="button"
-              className="plexus-btn-xs"
-              onClick={() => onDelegateWorkflow(activeRun.id)}
-            >
-              {msg.delegateWorkflowBtn}
-            </button>
-          ) : null}
-          {onDelegateKanban ? (
-            <button
-              type="button"
-              className="plexus-btn-xs"
-              onClick={() => onDelegateKanban(activeRun.id)}
-            >
-              {msg.dispatchKanbanBtn}
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="plexus-confirm-section" style={{ marginTop: 12 }}>
-        <button
-          type="button"
-          className="plexus-collapsible-toggle"
-          aria-expanded={stagesOpen}
-          onClick={() => setStagesOpen((v) => !v)}
-        >
-          {stagesOpen ? (
-            <ChevronDown size={13} className="plexus-collapsible-chevron" />
-          ) : (
-            <ChevronRight size={13} className="plexus-collapsible-chevron" />
-          )}
-          <span className="plexus-section-label">
-            {msg.stagePipeline} ({stages.length})
-          </span>
-        </button>
-        {stagesOpen ? (
-          <div className="plexus-stage-stepper plexus-collapsible-body" style={{ marginTop: 6 }}>
-            {stages.map((stage, idx) => {
-              const isCurrent = stage.id === activeRun.currentStage;
-              const isDone = stageIdx >= 0 && idx < stageIdx;
-              return (
-                <React.Fragment key={stage.id}>
-                  <span
-                    className="plexus-stage-pill"
-                    data-active={isCurrent ? "true" : "false"}
-                    data-state={isDone ? "done" : isCurrent ? "active" : "pending"}
-                    title={stage.description ?? stage.mode}
+            {activeRun.specProvider === "openspec" && activeRun.specChangeId ? (
+              <span className="plexus-chip">
+                {msg.openspecChangePrefix}
+                {activeRun.specChangeId}
+              </span>
+            ) : null}
+            {activeRun.specProvider === "markdown" && activeRun.specChangeId ? (
+              <span className="plexus-chip">
+                {msg.markdownDocPrefix}
+                {activeRun.specChangeId}
+              </span>
+            ) : null}
+          </>
+        }
+        actions={
+          <>
+            {runs.length > 1 && onSelectRun ? (
+              <select
+                aria-label={msg.title}
+                className="plexus-select"
+                value={activeRun.id}
+                onChange={(e) => onSelectRun(e.target.value)}
+              >
+                {runs.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.title}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+            {nextStage && onAdvanceStage ? (
+              <button
+                type="button"
+                className="plexus-btn-primary"
+                onClick={() => onAdvanceStage(activeRun.id, nextStage.id)}
+              >
+                {msg.advanceToPrefix}
+                {nextStage.label ?? nextStage.id}
+              </button>
+            ) : null}
+            {onLoopBack
+              ? loopBackTargets.map((targetId) => (
+                  <button
+                    key={targetId}
+                    type="button"
+                    className="plexus-btn-xs"
+                    onClick={() => onLoopBack(activeRun.id, targetId)}
                   >
-                    {isDone ? <Check size={10} aria-hidden="true" /> : null}
-                    {isCurrent ? (
-                      <span
-                        className="plexus-status-dot"
-                        data-status={semanticStatus}
-                        data-running={activeRun.status === "active" ? "true" : "false"}
-                        aria-hidden="true"
-                      />
-                    ) : null}
-                    <span>{stage.label ?? stage.id}</span>
-                  </span>
-                  {idx < stages.length - 1 ? (
+                    {msg.loopBackPrefix}
+                    {stages.find((s) => s.id === targetId)?.label ?? targetId}
+                  </button>
+                ))
+              : null}
+            {onDelegateWorkflow ? (
+              <button
+                type="button"
+                className="plexus-btn-xs"
+                onClick={() => onDelegateWorkflow(activeRun.id)}
+              >
+                {msg.delegateWorkflowBtn}
+              </button>
+            ) : null}
+            {onDelegateKanban ? (
+              <button
+                type="button"
+                className="plexus-btn-xs"
+                onClick={() => onDelegateKanban(activeRun.id)}
+              >
+                {msg.dispatchKanbanBtn}
+              </button>
+            ) : null}
+          </>
+        }
+      />
+
+      <CollapsiblePanel
+        title={msg.stagePipeline}
+        icon={<GitBranch size={14} style={{ color: "var(--plexus-accent)" }} />}
+        badge={stages.length}
+        ariaLabel={msg.stagePipeline}
+      >
+        <div className="plexus-stage-stepper">
+          {stages.map((stage, idx) => {
+            const isCurrent = stage.id === activeRun.currentStage;
+            const isDone = stageIdx >= 0 && idx < stageIdx;
+            return (
+              <React.Fragment key={stage.id}>
+                <span
+                  className="plexus-stage-pill"
+                  data-active={isCurrent ? "true" : "false"}
+                  data-state={isDone ? "done" : isCurrent ? "active" : "pending"}
+                  title={stage.description ?? stage.mode}
+                >
+                  {isDone ? <Check size={10} aria-hidden="true" /> : null}
+                  {isCurrent ? (
                     <span
-                      className={`plexus-stage-connector${isDone ? " is-done" : ""}`}
+                      className="plexus-status-dot"
+                      data-status={semanticStatus}
+                      data-running={activeRun.status === "active" ? "true" : "false"}
                       aria-hidden="true"
                     />
                   ) : null}
-                </React.Fragment>
-              );
-            })}
-          </div>
-        ) : null}
-      </div>
+                  <span>{stage.label ?? stage.id}</span>
+                </span>
+                {idx < stages.length - 1 ? (
+                  <span
+                    className={`plexus-stage-connector${isDone ? " is-done" : ""}`}
+                    aria-hidden="true"
+                  />
+                ) : null}
+              </React.Fragment>
+            );
+          })}
+        </div>
+      </CollapsiblePanel>
 
-      <div className="plexus-confirm-section" style={{ marginTop: 14 }}>
-        <button
-          type="button"
-          className="plexus-collapsible-toggle"
-          aria-expanded={rosterOpen}
-          onClick={() => setRosterOpen((v) => !v)}
+      <CollapsiblePanel
+        title={msg.roleRoster}
+        icon={<Users size={14} style={{ color: "var(--plexus-slate)" }} />}
+        badge={orderedRoster.length}
+        ariaLabel={msg.roleRoster}
+      >
+        <ResizableViewport
+          storageKey="teamwork-roster"
+          defaultHeight={320}
+          minHeight={160}
+          className="plexus-table-viewport"
         >
-          {rosterOpen ? (
-            <ChevronDown size={13} className="plexus-collapsible-chevron" />
-          ) : (
-            <ChevronRight size={13} className="plexus-collapsible-chevron" />
-          )}
-          <span className="plexus-section-label">
-            {msg.roleRoster} ({orderedRoster.length})
-          </span>
-        </button>
-        {rosterOpen ? (
-          <div className="plexus-table-wrap plexus-collapsible-body" style={{ marginTop: 6 }}>
+          <div className="plexus-table-wrap">
             <table className="plexus-table">
               <tbody>
                 {orderedRoster.map((member) => (
@@ -303,27 +289,22 @@ export function TeamworkView({
               </tbody>
             </table>
           </div>
-        ) : null}
-      </div>
+        </ResizableViewport>
+      </CollapsiblePanel>
 
-      <div className="plexus-confirm-section" style={{ marginTop: 14 }}>
-        <button
-          type="button"
-          className="plexus-collapsible-toggle"
-          aria-expanded={gatesOpen}
-          onClick={() => setGatesOpen((v) => !v)}
+      <CollapsiblePanel
+        title={msg.verificationGates}
+        icon={<ShieldCheck size={14} style={{ color: "var(--plexus-green)" }} />}
+        badge={orderedGates.length}
+        ariaLabel={msg.verificationGates}
+      >
+        <ResizableViewport
+          storageKey="teamwork-gates"
+          defaultHeight={320}
+          minHeight={160}
+          className="plexus-table-viewport"
         >
-          {gatesOpen ? (
-            <ChevronDown size={13} className="plexus-collapsible-chevron" />
-          ) : (
-            <ChevronRight size={13} className="plexus-collapsible-chevron" />
-          )}
-          <span className="plexus-section-label">
-            {msg.verificationGates} ({orderedGates.length})
-          </span>
-        </button>
-        {gatesOpen ? (
-          <div className="plexus-table-wrap plexus-collapsible-body" style={{ marginTop: 6 }}>
+          <div className="plexus-table-wrap">
             <table className="plexus-table">
               <tbody>
                 {orderedGates.map((gate) => (
@@ -360,8 +341,8 @@ export function TeamworkView({
               </tbody>
             </table>
           </div>
-        ) : null}
-      </div>
+        </ResizableViewport>
+      </CollapsiblePanel>
     </section>
   );
 }

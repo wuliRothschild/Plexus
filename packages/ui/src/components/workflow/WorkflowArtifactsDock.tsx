@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, FileText, Package } from "lucide-react";
 import type { WorkflowRunArtifactSummary, WorkflowRunState } from "@plexus/workflow-engine/projections";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
 import { ZCodeArtifactSheetPreview } from "./ZCodePrimitives.js";
 
 export interface WorkflowArtifactsDockProps {
@@ -135,7 +136,13 @@ export function WorkflowArtifactsDock({
       </button>
 
       {expanded ? (
-        <div className="wf-artifacts-dock-body">
+        <ResizableViewport
+          storageKey="artifacts-dock"
+          defaultHeight={420}
+          minHeight={200}
+          className="wf-artifacts-dock-viewport"
+          bodyClassName="wf-artifacts-dock-body"
+        >
           {artifacts.length > 0 ? (
             <div className="wf-artifact-tiles-grid">
               {artifacts.map((art, idx) => {
@@ -197,17 +204,22 @@ export function WorkflowArtifactsDock({
               {reports.slice(0, 4).map((rep, i) => (
                 <div
                   key={`${rep.siteId}:${rep.ordinal}:${i}`}
-                  className="plexus-report-item"
+                  className="plexus-report-item is-expandable"
                   onClick={() => onOpenArtifact("__reports__")}
                   style={{ cursor: "pointer" }}
                 >
-                  <span className="plexus-mono-muted">#{i + 1}</span>
-                  <div style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>{rep.preview}</div>
+                  <div className="wf-report-item-bar">
+                    <span className="plexus-mono-muted wf-report-item-index">#{i + 1}</span>
+                    {rep.siteId ? (
+                      <span className="plexus-mono-muted wf-report-item-site">{rep.siteId}</span>
+                    ) : null}
+                  </div>
+                  <div className="plexus-report-code">{rep.preview}</div>
                 </div>
               ))}
             </div>
           ) : null}
-        </div>
+        </ResizableViewport>
       ) : null}
     </div>
   );

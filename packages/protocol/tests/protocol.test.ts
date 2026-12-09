@@ -219,12 +219,12 @@ describe("@plexus/protocol contracts", () => {
   });
 
   it("classifies HTTP 451 / content-moderation blocks as pausable content_blocked without false positives", () => {
-    const vendor451 = classifyRuntimeError(
+    const stepfun451 = classifyRuntimeError(
       'Internal error: turn failed: 451 {"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}',
     );
-    expect(vendor451.kind).toBe("content_blocked");
-    expect(vendor451.retryable).toBe(false);
-    expect(isPausableProviderErrorKind(vendor451.kind)).toBe(true);
+    expect(stepfun451.kind).toBe("content_blocked");
+    expect(stepfun451.retryable).toBe(false);
+    expect(isPausableProviderErrorKind(stepfun451.kind)).toBe(true);
 
     const azureFilter = classifyRuntimeError(
       'HTTP 400 {"error":{"code":"content_filter","message":"The response was filtered."}}',
@@ -241,73 +241,73 @@ describe("@plexus/protocol contracts", () => {
   });
 
   it("parses and formats canonical harness:provider/model$effort references uniformly", () => {
-    const agyFull = parseModelRef("antigravity:antigravity/gemini-pro-xhigh");
+    const agyFull = parseModelRef("antigravity:antigravity/gemini-4-hydrogen-xhigh");
     expect(agyFull).toEqual({
       harnessId: "antigravity",
       providerId: "antigravity",
-      modelId: "gemini-pro-xhigh",
-      baseValue: "antigravity:antigravity/gemini-pro-xhigh",
-      canonical: "antigravity:antigravity/gemini-pro-xhigh",
+      modelId: "gemini-4-hydrogen-xhigh",
+      baseValue: "antigravity:antigravity/gemini-4-hydrogen-xhigh",
+      canonical: "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     });
 
-    const dshStep = parseModelRef("dsh:vendorx/model-alpha$max");
+    const dshStep = parseModelRef("dsh:stepfun/step-5$max");
     expect(dshStep).toEqual({
       harnessId: "dsh",
-      providerId: "vendorx",
-      modelId: "model-alpha",
+      providerId: "stepfun",
+      modelId: "step-5",
       effort: "max",
-      baseValue: "dsh:vendorx/model-alpha",
-      canonical: "dsh:vendorx/model-alpha$max",
+      baseValue: "dsh:stepfun/step-5",
+      canonical: "dsh:stepfun/step-5$max",
     });
 
-    const dshNestedSlash = parseModelRef("dsh:acme-gateway/deepseek/deepseek-chat-flash$MAX");
+    const dshNestedSlash = parseModelRef("dsh:custom-gateway/deepseek/deepseek-v4.1-flash$MAX");
     expect(dshNestedSlash).toEqual({
       harnessId: "dsh",
-      providerId: "acme-gateway",
-      modelId: "deepseek/deepseek-chat-flash",
+      providerId: "custom-gateway",
+      modelId: "deepseek/deepseek-v4.1-flash",
       effort: "max",
-      baseValue: "dsh:acme-gateway/deepseek/deepseek-chat-flash",
-      canonical: "dsh:acme-gateway/deepseek/deepseek-chat-flash$max",
+      baseValue: "dsh:custom-gateway/deepseek/deepseek-v4.1-flash",
+      canonical: "dsh:custom-gateway/deepseek/deepseek-v4.1-flash$max",
     });
 
-    const agyTwoSeg = parseModelRef("antigravity/gemini-pro-xhigh", {
+    const agyTwoSeg = parseModelRef("antigravity/gemini-4-hydrogen-xhigh", {
       knownHarnessIds: ["antigravity", "dsh"],
       defaultExternalHarnessId: "dsh",
-      knownProviderIds: ["vendorx"],
+      knownProviderIds: ["stepfun"],
     });
     expect(agyTwoSeg).toEqual({
       harnessId: "antigravity",
       providerId: "antigravity",
-      modelId: "gemini-pro-xhigh",
-      baseValue: "antigravity:antigravity/gemini-pro-xhigh",
-      canonical: "antigravity:antigravity/gemini-pro-xhigh",
+      modelId: "gemini-4-hydrogen-xhigh",
+      baseValue: "antigravity:antigravity/gemini-4-hydrogen-xhigh",
+      canonical: "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     });
 
-    const providerOnDefault = parseModelRef("vendorx/model-alpha$high", {
+    const providerOnDefault = parseModelRef("stepfun/step-5$high", {
       knownHarnessIds: ["antigravity", "dsh"],
       defaultExternalHarnessId: "dsh",
-      knownProviderIds: ["vendorx"],
+      knownProviderIds: ["stepfun"],
     });
     expect(providerOnDefault).toEqual({
       harnessId: "dsh",
-      providerId: "vendorx",
-      modelId: "model-alpha",
+      providerId: "stepfun",
+      modelId: "step-5",
       effort: "high",
-      baseValue: "dsh:vendorx/model-alpha",
-      canonical: "dsh:vendorx/model-alpha$high",
+      baseValue: "dsh:stepfun/step-5",
+      canonical: "dsh:stepfun/step-5$high",
     });
 
-    const harnessColon = parseModelRef("antigravity:gemini-pro-xhigh");
-    expect(harnessColon.baseValue).toBe("antigravity:antigravity/gemini-pro-xhigh");
+    const harnessColon = parseModelRef("antigravity:gemini-4-hydrogen-xhigh");
+    expect(harnessColon.baseValue).toBe("antigravity:antigravity/gemini-4-hydrogen-xhigh");
 
     expect(
       formatModelRef({
         harnessId: "antigravity",
         providerId: "antigravity",
-        modelId: "gemini-pro-xhigh",
+        modelId: "gemini-4-hydrogen-xhigh",
         effort: "XHIGH",
       }),
-    ).toBe("antigravity:antigravity/gemini-pro-xhigh$xhigh");
+    ).toBe("antigravity:antigravity/gemini-4-hydrogen-xhigh$xhigh");
   });
 
   it("detects zero-tool plain-text provider error banners without false positives on analytical prose", () => {

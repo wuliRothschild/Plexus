@@ -3,6 +3,7 @@ import type { WorkflowArtifactDetail } from "@plexus/protocol";
 import type { WorkflowRunState } from "@plexus/workflow-engine/projections";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
 import { MarkdownBlocks } from "../sessions/MarkdownBlocks.js";
 
 export interface WorkflowArtifactViewerProps {
@@ -359,30 +360,39 @@ export function WorkflowArtifactViewer({
         <p className="plexus-mono-muted" style={{ margin: 0 }}>{detail.artifact.description}</p>
       ) : null}
 
-      {spec && summary?.kind === "metrics" ? (
-        renderMetricsPreset(spec, items, msg.artifactEmpty)
-      ) : spec && summary?.kind === "board" ? (
-        renderBoardPreset(spec, items, msg.artifactEmpty)
-      ) : spec && summary?.kind === "table" ? (
-        renderTablePreset(spec, items, msg.artifactEmpty)
-      ) : spec && summary?.kind === "chart" ? (
-        renderChartPreset(spec, items, msg.artifactEmpty)
-      ) : detail?.previewText ? (
-        <MarkdownBlocks markdown={detail.previewText} />
-      ) : fallbackReports.length > 0 ? (
-        <div className="plexus-confirm-section" style={{ gap: 8 }}>
-          {fallbackReports.map((rep, i) => (
-            <div key={rep.seq ?? i} className="plexus-report-item">
-              <span className="plexus-mono-muted">#{i + 1}</span>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <MarkdownBlocks markdown={rep.text} />
+      <ResizableViewport
+        storageKey="artifact-viewer"
+        defaultHeight={540}
+        minHeight={220}
+        bodyClassName="wf-artifact-viewer-body"
+      >
+        {spec && summary?.kind === "metrics" ? (
+          renderMetricsPreset(spec, items, msg.artifactEmpty)
+        ) : spec && summary?.kind === "board" ? (
+          renderBoardPreset(spec, items, msg.artifactEmpty)
+        ) : spec && summary?.kind === "table" ? (
+          renderTablePreset(spec, items, msg.artifactEmpty)
+        ) : spec && summary?.kind === "chart" ? (
+          renderChartPreset(spec, items, msg.artifactEmpty)
+        ) : detail?.previewText ? (
+          <MarkdownBlocks markdown={detail.previewText} />
+        ) : fallbackReports.length > 0 ? (
+          <div className="plexus-confirm-section" style={{ gap: 8 }}>
+            {fallbackReports.map((rep, i) => (
+              <div key={rep.seq ?? i} className="plexus-report-item">
+                <div className="wf-report-item-bar">
+                  <span className="plexus-mono-muted wf-report-item-index">#{i + 1}</span>
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <MarkdownBlocks markdown={rep.text} />
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <p className="plexus-mono-muted">{msg.noReportContent}</p>
-      )}
+            ))}
+          </div>
+        ) : (
+          <p className="plexus-mono-muted">{msg.noReportContent}</p>
+        )}
+      </ResizableViewport>
     </div>
   );
 }

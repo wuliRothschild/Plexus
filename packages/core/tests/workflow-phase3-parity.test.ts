@@ -102,8 +102,8 @@ rl.on("line", (line) => {
               currentValue: '["deepseek","deepseek-flash"]',
               options: [
                 { value: '["deepseek","deepseek-flash"]', name: "deepseek-flash" },
-                { value: '["acme-gateway","deepseek/deepseek-chat-flash"]', name: "deepseek-chat-flash" },
-                { value: '["vendorx","model-alpha"]', name: "model-alpha" }
+                { value: '["custom-gateway","deepseek/deepseek-v4.1-flash"]', name: "deepseek-v4.1-flash" },
+                { value: '["stepfun","step-5"]', name: "step-5" }
               ]
             },
             {
@@ -141,8 +141,8 @@ rl.on("line", (line) => {
           sessionId: "sess-agy-1",
           models: {
             availableModels: [
-              { modelId: "gemini-pro" },
-              { modelId: "gemini-pro-xhigh" }
+              { modelId: "gemini-4-hydrogen" },
+              { modelId: "gemini-4-hydrogen-xhigh" }
             ]
           },
           configOptions: [
@@ -150,10 +150,10 @@ rl.on("line", (line) => {
               id: "model",
               category: "model",
               type: "select",
-              currentValue: "gemini-ultra",
+              currentValue: "gemini-4-neon",
               options: [
-                { value: "gemini-ultra", name: "Gemini Ultra" },
-                { value: "gemini-pro", name: "Gemini Pro" }
+                { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }
               ]
             },
             {
@@ -370,11 +370,11 @@ describe("Workflow Parity: ACP Tuple+$Effort Routing, Deterministic Skills, Prov
       scriptText: `
         phase("并行验证");
         const coder = agent("编码代理", {
-          model: "dsh:acme-gateway/deepseek/deepseek-chat-flash$max",
+          model: "dsh:custom-gateway/deepseek/deepseek-v4.1-flash$max",
           skills: ["/clinical-audit"]
         });
         const arch = agent("架构代理", {
-          model: "antigravity/gemini-pro-xhigh",
+          model: "antigravity/gemini-4-hydrogen-xhigh",
           skills: ["survey_epidemiology_analyst"]
         });
         const [a, b] = await Promise.all([
@@ -405,7 +405,7 @@ describe("Workflow Parity: ACP Tuple+$Effort Routing, Deterministic Skills, Prov
 
     expect(res.dsh.setConfigCalls).toContainEqual({
       configId: "model",
-      value: '["acme-gateway","deepseek/deepseek-chat-flash"]',
+      value: '["custom-gateway","deepseek/deepseek-v4.1-flash"]',
     });
     expect(res.dsh.setConfigCalls).toContainEqual({
       configId: "reasoning_effort",
@@ -418,7 +418,7 @@ describe("Workflow Parity: ACP Tuple+$Effort Routing, Deterministic Skills, Prov
     expect(res.dsh.capturedSystemPrompt).toContain("# Mandatory Skills (Preloaded)");
     expect(res.dsh.capturedSystemPrompt).toContain("Always check sample sizes.");
 
-    expect(res.agy.setModelCalls).toContain("gemini-pro-xhigh");
+    expect(res.agy.setModelCalls).toContain("gemini-4-hydrogen-xhigh");
     expect(res.agy.setConfigCalls).toContainEqual({
       configId: "thought_level",
       value: "xhigh",
@@ -782,7 +782,7 @@ let setConfigCalls = [];
 
 function buildConfigOptions() {
   const effortOpts =
-    currentModel === '["acme-gateway","deepseek/deepseek-chat-flash"]'
+    currentModel === '["custom-gateway","deepseek/deepseek-v4.1-flash"]'
       ? [
           { value: "off", name: "Off" },
           { value: "low", name: "Low" },
@@ -801,7 +801,7 @@ function buildConfigOptions() {
       currentValue: currentModel,
       options: [
         { value: '["deepseek","deepseek-flash"]', name: "deepseek-flash" },
-        { value: '["acme-gateway","deepseek/deepseek-chat-flash"]', name: "deepseek-chat-flash" },
+        { value: '["custom-gateway","deepseek/deepseek-v4.1-flash"]', name: "deepseek-v4.1-flash" },
         { value: '["other","model-no-max"]', name: "model-no-max" }
       ]
     },
@@ -860,14 +860,14 @@ rl.on("line", (line) => {
     await daemon.start();
 
     daemon.providers.upsert({
-      id: "acme-gateway",
+      id: "custom-gateway",
       displayName: "CommandCode",
       protocol: "openai",
       baseUrl: "http://127.0.0.1:9",
-      defaultModel: "deepseek/deepseek-chat-flash",
+      defaultModel: "deepseek/deepseek-v4.1-flash",
       models: [
         {
-          id: "deepseek/deepseek-chat-flash",
+          id: "deepseek/deepseek-v4.1-flash",
           enabled: true,
           vision: false,
           reasoningLevels: ["low", "high", "max"],
@@ -914,8 +914,8 @@ rl.on("line", (line) => {
       cwd: repoDir,
       modelTarget: {
         harnessId: "dsh",
-        providerId: "acme-gateway",
-        modelId: "deepseek/deepseek-chat-flash",
+        providerId: "custom-gateway",
+        modelId: "deepseek/deepseek-v4.1-flash",
         thinking: { mode: "effort", effort: "max" },
       },
     });
@@ -924,7 +924,7 @@ rl.on("line", (line) => {
     const parsedOk = JSON.parse(okOut.text ?? "{}");
     expect(parsedOk.setConfigCalls).toEqual(
       expect.arrayContaining([
-        { configId: "model", value: '["acme-gateway","deepseek/deepseek-chat-flash"]' },
+        { configId: "model", value: '["custom-gateway","deepseek/deepseek-v4.1-flash"]' },
         { configId: "reasoning_effort", value: "max" },
       ]),
     );
@@ -957,7 +957,7 @@ rl.on("line", (line) => {
 
     const goodPrep = await workflows.prepare({
       cwd: repoDir,
-      scriptText: 'phase("P");\nconst w = agent("w", { model: "dsh:acme-gateway/deepseek/deepseek-chat-flash$max" });\nreturn await w.ask("hi");',
+      scriptText: 'phase("P");\nconst w = agent("w", { model: "dsh:custom-gateway/deepseek/deepseek-v4.1-flash$max" });\nreturn await w.ask("hi");',
     });
     expect(goodPrep.ok).toBe(true);
     expect(goodPrep.diagnostics).toHaveLength(0);
@@ -974,14 +974,14 @@ rl.on("line", (line) => {
     ).rejects.toThrow(/max/i);
 
     daemon.providers.upsert({
-      id: "acme-gateway",
+      id: "custom-gateway",
       displayName: "CommandCode",
       protocol: "openai",
       baseUrl: "http://127.0.0.1:9",
-      defaultModel: "deepseek/deepseek-chat-flash",
+      defaultModel: "deepseek/deepseek-v4.1-flash",
       models: [
         {
-          id: "deepseek/deepseek-chat-flash",
+          id: "deepseek/deepseek-v4.1-flash",
           enabled: true,
           vision: false,
           reasoningLevels: ["low"],

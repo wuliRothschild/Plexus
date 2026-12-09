@@ -165,6 +165,7 @@ export interface PlexusApiClient {
   amendWorkflow(runId: string, scriptText: string): Promise<{ ok?: boolean; runId?: string }>;
   fillWorkflowHole(runId: string, siteId: string, body: string): Promise<{ ok?: boolean }>;
   sendWorkflowHoleDecision(runId: string, siteId: string, decision: string): Promise<{ ok?: boolean }>;
+  nudgeWorkflowHole(runId: string, siteId: string): Promise<{ ok?: boolean; holeName?: string }>;
   switchWorkflowActorModel(
     runId: string,
     siteId: string,
@@ -435,6 +436,14 @@ export function createPlexusClient(
         {
           method: "POST",
           body: JSON.stringify({ decision }),
+        },
+      );
+    },
+    nudgeWorkflowHole(runId, siteId) {
+      return request<{ ok?: boolean; holeName?: string }>(
+        `/api/workflows/${encodeURIComponent(runId)}/holes/${encodeURIComponent(siteId)}/nudge`,
+        {
+          method: "POST",
         },
       );
     },

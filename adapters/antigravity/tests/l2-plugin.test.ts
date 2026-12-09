@@ -36,6 +36,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     const manifest = loadAntigravityPluginManifest();
     const plugin = manifest.plugin as {
       name: string;
+      version: string;
       displayName: string;
       description: string;
       logo: string;
@@ -52,6 +53,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     };
 
     expect(plugin.name).toBe("plexus");
+    expect(plugin.version).toBe("0.1.2");
     expect(plugin.displayName).toBe("Plexus");
     expect(plugin.description.length).toBeGreaterThan(20);
     expect(plugin.logo).toBe("assets/logo.svg");
@@ -259,9 +261,9 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
       type: "workflow.hole-reached",
       payload: {
         runId: "r1",
-        runName: "SampleRun",
+        runName: "DemoPipeline",
         parentSessionId: "conv-main-1",
-        event: { type: "hole-reached", siteId: "hole#1", name: "stage4_gate", prompt: "请拍板" },
+        event: { type: "hole-reached", siteId: "hole#1", name: "stage4_gate", prompt: "请确认方案" },
       },
     });
     daemon.bus.publish({
@@ -269,9 +271,9 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
       type: "workflow.hole_decision",
       payload: {
         runId: "r1",
-        runName: "SampleRun",
+        runName: "DemoPipeline",
         siteId: "hole#1",
-        decision: "选择暴露A进行验证",
+        decision: "选择方案A进行验证",
       },
     });
     daemon.bus.publish({
@@ -280,7 +282,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
       payload: {
         kind: "settled",
         runId: "r1",
-        runName: "SampleRun",
+        runName: "DemoPipeline",
         parentSessionId: "conv-main-1",
         status: "stopped",
         reason: "provider",
@@ -299,7 +301,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(wakes[0]?.message).toContain("hole#1");
     expect(wakes[1]?.conversationId).toBe("conv-registered-2");
     expect(wakes[1]?.message).toContain("<workflow-hole-decision");
-    expect(wakes[1]?.message).toContain("选择暴露A进行验证");
+    expect(wakes[1]?.message).toContain("选择方案A进行验证");
     expect(wakes[2]?.conversationId).toBe("conv-main-1");
     expect(wakes[2]?.message).toContain("<workflow-stopped");
     expect(wakes[2]?.message).toContain("Quota exhausted");
@@ -600,5 +602,78 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(offlineWakes[0]!.message).toContain('reason="interrupted"');
     expect(offlineWakes.some((w) => w.message.includes("r-flaky"))).toBe(false);
     await offlineSidecar.stop();
+  });
+
+  it("extracts nested instance.siteId on workflow.hole-reached and delivers human_responded wakeups via interaction.parentSessionId", async () => {
+    const holeMsg = formatWorkflowWakeupMessage({
+      sequence: 83060,
+      createdAt: Date.now(),
+      scope: "run:dwfrun-hole-live",
+      type: "workflow.hole-reached",
+      payload: {
+        runId: "dwfrun-hole-live",
+        runName: "架构重构流水线",
+        parentSessionId: "conv-hole-parent",
+        event: {
+          type: "hole-reached",
+          instance: { siteId: "hole#b962c4b0", ordinal: 1 },
+          name: "确认发布方案与回滚策略",
+          prompt: "内部提示：不要在前端暴露路径",
+        },
+      },
+    });
+    expect(holeMsg).toBeDefined();
+    expect(holeMsg).toContain('hole_site_id="hole#b962c4b0"');
+    expect(holeMsg).toContain('action: "request_decision"');
+    expect(holeMsg).toContain('action: "fill_hole"');
+
+    const root = mkdtempSync(join(tmpdir(), "plexus-l2-human-resp-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const paths = resolvePlexusPaths({ homeDir: join(root, ".plexus"), appDataDir: join(root, ".appdata") });
+    const daemon = new PlexusDaemon({ paths, enableLock: false });
+    cleanups.push(() => daemon.stop());
+    const conn = await daemon.start();
+
+    const wakes: Array<{ conversationId: string; message: string }> = [];
+    const sidecar = await startPlexusSidecarServer({
+      cursorFilePath: join(root, "wake-cursor.json"),
+      dbPath: paths.dbPath,
+      getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
+      onWakeConversation: (target) => {
+        wakes.push({ conversationId: target.conversationId, message: target.message });
+      },
+    });
+    cleanups.push(() => sidecar.stop());
+
+    daemon.bus.publish({
+      scope: "session:conv-standalone-parent",
+      type: "interaction.human_responded",
+      payload: {
+        interaction: {
+          interactionId: "int-standalone-1",
+          title: "最终方案确认",
+          summaryLabel: "架构重构流水线",
+          runId: "dwfrun-hole-live",
+          parentSessionId: "conv-standalone-parent",
+        },
+        decision: {
+          outcome: "selected",
+          value: "opt_a",
+          label: "方案 A（主分支验证）",
+          reason: "保持核心接口兼容性",
+        },
+      },
+    });
+
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && wakes.length < 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.conversationId).toBe("conv-standalone-parent");
+    expect(wakes[0]!.message).toContain("<interaction-decision");
+    expect(wakes[0]!.message).toContain("方案 A（主分支验证） (opt_a)");
+    expect(wakes[0]!.message).toContain("补充说明：保持核心接口兼容性");
+    await sidecar.stop();
   });
 });

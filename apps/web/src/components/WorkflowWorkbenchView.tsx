@@ -16,8 +16,10 @@ import {
   Workflow,
 } from "lucide-react";
 import {
+  ContextMenu,
   WorkflowHubView,
   WorkflowRunDigest,
+  getEffectiveWorkflowStatus,
   getMessages,
   getWorkflowRunControlFlags,
   reorderById,
@@ -28,6 +30,7 @@ import {
   type WorkflowRunSettingsUpdate,
   type WorkflowSubView,
 } from "@plexus/ui";
+import { InlineRenameInput, buildWorkflowCardMenuItems } from "./workflow-card-menu.js";
 import {
   enrichAndFilterWorkflows,
   formatRelativeTimestamp,
@@ -62,6 +65,8 @@ export interface WorkflowWorkbenchViewProps {
   onDeleteRun: (runId: string) => void;
   onReorderRuns?: (orderedRunIds: string[]) => void;
   onAssignGroup?: (runId: string, groupName: string | null) => void;
+  onRenameRun?: (runId: string, title: string) => void;
+  onCopyRunId?: (runId: string) => void;
   onUpdateSettings: (runId: string, next: WorkflowRunSettingsUpdate) => void;
   onInspectSidePane: (runId: string) => void;
   onOpenArtifact: (artifactId: string) => void;
@@ -103,6 +108,8 @@ export function WorkflowWorkbenchView({
   onDeleteRun,
   onReorderRuns,
   onAssignGroup,
+  onRenameRun,
+  onCopyRunId,
   onUpdateSettings,
   onInspectSidePane,
   onOpenArtifact,
@@ -118,6 +125,11 @@ export function WorkflowWorkbenchView({
   const msg = getMessages(locale);
 
   const [confirmOverviewDeleteId, setConfirmOverviewDeleteId] = useState<string | null>(null);
+  const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [editingGroupRunId, setEditingGroupRunId] = useState<string | null>(null);
+  const [groupDraft, setGroupDraft] = useState("");
+  const [contextMenu, setContextMenu] = useState<{ runId: string; x: number; y: number } | null>(null);
 
   const grouped = useMemo(
     () =>
@@ -154,7 +166,7 @@ export function WorkflowWorkbenchView({
     scope: OVERVIEW_DRAG_SCOPE,
     ids: allRunIds,
     axis: "grid",
-    disabled: !onReorderRuns && !onAssignGroup,
+    disabled: (!onReorderRuns && !onAssignGroup) || renamingRunId !== null || editingGroupRunId !== null,
     onDropItem: ({ sourceId, targetId, targetGroup, edge }) => {
       const sourceItem = grouped.allItems.find((r) => r.runId === sourceId);
       const targetBucket = targetGroup
@@ -189,7 +201,12 @@ export function WorkflowWorkbenchView({
     <div className="wf-workbench-root plexus-view-enter">
       {/* Recessed Segmented Control Bar (container-responsive, zero vertical text wrap) */}
       <div className="wf-subview-bar" data-testid="workflow-subview-bar">
-        <div className="wf-subview-seg" role="tablist" aria-label={msg.app.tabs.workflow}>
+        <div
+          className="wf-subview-seg"
+          role="tablist"
+          aria-label={msg.app.tabs.workflow}
+          data-no-overlay-scrollbar="true"
+        >
           <button
             type="button"
             role="tab"
@@ -356,15 +373,25 @@ export function WorkflowWorkbenchView({
                   <div className="wf-overview-grid">
                     {bucket.items.map((item, idx) => {
                       const controls = getWorkflowRunControlFlags(item.run);
+                      const effectiveStatus = getEffectiveWorkflowStatus(item.run);
                       const busy = busyRunActions[item.runId];
                       const isDeleting = confirmOverviewDeleteId === item.runId;
+                      const isRenaming = renamingRunId === item.runId;
+                      const isEditingGroup = editingGroupRunId === item.runId;
                       const isSelected = selectedRunId === item.runId;
                       return (
                         <div
                           key={item.runId}
                           className={`wf-overview-card plexus-sortable-item${isSelected ? " is-selected" : ""}`}
                           style={{ "--stagger-i": idx } as React.CSSProperties}
-                          onClick={() => onSelectRunCanvas(item.runId)}
+                          onClick={() => {
+                            if (!isRenaming && !isEditingGroup) onSelectRunCanvas(item.runId);
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setContextMenu({ runId: item.runId, x: e.clientX, y: e.clientY });
+                          }}
                           data-testid={`overview-card-${item.runId}`}
                           {...overviewSortable.getItemProps(item.runId, bucket.key)}
                         >
@@ -377,16 +404,33 @@ export function WorkflowWorkbenchView({
                               />
                               <span
                                 className="plexus-status-dot"
-                                data-status={item.run.status}
-                                data-running={item.run.status === "running" ? "true" : "false"}
+                                data-status={effectiveStatus}
+                                data-running={effectiveStatus === "running" ? "true" : "false"}
                                 aria-hidden="true"
                               />
-                              <strong className="wf-overview-card-title" title={item.title}>
-                                {item.title}
-                              </strong>
+                              {isRenaming ? (
+                                <InlineRenameInput
+                                  value={renameDraft}
+                                  placeholder={msg.app.renamePlaceholder}
+                                  ariaLabel={msg.app.rename}
+                                  onChange={setRenameDraft}
+                                  onCommit={() => {
+                                    const trimmed = renameDraft.trim();
+                                    setRenamingRunId(null);
+                                    if (trimmed && trimmed !== item.title) {
+                                      onRenameRun?.(item.runId, trimmed);
+                                    }
+                                  }}
+                                  onCancel={() => setRenamingRunId(null)}
+                                />
+                              ) : (
+                                <strong className="wf-overview-card-title" title={item.title}>
+                                  {item.title}
+                                </strong>
+                              )}
                             </span>
-                            <span className="plexus-badge" data-status={item.run.status}>
-                              {msg.workflow.statusLabel[item.run.status]}
+                            <span className="plexus-badge" data-status={effectiveStatus}>
+                              {msg.workflow.statusLabel[effectiveStatus]}
                             </span>
                           </div>
 
@@ -396,6 +440,39 @@ export function WorkflowWorkbenchView({
                               {formatRelativeTimestamp(item.updatedAt || item.createdAt, msg)}
                             </span>
                           </div>
+
+                          {isEditingGroup ? (
+                            <form
+                              className="plexus-row-gap"
+                              style={{ gap: 4 }}
+                              onClick={(e) => e.stopPropagation()}
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                onAssignGroup?.(item.runId, groupDraft.trim() || null);
+                                setEditingGroupRunId(null);
+                              }}
+                            >
+                              <input
+                                type="text"
+                                className="plexus-input"
+                                style={{ height: 24, fontSize: 11, padding: "2px 6px" }}
+                                placeholder={msg.app.groupPlaceholder}
+                                value={groupDraft}
+                                onChange={(e) => setGroupDraft(e.target.value)}
+                                autoFocus
+                              />
+                              <button type="submit" className="plexus-btn-xs">
+                                ✓
+                              </button>
+                              <button
+                                type="button"
+                                className="plexus-btn-xs"
+                                onClick={() => setEditingGroupRunId(null)}
+                              >
+                                ×
+                              </button>
+                            </form>
+                          ) : null}
 
                           <div className="wf-overview-card-foot">
                             <span className="plexus-mono-muted plexus-row-title-ellipsis">
@@ -446,7 +523,9 @@ export function WorkflowWorkbenchView({
                                       onDeleteRun(item.runId);
                                     }}
                                   >
-                                    {msg.workflow.confirmDeleteBtn}
+                                    {controls.canPause
+                                      ? msg.workflow.stopAndDeleteBtn
+                                      : msg.workflow.confirmDeleteBtn}
                                   </button>
                                   <button
                                     type="button"
@@ -470,7 +549,7 @@ export function WorkflowWorkbenchView({
                             </div>
                           </div>
 
-                          {item.run.status === "running" ? (
+                          {effectiveStatus === "running" ? (
                             <span className="plexus-run-shimmer" aria-hidden="true" />
                           ) : null}
                         </div>
@@ -488,7 +567,7 @@ export function WorkflowWorkbenchView({
             <WorkflowRunDigest
               run={selectedRun}
               graph={selectedGraph}
-              title={selectedMeta?.name ?? msg.workflow.defaultTitle}
+              title={selectedMeta?.name?.trim() || msg.workflow.defaultTitle}
               maxConcurrency={selectedMeta?.maxConcurrency}
               runtimeCatalog={runtimeCatalog}
               availableModels={availableModels}
@@ -545,6 +624,45 @@ export function WorkflowWorkbenchView({
           />
         </div>
       )}
+
+      {contextMenu ? (() => {
+        const target = grouped.allItems.find((r) => r.runId === contextMenu.runId);
+        if (!target) return null;
+        return (
+          <ContextMenu
+            open
+            x={contextMenu.x}
+            y={contextMenu.y}
+            ariaLabel={target.title}
+            onClose={() => setContextMenu(null)}
+            items={buildWorkflowCardMenuItems({
+              run: target.run,
+              msg,
+              busy: busyRunActions[target.runId],
+              onOpenCanvas: () => onSelectRunCanvas(target.runId),
+              onStartRename: onRenameRun
+                ? () => {
+                    setEditingGroupRunId(null);
+                    setRenamingRunId(target.runId);
+                    setRenameDraft(target.meta.name ?? target.title);
+                  }
+                : undefined,
+              onStartGroup: onAssignGroup
+                ? () => {
+                    setRenamingRunId(null);
+                    setEditingGroupRunId(target.runId);
+                    setGroupDraft(target.groupName ?? "");
+                  }
+                : undefined,
+              onStop: () => onStopRun(target.runId),
+              onResume: () => onResumeRun(target.runId),
+              onSaveAsTemplate: () => onSaveRunAsTemplate(target.runId),
+              onCopyId: onCopyRunId ? () => onCopyRunId(target.runId) : undefined,
+              onRequestDelete: () => setConfirmOverviewDeleteId(target.runId),
+            })}
+          />
+        );
+      })() : null}
     </div>
   );
 }

@@ -2,7 +2,7 @@ import React, { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import "@plexus/ui/styles";
 import type { TeamRun } from "@plexus/protocol";
-import { TeamworkView, usePlexusStore } from "@plexus/ui";
+import { GlobalOverlayScrollbars, TeamworkView, usePlexusStore } from "@plexus/ui";
 import { connectMcpAppCard } from "./mcp-bridge.js";
 
 function TeamCardApp() {
@@ -23,6 +23,7 @@ function TeamCardApp() {
   return (
     <div style={{ padding: 8 }}>
       <TeamworkView runs={teamRuns} />
+      <GlobalOverlayScrollbars />
     </div>
   );
 }

@@ -175,7 +175,8 @@ export function routeMessageAction(
       | "list_escalations"
       | "list_interactions"
       | "respond_interaction"
-      | "escalate_interaction";
+      | "escalate_interaction"
+      | "request_decision";
     scope?: string;
     kind?: string;
     fromSessionId?: string;
@@ -195,6 +196,22 @@ export function routeMessageAction(
     reason?: string;
     outcome?: "selected" | "answered" | "cancelled";
     status?: string;
+    title?: string;
+    prompt?: string;
+    context?: string;
+    runId?: string;
+    holeSiteId?: string;
+    parentSessionId?: string;
+    actorName?: string;
+    summaryLabel?: string;
+    options?: Array<{
+      value: string;
+      label: string;
+      optionId?: string;
+      kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always";
+      description?: string;
+      requireReason?: boolean;
+    }>;
   },
   env: NodeJS.ProcessEnv = process.env,
 ): DaemonHttpRoute {
@@ -268,6 +285,26 @@ export function routeMessageAction(
         "POST",
         `/api/interactions/${enc(input.interactionId ?? input.qid)}/escalate`,
         { ...(input.reason ? { reason: input.reason } : {}) },
+      ];
+    case "request_decision":
+      return [
+        "POST",
+        "/api/interactions/decision",
+        {
+          ...(input.runId ? { runId: input.runId } : {}),
+          ...(input.holeSiteId ? { holeSiteId: input.holeSiteId } : {}),
+          ...(input.scope ? { scope: input.scope } : {}),
+          sessionId: input.fromSessionId ?? env.PLEXUS_SESSION_ID ?? input.runId ?? "agent",
+          ...(input.parentSessionId ?? env.PLEXUS_PARENT_SESSION_ID
+            ? { parentSessionId: input.parentSessionId ?? env.PLEXUS_PARENT_SESSION_ID }
+            : {}),
+          ...(input.actorName ? { actorName: input.actorName } : {}),
+          title: input.title ?? input.question ?? "",
+          prompt: input.prompt ?? input.body ?? "",
+          ...(input.context !== undefined ? { context: input.context } : {}),
+          ...(input.options ? { options: input.options } : {}),
+          ...(input.summaryLabel ? { summaryLabel: input.summaryLabel } : {}),
+        },
       ];
   }
 }

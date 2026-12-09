@@ -26,8 +26,8 @@ export function computePaneBounds(containerWidth: number): PaneWidthBounds {
     maxRight: pct80,
     minCenter: Math.min(160, Math.round(w * 0.12)),
     defaultSidebar: Math.max(220, Math.min(272, Math.round(w * 0.2))),
-    defaultRight: Math.max(360, Math.min(460, Math.round(w * 0.34))),
-    expandedRight: Math.min(pct80, Math.max(540, Math.round(w * 0.56))),
+    defaultRight: Math.max(480, Math.min(680, Math.round(w * 0.42))),
+    expandedRight: Math.min(pct80, Math.max(660, Math.round(w * 0.62))),
   };
 }
 

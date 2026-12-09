@@ -6,7 +6,19 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 
-struct QuittingState(AtomicBool);
+struct ShutdownState {
+    quitting: AtomicBool,
+    teardown_started: AtomicBool,
+}
+
+impl ShutdownState {
+    fn new() -> Self {
+        Self {
+            quitting: AtomicBool::new(false),
+            teardown_started: AtomicBool::new(false),
+        }
+    }
+}
 
 fn restore_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -153,9 +165,16 @@ fn open_external_uri(uri: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        restore_main_window(app);
+    }));
+
+    let app = builder
         .manage(ManagedDaemon::new())
-        .manage(QuittingState(AtomicBool::new(false)))
+        .manage(ShutdownState::new())
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_zoom(1.0);
@@ -172,10 +191,22 @@ pub fn run() {
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "show" => restore_main_window(app_handle),
                     "quit" => {
-                        app_handle.state::<QuittingState>().0.store(true, Ordering::SeqCst);
-                        let home = resolve_plexus_home();
-                        app_handle.state::<ManagedDaemon>().shutdown_all(&home);
-                        app_handle.exit(0);
+                        let shutdown = app_handle.state::<ShutdownState>();
+                        shutdown.quitting.store(true, Ordering::SeqCst);
+                        if shutdown.teardown_started.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.hide();
+                        }
+                        let _ = app_handle.remove_tray_by_id("plexus-tray");
+
+                        let handle = app_handle.clone();
+                        std::thread::spawn(move || {
+                            let home = resolve_plexus_home();
+                            handle.state::<ManagedDaemon>().shutdown_all(&home);
+                            handle.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -202,7 +233,10 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let quitting = window.state::<QuittingState>().0.load(Ordering::SeqCst);
+                let quitting = window
+                    .state::<ShutdownState>()
+                    .quitting
+                    .load(Ordering::SeqCst);
                 if !quitting {
                     api.prevent_close();
                     let _ = window.hide();
@@ -224,12 +258,19 @@ pub fn run() {
 
     app.run(|app_handle, event| match event {
         tauri::RunEvent::ExitRequested { api, .. } => {
-            if !app_handle.state::<QuittingState>().0.load(Ordering::SeqCst) {
+            if !app_handle
+                .state::<ShutdownState>()
+                .quitting
+                .load(Ordering::SeqCst)
+            {
                 api.prevent_exit();
             }
         }
         tauri::RunEvent::Exit => {
-            if app_handle.state::<QuittingState>().0.load(Ordering::SeqCst) {
+            let shutdown = app_handle.state::<ShutdownState>();
+            if shutdown.quitting.load(Ordering::SeqCst)
+                && !shutdown.teardown_started.swap(true, Ordering::SeqCst)
+            {
                 let home = resolve_plexus_home();
                 app_handle.state::<ManagedDaemon>().shutdown_all(&home);
             }

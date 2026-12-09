@@ -43,12 +43,12 @@ describe("Clean-Core Kernel, Outbox, PathPolicy & Lifecycle Guarantees", () => {
 
     expect(extractStructuredJson("```json\n{\"ok\":true,\"n\":2}\n```")).toEqual({ ok: true, n: 2 });
 
-    const sample = "临床骨科手术A🎉测试";
+    const sample = "中文截断边界A🎉测试";
     const truncated = truncateUtf8Bytes(sample, 13);
     expect(Buffer.byteLength(truncated.text, "utf8")).toBeLessThanOrEqual(13);
     expect(truncated.returnedBytes).toBe(12);
     expect(truncated.truncated).toBe(true);
-    expect(truncated.text).toBe("临床骨科");
+    expect(truncated.text).toBe("中文截断");
   });
 
   it("serializes SessionLaneRegistry per key and isolates task errors", async () => {

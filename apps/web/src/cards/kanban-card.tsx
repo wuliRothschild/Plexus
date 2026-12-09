@@ -2,7 +2,7 @@ import React, { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import "@plexus/ui/styles";
 import type { KanbanBoard, KanbanCard } from "@plexus/protocol";
-import { KanbanBoardView, usePlexusStore } from "@plexus/ui";
+import { GlobalOverlayScrollbars, KanbanBoardView, usePlexusStore } from "@plexus/ui";
 import { connectMcpAppCard } from "./mcp-bridge.js";
 
 function KanbanCardApp() {
@@ -35,6 +35,7 @@ function KanbanCardApp() {
         cards={first ? cardsByBoard[first.id] ?? [] : []}
         leases={leases}
       />
+      <GlobalOverlayScrollbars />
     </div>
   );
 }

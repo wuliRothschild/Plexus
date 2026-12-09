@@ -3,10 +3,14 @@ import { z } from "zod";
 export const InteractionSourceKindSchema = z.enum([
   "acp_permission",
   "workflow_ask",
+  "workflow_hole",
   "broker_escalation",
   "teamwork_gate",
 ]);
 export type InteractionSourceKind = z.infer<typeof InteractionSourceKindSchema>;
+
+export const InteractionBriefStateSchema = z.enum(["awaiting_agent", "ready"]);
+export type InteractionBriefState = z.infer<typeof InteractionBriefStateSchema>;
 
 export const InteractionStatusSchema = z.enum([
   "pending",
@@ -32,6 +36,7 @@ export type InteractionOption = z.infer<typeof InteractionOptionSchema>;
 export const InteractionDecisionSchema = z
   .object({
     value: z.string().max(256).optional(),
+    label: z.string().max(256).optional(),
     optionId: z.string().max(256).optional(),
     reason: z.string().max(4_096).optional(),
     text: z.string().max(16_384).optional(),
@@ -49,12 +54,16 @@ export const InteractionRequestSchema = z
     parentSessionId: z.string().max(256).optional(),
     actorName: z.string().max(128).optional(),
     title: z.string().min(1).max(256),
-    prompt: z.string().min(1).max(8_192),
+    prompt: z.string().min(1).max(32_768),
     context: z.string().max(16_384).optional(),
     options: z.array(InteractionOptionSchema).max(32).optional(),
     status: InteractionStatusSchema,
     decision: InteractionDecisionSchema.optional(),
     responderId: z.string().max(256).optional(),
+    runId: z.string().max(256).optional(),
+    holeSiteId: z.string().max(256).optional(),
+    briefState: InteractionBriefStateSchema.optional(),
+    summaryLabel: z.string().max(512).optional(),
     createdAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
     resolvedAt: z.number().int().nonnegative().optional(),

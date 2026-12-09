@@ -32,6 +32,7 @@ import {
 } from "@plexus/workflow-engine/projections";
 import { runWorkflowScript } from "@plexus/workflow-sandbox";
 import type { PlexusDaemon } from "../../daemon/server.js";
+import { holeInteractionId } from "../../bus/interactions.js";
 import type { SqliteJournalStore } from "../../storage/sqlite-journal-store.js";
 import { compileHolePatch, compileWorkflowOnce, sha256Hex, type CompiledWorkflowArtifact } from "./compile.js";
 import {
@@ -725,6 +726,9 @@ export class WorkflowRunService {
         ...(pred.failure ? { failure: pred.failure } : {}),
       });
     }
+    if (this.daemon.db.isOpen) {
+      this.daemon.interactions.cancelOpenForRun(predecessorRunId, "Workflow superseded by amend");
+    }
 
     const { importedCache, inheritedTokens } = buildImportedCacheFromJournal(
       this.daemon.journal,
@@ -822,6 +826,12 @@ export class WorkflowRunService {
         });
       }
       active.currentScriptText = patched.effectiveScript;
+      if (this.daemon.db.isOpen) {
+        this.daemon.interactions.resolveByAgent(
+          holeInteractionId(runId, holeSiteId),
+          filledBy ? `Filled by ${filledBy}` : "Filled by main agent",
+        );
+      }
       return { ok: true, effectiveScript: patched.effectiveScript };
     }
 
@@ -841,6 +851,12 @@ export class WorkflowRunService {
       filledAt: Date.now(),
       ...(filledBy ? { filledBy } : {}),
     });
+    if (this.daemon.db.isOpen) {
+      this.daemon.interactions.resolveByAgent(
+        holeInteractionId(runId, holeSiteId),
+        filledBy ? `Filled by ${filledBy}` : "Filled by main agent",
+      );
+    }
     return { ok: true, effectiveScript: patched.effectiveScript };
   }
 
@@ -856,6 +872,9 @@ export class WorkflowRunService {
   async deleteRun(runId: string): Promise<boolean> {
     if (this.activeRuns.has(runId)) {
       await this.stop(runId, "user");
+    }
+    if (this.daemon.db.isOpen) {
+      this.daemon.interactions.cancelOpenForRun(runId, "Workflow run deleted");
     }
     const deleted = this.daemon.journal.deleteRun(runId);
     if (!deleted) return false;
@@ -1183,6 +1202,113 @@ export class WorkflowRunService {
     }
   }
 
+  nudgeHole(
+    runId: string,
+    holeSiteId: string,
+  ): { ok: boolean; error?: string; holeName?: string } {
+    const run = this.daemon.journal.getRun(runId);
+    if (!run) {
+      return { ok: false, error: `Workflow run "${runId}" not found` };
+    }
+    const state = this.getLiveRunState(runId) ?? this.projectColdRunState(runId);
+    const hole = state?.holes?.find((h) => h.siteId === holeSiteId && h.state === "waiting");
+    if (!hole) {
+      return { ok: false, error: `Waiting hole "${holeSiteId}" not found on run "${runId}"` };
+    }
+    const parentSessionId =
+      run.parentSessionId ?? this.daemon.getLatestHostConversationId(run.cwd);
+    if (!parentSessionId) {
+      return { ok: false, error: `No parentSessionId associated with workflow run "${runId}"` };
+    }
+    this.ensureHoleInteraction({
+      runId,
+      siteId: holeSiteId,
+      holeName: hole.name,
+      runName: run.name,
+      parentSessionId,
+      cwd: run.cwd,
+    });
+    this.daemon.bus.publish({
+      scope: `run:${runId}`,
+      type: "workflow.hole-reached",
+      payload: {
+        runId,
+        ...(run.name ? { runName: run.name } : {}),
+        parentSessionId,
+        siteId: holeSiteId,
+        event: {
+          type: "hole-reached",
+          instance: { siteId: holeSiteId, ordinal: hole.ordinal },
+          name: hole.name,
+          ...(hole.prompt ? { prompt: hole.prompt } : {}),
+        },
+      },
+    });
+    return { ok: true, holeName: hole.name };
+  }
+
+  private ensureHoleInteraction(opts: {
+    runId: string;
+    siteId: string;
+    holeName: string;
+    runName?: string;
+    parentSessionId?: string;
+    cwd?: string;
+  }): void {
+    if (!this.daemon.db.isOpen) return;
+    const resolvedParent =
+      opts.parentSessionId?.trim() || this.daemon.getLatestHostConversationId(opts.cwd);
+    this.daemon.interactions.upsert({
+      interactionId: holeInteractionId(opts.runId, opts.siteId),
+      scope: `run:${opts.runId}`,
+      sourceKind: "workflow_hole",
+      sessionId: opts.runId,
+      ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+      actorName: "主代理",
+      title: opts.holeName,
+      prompt: "主代理正在整理当前节点的说明与选项，完成后将更新在此。",
+      runId: opts.runId,
+      holeSiteId: opts.siteId,
+      briefState: "awaiting_agent",
+      ...(opts.runName ? { summaryLabel: opts.runName } : {}),
+      preserveReadyBrief: true,
+    });
+  }
+
+  private reconcileOpenHoleInteractions(): void {
+    if (!this.daemon.db.isOpen) return;
+    const runs = this.listRuns(200);
+    const waitingRunHoles = new Set<string>();
+    for (const run of runs) {
+      if (run.status === "completed" || (run.status === "stopped" && run.stopReason === "superseded")) {
+        continue;
+      }
+      const state = this.getLiveRunState(run.runId) ?? this.projectColdRunState(run.runId);
+      const waitingHoles = state?.holes?.filter((h) => h.state === "waiting") ?? [];
+      for (const hole of waitingHoles) {
+        const id = holeInteractionId(run.runId, hole.siteId);
+        waitingRunHoles.add(id);
+        this.ensureHoleInteraction({
+          runId: run.runId,
+          siteId: hole.siteId,
+          holeName: hole.name,
+          runName: run.name,
+          parentSessionId: run.parentSessionId,
+          cwd: run.cwd,
+        });
+      }
+    }
+    const openHoleInteractions = this.daemon.interactions.list({
+      sourceKind: "workflow_hole",
+      statuses: ["pending", "escalated"],
+    });
+    for (const item of openHoleInteractions) {
+      if (!waitingRunHoles.has(item.interactionId)) {
+        this.daemon.interactions.cancel(item.interactionId, "Workflow hole no longer waiting");
+      }
+    }
+  }
+
   registerRoutes(daemon: PlexusDaemon): void {
     daemon.registerActiveWorkCounter(() => this.activeRuns.size);
     const unsubBus = daemon.bus.subscribe((env) => {
@@ -1192,13 +1318,60 @@ export class WorkflowRunService {
       const answer = typeof payload.answer === "string" ? payload.answer : "Resolved";
       this.resolveProjectionEscalation(payload.qid, answer, env.scope);
     });
+    const unsubInteractionResolved = daemon.interactions.onResolved(
+      (interaction, decision, responderId) => {
+        if (
+          interaction.sourceKind !== "workflow_hole" ||
+          responderId === "agent" ||
+          decision.outcome === "cancelled"
+        ) {
+          return;
+        }
+        const runId =
+          interaction.runId ??
+          (interaction.scope.startsWith("run:") ? interaction.scope.slice("run:".length) : undefined);
+        const siteId = interaction.holeSiteId;
+        if (!runId || !siteId) return;
+        const run = daemon.journal.getRun(runId);
+        const parentSessionId =
+          interaction.parentSessionId ??
+          run?.parentSessionId ??
+          daemon.getLatestHostConversationId(run?.cwd);
+        const choicePart = decision.label
+          ? decision.value && decision.value !== decision.label
+            ? `${decision.label} (${decision.value})`
+            : decision.label
+          : (decision.value ?? "");
+        const notePart = decision.text?.trim() || decision.reason?.trim() || "";
+        const decisionText =
+          choicePart && notePart && notePart !== choicePart
+            ? `${choicePart}\n补充说明：${notePart}`
+            : choicePart || notePart || decision.outcome;
+        const runName = run?.name ?? interaction.summaryLabel;
+        daemon.bus.publish({
+          scope: `run:${runId}`,
+          type: "workflow.hole_decision",
+          payload: {
+            runId,
+            siteId,
+            ...(runName ? { runName } : {}),
+            decision: decisionText,
+            ...(decision.value ? { value: decision.value } : {}),
+            ...(decision.reason ? { reason: decision.reason } : {}),
+            ...(parentSessionId ? { parentSessionId } : {}),
+          },
+        });
+      },
+    );
     daemon.registerBeforeStop(async () => {
       unsubBus();
+      unsubInteractionResolved();
       await Promise.allSettled([...this.activeRuns.keys()].map((id) => this.stop(id, "interrupted")));
     });
     daemon.registerWorkflowActorModelSwitcher((runId, siteId, ordinal, targetModel) =>
       this.switchActorModel(runId, siteId, ordinal, targetModel),
     );
+    this.reconcileOpenHoleInteractions();
     registerWorkflowRoutes(daemon, this);
   }
 
@@ -1351,6 +1524,16 @@ export class WorkflowRunService {
             if (nextState) {
               this.liveProjectionState = nextState;
             }
+            if (event.type === "hole-reached") {
+              this.ensureHoleInteraction({
+                runId: params.runId,
+                siteId: event.instance.siteId,
+                holeName: event.name,
+                runName: params.name,
+                parentSessionId: params.parentSessionId,
+                cwd: params.cwd,
+              });
+            }
             if (this.daemon.db.isOpen) {
               this.daemon.bus.publish({
                 scope: `run:${params.runId}`,
@@ -1372,6 +1555,18 @@ export class WorkflowRunService {
     }).then((settlement) => {
       this.activeRuns.delete(params.runId);
       if (this.daemon.db.isOpen) {
+        const finalState = this.getLiveRunState(params.runId);
+        const stillWaitingHole = finalState?.holes?.some((h) => h.state === "waiting") ?? false;
+        if (
+          settlement.status === "completed" ||
+          (settlement.status === "stopped" && settlement.reason === "superseded") ||
+          !stillWaitingHole
+        ) {
+          this.daemon.interactions.cancelOpenForRun(
+            params.runId,
+            `Workflow ${settlement.status}`,
+          );
+        }
         this.daemon.bus.publish({
           scope: `run:${params.runId}`,
           type: "workflow.notification",
@@ -1395,13 +1590,25 @@ export class WorkflowRunService {
 
     controlRecord.settled = settled;
     this.activeRuns.set(params.runId, controlRecord);
+    const startedMeta = this.daemon.journal.getRunMetadata(params.runId);
+    const resolvedStartedName = params.name ?? startedMeta?.title;
     this.daemon.bus.publish({
       scope: `run:${params.runId}`,
       type: "workflow.notification",
       payload: {
         kind: "started",
         runId: params.runId,
-        name: params.name,
+        name: resolvedStartedName,
+        ...(params.parentSessionId ? { parentSessionId: params.parentSessionId } : {}),
+        cwd: params.cwd,
+        maxConcurrency: startedMeta?.maxConcurrency ?? params.maxConcurrency,
+        ...(startedMeta?.subagentModel || params.subagentModel
+          ? { subagentModel: startedMeta?.subagentModel ?? params.subagentModel }
+          : {}),
+        scriptText: params.scriptText,
+        createdAt: startedMeta?.createdAt ?? Date.now(),
+        updatedAt: startedMeta?.updatedAt ?? Date.now(),
+        ...(startedMeta ? { meta: startedMeta } : {}),
       },
     });
 

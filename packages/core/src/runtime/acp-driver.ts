@@ -37,6 +37,7 @@ import {
   type SpawnSessionInput,
   type TurnOutcome,
 } from "@plexus/protocol";
+import { PLEXUS_CORE_VERSION } from "../version.js";
 import type { ProviderRegistryStore } from "../config/providers.js";
 import type { ModelGateway } from "../gateway/model-gateway.js";
 import { confineWorkspacePath, evaluateEditPermission } from "../kernel/path-policy.js";
@@ -533,7 +534,7 @@ export async function probeAcpHarness(
         fs: { readTextFile: true, writeTextFile: Boolean(profile.advertiseFsWrite) },
         terminal: false,
       },
-      clientInfo: { name: "plexus", version: "0.1.1" },
+      clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
     });
 
     const exitPromise = new Promise<never>((_, rejectExit) => {
@@ -1010,7 +1011,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           },
           terminal: false,
         },
-        clientInfo: { name: "plexus", version: "0.1.1" },
+        clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
       });
       state.agentCapabilities = initRes.agentCapabilities;
       return state;

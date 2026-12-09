@@ -281,6 +281,10 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
     expect(screen.getByTestId("session-user-message")).toHaveTextContent("Check server.ts");
     expect(screen.getByTestId("session-thinking-block")).toBeInTheDocument();
     expect(screen.getByTestId("session-tool-card")).toHaveAttribute("data-tool-status", "completed");
+    fireEvent.click(screen.getByTestId("session-tool-card").querySelector("button")!);
+    expect(screen.getByTestId("rv-handle-session-tool-output")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("session-thinking-block").querySelector("button")!);
+    expect(screen.getByTestId("rv-handle-session-thinking")).toBeInTheDocument();
     expect(screen.getByTestId("session-usage-pill")).toHaveTextContent("965");
     expect(screen.getByText(/const ok = true;/)).toBeInTheDocument();
 
@@ -629,7 +633,7 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
         sessionId: "s-standalone",
         harnessId: "dsh",
         runtimeTier: "L1",
-        modelTarget: { harnessId: "dsh", providerId: "vendorx", modelId: "model-alpha" },
+        modelTarget: { harnessId: "dsh", providerId: "stepfun", modelId: "step-5" },
         cwd: "/repo",
         workspaceMode: "inherit",
         status: "idle",
@@ -685,11 +689,11 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
         isDefaultExternal: true,
         models: [
           {
-            value: "dsh:vendorx/model-alpha",
-            providerId: "vendorx",
-            providerLabel: "VendorX",
-            modelId: "model-alpha",
-            label: "model-alpha",
+            value: "dsh:stepfun/step-5",
+            providerId: "stepfun",
+            providerLabel: "StepFun",
+            modelId: "step-5",
+            label: "step-5",
             reasoningLevels: ["medium", "max"],
             source: "provider",
           },
@@ -711,10 +715,10 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
         isDefaultExternal: false,
         models: [
           {
-            value: "antigravity:antigravity/gemini-pro-xhigh",
+            value: "antigravity:antigravity/gemini-4-hydrogen-xhigh",
             providerId: "antigravity",
-            modelId: "gemini-pro-xhigh",
-            label: "Gemini Pro (XHigh) · gemini-pro-xhigh",
+            modelId: "gemini-4-hydrogen-xhigh",
+            label: "Gemini 4 Hydrogen (XHigh) · gemini-4-hydrogen-xhigh",
             source: "native",
           },
         ],
@@ -728,8 +732,8 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
     const { rerender } = render(
       <ModelSwitchModal
         open
-        subjectLabel="worker-2-literature-audit"
-        currentModel="dsh:vendorx/model-alpha$max"
+        subjectLabel="文献查重员·2-c_hba1c_mortality_jshape"
+        currentModel="dsh:stepfun/step-5$max"
         runtimeCatalog={runtimeCatalog}
         isRunning={false}
         onConfirm={onConfirm}
@@ -742,9 +746,9 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
     const effortSelect = screen.getByTestId("model-effort-select") as HTMLSelectElement;
 
     expect(runtimeSelect.value).toBe("dsh");
-    expect(modelSelect.value).toBe("dsh:vendorx/model-alpha");
+    expect(modelSelect.value).toBe("dsh:stepfun/step-5");
     expect(effortSelect.value).toBe("max");
-    expect(screen.getByTestId("model-target-preview").textContent).toContain("dsh:vendorx/model-alpha$max");
+    expect(screen.getByTestId("model-target-preview").textContent).toContain("dsh:stepfun/step-5$max");
     expect(screen.getByRole("button", { name: "确认切换" })).toBeInTheDocument();
 
     // Switch runtime from DSH to Google Antigravity
@@ -752,20 +756,20 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
 
     expect(runtimeSelect.value).toBe("antigravity");
     const optionValues = Array.from(modelSelect.options).map((o) => o.value);
-    expect(optionValues).toEqual(["antigravity:antigravity/gemini-pro-xhigh"]);
-    expect(optionValues.some((v) => v.includes("vendorx"))).toBe(false);
-    expect(modelSelect.value).toBe("antigravity:antigravity/gemini-pro-xhigh");
+    expect(optionValues).toEqual(["antigravity:antigravity/gemini-4-hydrogen-xhigh"]);
+    expect(optionValues.some((v) => v.includes("stepfun"))).toBe(false);
+    expect(modelSelect.value).toBe("antigravity:antigravity/gemini-4-hydrogen-xhigh");
     expect(screen.queryByTestId("model-effort-select")).toBeNull();
     expect(screen.getByTestId("model-target-preview").textContent).toContain(
-      "antigravity:antigravity/gemini-pro-xhigh",
+      "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     );
 
     // Background runtimeCatalog refresh must not overwrite user's chosen runtime/model
     rerender(
       <ModelSwitchModal
         open
-        subjectLabel="worker-2-literature-audit"
-        currentModel="dsh:vendorx/model-alpha$max"
+        subjectLabel="文献查重员·2-c_hba1c_mortality_jshape"
+        currentModel="dsh:stepfun/step-5$max"
         runtimeCatalog={[
           ...runtimeCatalog,
           {
@@ -794,12 +798,12 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
       "antigravity",
     );
     expect((screen.getByTestId("model-id-select") as HTMLSelectElement).value).toBe(
-      "antigravity:antigravity/gemini-pro-xhigh",
+      "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     );
 
     fireEvent.submit(runtimeSelect.closest("form")!);
     await Promise.resolve();
-    expect(onConfirm).toHaveBeenCalledWith("antigravity:antigravity/gemini-pro-xhigh");
+    expect(onConfirm).toHaveBeenCalledWith("antigravity:antigravity/gemini-4-hydrogen-xhigh");
 
     cleanup();
 
@@ -809,8 +813,8 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
       <ModelSwitchModal
         open
         subjectLabel="running-actor"
-        currentModel="vendorx/model-alpha"
-        availableModels={["vendorx/model-alpha", "antigravity:antigravity/gemini-pro-xhigh"]}
+        currentModel="stepfun/step-5"
+        availableModels={["stepfun/step-5", "antigravity:antigravity/gemini-4-hydrogen-xhigh"]}
         isRunning
         onConfirm={onConfirmLegacy}
         onClose={vi.fn()}
@@ -828,14 +832,14 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
       runtimeTier: "L1",
       modelTarget: {
         harnessId: "dsh",
-        providerId: "vendorx",
-        modelId: "model-alpha",
+        providerId: "stepfun",
+        modelId: "step-5",
         thinking: { mode: "effort", effort: "max" },
       },
       cwd: "/repo",
       workspaceMode: "inherit",
       status: "idle",
-      role: "worker-2c",
+      role: "文献查重员·2c",
       createdAt: 1000,
       updatedAt: 2000,
     };
@@ -847,6 +851,6 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
         transcripts={{}}
       />,
     );
-    expect(screen.getAllByText(/vendorx\/model-alpha\$max/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/stepfun\/step-5\$max/).length).toBeGreaterThanOrEqual(1);
   });
 });

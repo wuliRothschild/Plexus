@@ -10,6 +10,7 @@ import type {
 } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
 import { ModelSwitchModal } from "./ModelSwitchModal.js";
 import { SessionComposer } from "./SessionComposer.js";
@@ -157,13 +158,11 @@ export function SessionInspectorView({
       aria-label={msg.title}
     >
       {!hideSessionRail ? (
-        <header className="plexus-view-header">
-          <div className="plexus-row-gap">
-            <Terminal size={16} />
-            <h2>{msg.title}</h2>
-            <span className="plexus-badge">{orderedSessions.length}</span>
-          </div>
-        </header>
+        <WorkbenchViewHeader
+          icon={<Terminal size={15} />}
+          title={msg.title}
+          badge={orderedSessions.length}
+        />
       ) : null}
 
       {orderedSessions.length === 0 ? (
@@ -262,9 +261,7 @@ export function SessionInspectorView({
                         <span className="sc-usage-unit">tok</span>
                         <div className="sc-usage-popover" role="tooltip">
                           <div className="sc-usage-popover-title">
-                            {locale === "zh-CN"
-                              ? `会话总用量（${usageSummary.turnCount} 轮）`
-                              : `Session usage (${usageSummary.turnCount} turns)`}
+                            {msg.usageSummaryTitle.replace("{turns}", String(usageSummary.turnCount))}
                           </div>
                           <div className="sc-usage-popover-row">
                             <span>{msg.usageInput}</span>
@@ -282,7 +279,7 @@ export function SessionInspectorView({
                           ) : null}
                           {usageSummary.thoughtTokens > 0 ? (
                             <div className="sc-usage-popover-row">
-                              <span>{locale === "zh-CN" ? "思考" : "Thought"}</span>
+                              <span>{msg.usageThought}</span>
                               <strong>{usageSummary.thoughtTokens.toLocaleString()}</strong>
                             </div>
                           ) : null}

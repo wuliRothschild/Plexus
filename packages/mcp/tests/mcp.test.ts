@@ -191,5 +191,24 @@ describe("@plexus/mcp thin MCP server contract", () => {
     expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
       subagentModel: "dsh/deepseek-flash",
     });
+
+    const reqDecision = await client.callTool({
+      name: "plexus_message",
+      arguments: {
+        action: "request_decision",
+        runId: "dwfrun_test_1",
+        holeSiteId: "hole#abc",
+        title: "选择方案",
+        prompt: "## 总结\n\n推荐方案 A。",
+        options: [{ value: "a", label: "采用方案 A" }],
+      },
+    });
+    expect(reqDecision.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/interactions/decision");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      runId: "dwfrun_test_1",
+      holeSiteId: "hole#abc",
+      title: "选择方案",
+    });
   });
 });

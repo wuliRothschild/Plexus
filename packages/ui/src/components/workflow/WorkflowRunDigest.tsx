@@ -29,6 +29,7 @@ import { usePlexusStore } from "../../store/plexus-store.js";
 import { WorkflowRunSettingsPopover } from "./WorkflowRunSettingsPopover.js";
 import {
   canEditWorkflowRunSettings,
+  getEffectiveWorkflowStatus,
   getWorkflowRunConcurrency,
   getWorkflowRunControlFlags,
   type WorkflowRunSettingsUpdate,
@@ -139,8 +140,9 @@ export function WorkflowRunDigest({
   const plotHeight = layout.pillsTop + maxPillsHeight + 8;
 
   const counts = workflowRunStepCounts(run);
-  const resolvedTitle = title ?? msg.defaultTitle;
-  const isRunning = run.status === "running";
+  const resolvedTitle = title?.trim() || msg.defaultTitle;
+  const effectiveStatus = getEffectiveWorkflowStatus(run);
+  const isRunning = effectiveStatus === "running";
   const controls = getWorkflowRunControlFlags(run);
   const openHoleCount = (run.holes ?? []).filter((h) => h.state === "waiting").length;
   const pendingQuestionCount = (run.pendingQuestions ?? []).length;
@@ -244,8 +246,8 @@ export function WorkflowRunDigest({
       <div className="wf-card-header" onClick={handleHeaderClick}>
         <GitBranch size={15} className="wf-card-icon" />
         <span className="wf-card-kind">
-          <span className={isRunning ? "plexus-shimmer-text" : "wf-swap"} key={run.status}>
-            {msg.statusLabel[run.status]}
+          <span className={isRunning ? "plexus-shimmer-text" : "wf-swap"} key={effectiveStatus}>
+            {msg.statusLabel[effectiveStatus]}
           </span>
         </span>
         <span className="wf-card-name" title={resolvedTitle}>
@@ -332,7 +334,7 @@ export function WorkflowRunDigest({
                     onDelete(run.runId);
                   }}
                 >
-                  {isRunning ? msg.stopAndDeleteBtn : msg.confirmDeleteBtn}
+                  {controls.canPause ? msg.stopAndDeleteBtn : msg.confirmDeleteBtn}
                 </button>
                 <button
                   type="button"
@@ -751,10 +753,10 @@ export function WorkflowRunDigest({
                   ? model.stations.map((st, idx) => {
                       if (st.pills.length === 0) return null;
                       const part = partitionStationPills(st);
-                      const moreLabel =
-                        locale === "zh-CN"
-                          ? `${msg.moreActorsPrefix} ${msg.moreActorsSuffix} ${part?.overflow.length ?? 0} 个`
-                          : `+${part?.overflow.length ?? 0} ${msg.moreActorsSuffix}`;
+                      const moreLabel = msg.moreActorsLabel.replace(
+                        "{count}",
+                        String(part?.overflow.length ?? 0),
+                      );
 
                       const renderPill = (pill: (typeof st.pills)[number]) => {
                         const pillName = pill.runtimeName ?? pill.lane.name ?? pill.lane.id;

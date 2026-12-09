@@ -44,7 +44,10 @@ const WAKEUP_EVENT_KINDS = [
   "workflow.escalation-raised",
   "workflow.notification",
   "workflow.approval_resolved",
+  "interaction.human_responded",
 ] as const;
+
+const WAKEUP_EVENT_KIND_SET: ReadonlySet<string> = new Set(WAKEUP_EVENT_KINDS);
 
 const WAKEUP_EVENT_KINDS_SQL = WAKEUP_EVENT_KINDS.map((k) => `'${k}'`).join(", ");
 
@@ -228,29 +231,42 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
       typeof payload.event === "object" && payload.event !== null
         ? (payload.event as Record<string, unknown>)
         : {};
-    const siteId = typeof ev.siteId === "string" ? ev.siteId : "";
-    const name = typeof ev.name === "string" ? ev.name : siteId;
+    const inst =
+      typeof ev.instance === "object" && ev.instance !== null
+        ? (ev.instance as Record<string, unknown>)
+        : undefined;
+    const siteId =
+      (typeof inst?.siteId === "string" ? inst.siteId.trim() : "") ||
+      (typeof ev.siteId === "string" ? ev.siteId.trim() : "") ||
+      (typeof payload.siteId === "string" ? payload.siteId.trim() : "");
+    const name =
+      (typeof ev.name === "string" ? ev.name.trim() : "") ||
+      (typeof payload.name === "string" ? payload.name.trim() : "") ||
+      siteId;
     const prompt = typeof ev.prompt === "string" ? ev.prompt.trim() : "";
     if (!runId || !siteId) return undefined;
     return [
       `<workflow-hole run_id="${runId}" run_name="${runName}" hole_site_id="${siteId}" name="${name}">`,
-      `工作流「${runName}」已到达动态留白「${name || siteId}」，等待主架构师审阅并继续生长后续阶段。`,
-      ...(prompt ? [`留白说明：${prompt}`] : []),
-      `请汇总前序产物并等待/确认后续计划；拍板完成后调用 plexus_workflow(action: "fill_hole", runId: "${runId}", holeSiteId: "${siteId}", body: "...") 填入留白代码继续执行。`,
+      `工作流「${runName}」已到达确认节点「${name || siteId}」，等待主代理整理说明并交由用户确认。`,
+      ...(prompt ? [`内部提示：${prompt}`] : []),
+      `先调用 plexus_workflow(action: "status", runId: "${runId}") 查看已完成阶段的结果，再整理为简明清晰的 Markdown 说明与选项（不要暴露内部文件路径、标识符或工程实现细节），调用 plexus_message(action: "request_decision", runId: "${runId}", holeSiteId: "${siteId}", title: "${name || siteId}", prompt: "...", options: [...]) 推送至「待我处理」。`,
+      `收到用户回复后，再调用 plexus_workflow(action: "fill_hole", runId: "${runId}", holeSiteId: "${siteId}", body: "...") 填入后续脚本继续运行。`,
       `</workflow-hole>`,
     ].join("\n");
   }
 
   if (envelope.type === "workflow.hole_decision") {
-    const siteId = typeof payload.siteId === "string" ? payload.siteId : "";
+    const siteId = typeof payload.siteId === "string" ? payload.siteId.trim() : "";
     const decision = typeof payload.decision === "string" ? payload.decision.trim() : "";
+    const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
     if (!runId || !siteId || !decision) return undefined;
     return [
       `<workflow-hole-decision run_id="${runId}" run_name="${runName}" hole_site_id="${siteId}">`,
-      `用户在 Plexus 界面对留白 ${siteId} 提交了拍板决策：`,
+      `用户在 Plexus 界面对节点 ${siteId} 提交了确认意见：`,
       decision,
+      ...(reason && reason !== decision ? [`补充说明：${reason}`] : []),
       "",
-      `请立即据此编写后半程动态工作流脚本，并调用 plexus_workflow(action: "fill_hole", runId: "${runId}", holeSiteId: "${siteId}", body: "...") 填入该留白以原位续跑（禁止重建新 run）。`,
+      `请据此编写后续脚本，并调用 plexus_workflow(action: "fill_hole", runId: "${runId}", holeSiteId: "${siteId}", body: "...") 原位继续运行（不要新建 run）。`,
       `</workflow-hole-decision>`,
     ].join("\n");
   }
@@ -260,10 +276,16 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
       typeof payload.event === "object" && payload.event !== null
         ? (payload.event as Record<string, unknown>)
         : {};
-    const qid = typeof ev.qid === "string" ? ev.qid : "";
+    const qid =
+      (typeof ev.qid === "string" ? ev.qid.trim() : "") ||
+      (typeof payload.qid === "string" ? payload.qid.trim() : "");
     const actorName = typeof ev.actorName === "string" && ev.actorName ? ev.actorName : "subagent";
-    const question = typeof ev.question === "string" ? ev.question : "";
-    const context = typeof ev.context === "string" ? ev.context : "";
+    const question =
+      (typeof ev.question === "string" ? ev.question : "") ||
+      (typeof payload.question === "string" ? payload.question : "");
+    const context =
+      (typeof ev.context === "string" ? ev.context : "") ||
+      (typeof payload.context === "string" ? payload.context : "");
     if (!qid || !question) return undefined;
     return [
       `<workflow-escalation run_id="${runId}" run_name="${runName}" qid="${qid}" actor="${actorName}">`,
@@ -366,6 +388,42 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
         ? `用户在 Plexus 界面已批准并启动工作流「${label}」（runId=${resolvedRunId}）。`
         : `用户在 Plexus 界面拒绝了工作流审批「${label}」${reason ? `（原因：${reason}）` : ""}。`,
       `</workflow-approval>`,
+    ].join("\n");
+  }
+
+  if (envelope.type === "interaction.human_responded") {
+    const interaction =
+      typeof payload.interaction === "object" && payload.interaction !== null
+        ? (payload.interaction as Record<string, unknown>)
+        : {};
+    const decisionObj =
+      typeof payload.decision === "object" && payload.decision !== null
+        ? (payload.decision as Record<string, unknown>)
+        : {};
+    const interactionId =
+      typeof interaction.interactionId === "string" ? interaction.interactionId : "";
+    const title = typeof interaction.title === "string" ? interaction.title : interactionId;
+    const summaryLabel =
+      typeof interaction.summaryLabel === "string" ? interaction.summaryLabel : "";
+    const interRunId = typeof interaction.runId === "string" ? interaction.runId : runId;
+    const outcome = typeof decisionObj.outcome === "string" ? decisionObj.outcome : "answered";
+    const label = typeof decisionObj.label === "string" ? decisionObj.label.trim() : "";
+    const value = typeof decisionObj.value === "string" ? decisionObj.value.trim() : "";
+    const text = typeof decisionObj.text === "string" ? decisionObj.text.trim() : "";
+    const reason = typeof decisionObj.reason === "string" ? decisionObj.reason.trim() : "";
+    const choicePart = label ? (value && value !== label ? `${label} (${value})` : label) : value;
+    const notePart = text || reason;
+    const summary =
+      choicePart && notePart && notePart !== choicePart
+        ? `${choicePart}\n补充说明：${notePart}`
+        : choicePart || notePart || outcome;
+    if (!interactionId || !summary) return undefined;
+    return [
+      `<interaction-decision interaction_id="${interactionId}"${interRunId ? ` run_id="${interRunId}"` : ""} outcome="${outcome}">`,
+      `用户在 Plexus「待我处理」回复了确认项「${title}」${summaryLabel ? `（${summaryLabel}）` : ""}：`,
+      summary,
+      `请据此继续执行。`,
+      `</interaction-decision>`,
     ].join("\n");
   }
 
@@ -1232,7 +1290,15 @@ export async function startPlexusSidecarServer(
 
   const resolveWakeTarget = (envelope: BusEventEnvelope): string => {
     const payload = envelope.payload ?? {};
-    const rawParent = typeof payload.parentSessionId === "string" ? payload.parentSessionId.trim() : "";
+    const interaction =
+      typeof payload.interaction === "object" && payload.interaction !== null
+        ? (payload.interaction as Record<string, unknown>)
+        : undefined;
+    const rawParent =
+      (typeof payload.parentSessionId === "string" ? payload.parentSessionId.trim() : "") ||
+      (typeof interaction?.parentSessionId === "string"
+        ? interaction.parentSessionId.trim()
+        : "");
     return rawParent && !rawParent.startsWith("team_")
       ? rawParent
       : activeConversationId || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
@@ -1381,6 +1447,11 @@ export async function startPlexusSidecarServer(
     streamSeq = Math.max(streamSeq ?? 0, seq);
     const message = formatWorkflowWakeupMessage(envelope);
     if (!message) {
+      if (WAKEUP_EVENT_KIND_SET.has(envelope.type)) {
+        logSidecar(
+          `Skipped wakeup seq=${seq} type=${envelope.type}: formatted message is empty (payload=${JSON.stringify(envelope.payload ?? {}).slice(0, 240)})`,
+        );
+      }
       nonWakeupSincePersist += 1;
       recomputeAckedSeq();
       return;
@@ -1388,6 +1459,11 @@ export async function startPlexusSidecarServer(
 
     const targetConvId = resolveWakeTarget(envelope);
     if (!targetConvId) {
+      if (WAKEUP_EVENT_KIND_SET.has(envelope.type)) {
+        logSidecar(
+          `Skipped wakeup seq=${seq} type=${envelope.type}: no target conversationId resolved`,
+        );
+      }
       nonWakeupSincePersist += 1;
       recomputeAckedSeq();
       return;

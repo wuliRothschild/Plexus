@@ -251,6 +251,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     status TEXT NOT NULL DEFAULT 'pending',
     decision_json TEXT,
     responder_id TEXT,
+    meta_json TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     resolved_at INTEGER
@@ -354,6 +355,13 @@ export class PlexusDatabase {
         this.db.exec(
           `ALTER TABLE plexus_workflow_run_settings ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`,
         );
+      }
+      const interactionCols = this.db
+        .prepare(`PRAGMA table_info(plexus_interactions)`)
+        .all() as Array<{ name?: string }>;
+      const interactionColNames = new Set(interactionCols.map((c) => c.name));
+      if (!interactionColNames.has("meta_json")) {
+        this.db.exec(`ALTER TABLE plexus_interactions ADD COLUMN meta_json TEXT`);
       }
     });
   }

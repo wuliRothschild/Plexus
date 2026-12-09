@@ -426,22 +426,91 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           };
         }
       } else if (envelope.type === "workflow.metadata_updated") {
-        const p = envelope.payload as { runId?: string; meta?: WorkflowMetaItem };
+        const p = envelope.payload as {
+          runId?: string;
+          meta?: WorkflowMetaItem & { title?: string | null };
+        };
         if (p.runId && p.meta) {
+          const { title: rawTitle, ...restMeta } = p.meta;
+          const hasExplicitName =
+            p.meta.name !== undefined || rawTitle !== undefined;
+          const normalizedName = (p.meta.name ?? rawTitle ?? undefined)?.trim() || undefined;
           updates.workflowMeta = {
             ...s.workflowMeta,
-            [p.runId]: { ...s.workflowMeta[p.runId], ...p.meta },
+            [p.runId]: {
+              ...s.workflowMeta[p.runId],
+              ...restMeta,
+              ...(hasExplicitName ? { name: normalizedName } : {}),
+            },
+          };
+        }
+      } else if (envelope.type === "workflow.notification") {
+        const p = envelope.payload as {
+          kind?: string;
+          runId?: string;
+          name?: string;
+          runName?: string;
+          cwd?: string;
+          maxConcurrency?: number;
+          subagentModel?: string;
+          scriptText?: string;
+          createdAt?: number;
+          updatedAt?: number;
+          meta?: WorkflowMetaItem & { title?: string };
+        };
+        if (p.runId && p.kind === "started") {
+          const existing = s.workflowMeta[p.runId];
+          const resolvedName =
+            p.name?.trim() ||
+            p.runName?.trim() ||
+            p.meta?.name?.trim() ||
+            p.meta?.title?.trim() ||
+            existing?.name;
+          const nextMeta: WorkflowMetaItem = {
+            ...existing,
+            ...(p.meta?.groupName !== undefined ? { groupName: p.meta.groupName } : {}),
+            ...(typeof p.meta?.sortOrder === "number" ? { sortOrder: p.meta.sortOrder } : {}),
+            ...(p.cwd ?? p.meta?.cwd ? { cwd: p.cwd ?? p.meta?.cwd } : {}),
+            ...(typeof (p.maxConcurrency ?? p.meta?.maxConcurrency) === "number"
+              ? { maxConcurrency: p.maxConcurrency ?? p.meta?.maxConcurrency }
+              : {}),
+            ...(p.subagentModel !== undefined || p.meta?.subagentModel !== undefined
+              ? { subagentModel: p.subagentModel ?? p.meta?.subagentModel }
+              : {}),
+            ...(p.scriptText ? { scriptText: p.scriptText } : {}),
+            ...(typeof (p.createdAt ?? p.meta?.createdAt) === "number"
+              ? { createdAt: p.createdAt ?? p.meta?.createdAt }
+              : {}),
+            ...(typeof (p.updatedAt ?? p.meta?.updatedAt) === "number"
+              ? { updatedAt: p.updatedAt ?? p.meta?.updatedAt }
+              : {}),
+            ...(resolvedName ? { name: resolvedName } : {}),
+          };
+          updates.workflowMeta = {
+            ...s.workflowMeta,
+            [p.runId]: nextMeta,
+          };
+        } else if (p.runId && typeof p.runName === "string" && p.runName.trim() && !s.workflowMeta[p.runId]?.name) {
+          updates.workflowMeta = {
+            ...s.workflowMeta,
+            [p.runId]: { ...s.workflowMeta[p.runId], name: p.runName.trim() },
           };
         }
       } else if (
         envelope.type.startsWith("workflow.") &&
-        envelope.type !== "workflow.notification" &&
         envelope.type !== "workflow.hole_decision"
       ) {
         const raw = envelope.payload as {
           runId?: string;
+          runName?: string;
           event?: { type?: string } & Record<string, unknown>;
         };
+        if (raw.runId && typeof raw.runName === "string" && raw.runName.trim() && !s.workflowMeta[raw.runId]?.name) {
+          updates.workflowMeta = {
+            ...s.workflowMeta,
+            [raw.runId]: { ...s.workflowMeta[raw.runId], name: raw.runName.trim() },
+          };
+        }
         if (raw.runId && raw.event?.type) {
           const reduced = reduceWorkflowRunsState(s.workflowRuns, {
             runId: raw.runId,

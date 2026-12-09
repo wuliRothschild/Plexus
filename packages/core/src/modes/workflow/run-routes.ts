@@ -5,6 +5,7 @@ import {
   type PermissionPolicy,
 } from "@plexus/protocol";
 import { ModelSwitchValidationError } from "../../runtime/model-switch-service.js";
+import { holeInteractionId } from "../../bus/interactions.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
 import type {
   LaunchWorkflowInput,
@@ -261,18 +262,42 @@ export function registerWorkflowRoutes(
         return true;
       }
       const parentSessionId = run.parentSessionId ?? daemon.getLatestHostConversationId(run.cwd);
-      daemon.bus.publish({
-        scope: `run:${runId}`,
-        type: "workflow.hole_decision",
-        payload: {
-          runId,
-          siteId,
-          ...(run.name ? { runName: run.name } : {}),
-          decision,
-          ...(parentSessionId ? { parentSessionId } : {}),
-        },
-      });
+      const interactionId = holeInteractionId(runId, siteId);
+      const existingInteraction = daemon.interactions.get(interactionId);
+      if (
+        existingInteraction &&
+        (existingInteraction.status === "pending" || existingInteraction.status === "escalated")
+      ) {
+        daemon.interactions.respond(
+          interactionId,
+          { outcome: "answered", value: decision, text: decision },
+          "human",
+        );
+      } else {
+        daemon.bus.publish({
+          scope: `run:${runId}`,
+          type: "workflow.hole_decision",
+          payload: {
+            runId,
+            siteId,
+            ...(run.name ? { runName: run.name } : {}),
+            decision,
+            ...(parentSessionId ? { parentSessionId } : {}),
+          },
+        });
+      }
       ctx.sendJson(200, { ok: true, runId, siteId });
+      return true;
+    }
+
+    const holeNudgeMatch = /^\/api\/workflows\/([^/]+)\/holes\/([^/]+)\/nudge$/.exec(
+      ctx.pathname,
+    );
+    if (holeNudgeMatch && ctx.method === "POST") {
+      const runId = decodeURIComponent(holeNudgeMatch[1]!);
+      const siteId = decodeURIComponent(holeNudgeMatch[2]!);
+      const res = service.nudgeHole(runId, siteId);
+      ctx.sendJson(res.ok ? 200 : 404, res);
       return true;
     }
 
@@ -293,11 +318,17 @@ export function registerWorkflowRoutes(
         ctx.sendJson(404, { error: `Run "${runId}" not found` });
         return true;
       }
+      if (body.title !== undefined) {
+        daemon.interactions.updateRunSummaryLabel(runId, body.title.trim() || undefined);
+      }
       const meta = daemon.journal.getRunMetadata(runId);
       daemon.bus.publish({
         scope: `run:${runId}`,
         type: "workflow.metadata_updated",
-        payload: { runId, meta },
+        payload: {
+          runId,
+          ...(meta ? { meta: { ...meta, ...(meta.title !== undefined ? { name: meta.title } : {}) } } : {}),
+        },
       });
       ctx.sendJson(200, { ok: true, meta });
       return true;

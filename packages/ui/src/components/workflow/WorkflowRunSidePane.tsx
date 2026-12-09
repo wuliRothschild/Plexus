@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import type { RuntimeModelCatalogEntry, WorkflowArtifactDetail } from "@plexus/protocol";
 import {
   Activity,
+  Bell,
   BookmarkPlus,
   ChevronRight,
   Cpu,
   FileCode2,
   GitBranch,
+  Inbox,
   IterationCw,
   Pause,
   PenLine,
@@ -33,6 +35,7 @@ import {
 } from "@plexus/workflow-engine/projections";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { CollapsiblePanel } from "../layout/CollapsiblePanel.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
 import { WorkflowAgentFace } from "../workflow-timeline/WorkflowAgentFace.js";
 import { WorkflowCompletionCard } from "./WorkflowCompletionCard.js";
@@ -47,6 +50,7 @@ import type {
 } from "./workflowWorkspaceData.js";
 import {
   canEditWorkflowRunSettings,
+  getEffectiveWorkflowStatus,
   getWorkflowRunConcurrency,
   getWorkflowRunControlFlags,
   type WorkflowRunSettingsUpdate,
@@ -79,6 +83,8 @@ export interface WorkflowRunSidePaneProps {
   onAmend?: (runId: string, scriptText: string) => void;
   onFillHole?: (runId: string, holeSiteId: string, body: string) => void;
   onSendHoleDecision?: (runId: string, holeSiteId: string, decision: string) => void;
+  onOpenNeedsYou?: (holeSiteId: string) => void;
+  onNudgeHole?: (runId: string, holeSiteId: string) => Promise<void> | void;
   onReplyEscalation?: (qid: string, answer: string) => void;
   onDismissEscalation?: (qid: string) => void;
   onUpdateSettings?: (runId: string, next: WorkflowRunSettingsUpdate) => void;
@@ -281,6 +287,8 @@ export function WorkflowRunSidePane({
   onAmend,
   onFillHole,
   onSendHoleDecision,
+  onOpenNeedsYou,
+  onNudgeHole,
   onReplyEscalation,
   onDismissEscalation,
   onUpdateSettings,
@@ -328,8 +336,9 @@ export function WorkflowRunSidePane({
   const [holeDrafts, setHoleDrafts] = useState<Record<string, string>>({});
   const [decisionDrafts, setDecisionDrafts] = useState<Record<string, string>>({});
   const [decisionSentMap, setDecisionSentMap] = useState<Record<string, boolean>>({});
-  const [directCodeOpenMap, setDirectCodeOpenMap] = useState<Record<string, boolean>>({});
+  const [nudgedHoleMap, setNudgedHoleMap] = useState<Record<string, boolean>>({});
   const [escalationDrafts, setEscalationDrafts] = useState<Record<string, string>>({});
+  const interactions = usePlexusStore((s) => s.interactions);
   const [amendDraft, setAmendDraft] = useState<string>(scriptText ?? "");
   const [amendOpen, setAmendOpen] = useState(false);
   const [confirmDeleteRunId, setConfirmDeleteRunId] = useState<string | undefined>();
@@ -390,7 +399,8 @@ export function WorkflowRunSidePane({
   const artifacts = run.artifacts ?? [];
   const reports = run.reports ?? [];
   const workingActors = run.actors.filter((a) => a.status === "running").length;
-  const resolvedTitle = title ?? msg.defaultTitle;
+  const resolvedTitle = title?.trim() || msg.defaultTitle;
+  const effectiveStatus = getEffectiveWorkflowStatus(run);
   const controls = getWorkflowRunControlFlags(run);
   const textLeft = 39 + spine.gutter;
   const fillsByStation = new Map<number, NonNullable<typeof model.fills>>();
@@ -675,9 +685,12 @@ export function WorkflowRunSidePane({
       <header className="wf-side-head">
         <div className="wf-side-title">{resolvedTitle}</div>
         <div className="plexus-row-gap" style={{ gap: 8, marginTop: 6 }}>
-          <ZCodeLamp status={lampStatusForRun(run.status)} />
-          <span className={`wf-status-text is-${run.status} wf-swap`} key={run.status}>
-            {msg.statusLabel[run.status]}
+          <ZCodeLamp
+            status={effectiveStatus === "waiting" ? undefined : lampStatusForRun(run.status)}
+            holeState={effectiveStatus === "waiting" ? "waiting" : undefined}
+          />
+          <span className={`wf-status-text is-${effectiveStatus} wf-swap`} key={effectiveStatus}>
+            {msg.statusLabel[effectiveStatus]}
             {run.stopReason ? ` · ${run.stopReason}` : ""}
           </span>
           <span className="plexus-concurrency-pill">
@@ -799,94 +812,141 @@ export function WorkflowRunSidePane({
       ))}
 
       {waitingHoles.map((hole) => {
-        const directOpen = Boolean(directCodeOpenMap[hole.siteId]) || !onSendHoleDecision;
         const sent = Boolean(decisionSentMap[hole.siteId]);
+        const nudged = Boolean(nudgedHoleMap[hole.siteId]);
+        const linkedInteraction = interactions.find(
+          (item) =>
+            item.sourceKind === "workflow_hole" &&
+            (item.status === "pending" || item.status === "escalated") &&
+            item.runId === run.runId &&
+            item.holeSiteId === hole.siteId,
+        );
+        const briefReady = linkedInteraction?.briefState === "ready";
         return (
           <div key={hole.siteId} className="plexus-hole-banner wf-arrive">
-            <div className="plexus-row-between">
+            <div className="plexus-row-between" style={{ gap: 8 }}>
               <strong>
-                {msg.openHoleTitle} {hole.name} (<code>{hole.siteId}</code>)
+                {msg.waitingReviewTitle}：{hole.name}
               </strong>
-              {hole.type ? <span className="plexus-badge">{hole.type}</span> : null}
+              <span className="plexus-badge">
+                {briefReady ? msg.briefReadyBadge : msg.waitingAgentBriefBadge}
+              </span>
             </div>
-            {hole.prompt ? <p className="plexus-mono-muted" style={{ margin: 0 }}>{hole.prompt}</p> : null}
-
-            {onSendHoleDecision ? (
-              <div className="plexus-confirm-section" style={{ marginTop: 6 }}>
-                <div className="plexus-section-label">{msg.holeDecisionLabel}</div>
-                <textarea
-                  aria-label={`Decision for ${hole.siteId}`}
-                  className="plexus-textarea"
-                  rows={2}
-                  placeholder={msg.holeDecisionPlaceholder}
-                  value={decisionDrafts[hole.siteId] ?? ""}
-                  onChange={(e) => {
-                    setDecisionDrafts((d) => ({ ...d, [hole.siteId]: e.target.value }));
-                    if (sent) setDecisionSentMap((m) => ({ ...m, [hole.siteId]: false }));
+            <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.5 }}>
+              {briefReady ? msg.briefReadyNotice : msg.waitingAgentBriefNotice}
+            </p>
+            <div className="plexus-row-gap" style={{ gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+              {onOpenNeedsYou ? (
+                <button
+                  type="button"
+                  className="plexus-btn-primary"
+                  onClick={() => onOpenNeedsYou(hole.siteId)}
+                >
+                  <Inbox size={12} />
+                  <span>{msg.openNeedsYouBtn}</span>
+                </button>
+              ) : null}
+              {onNudgeHole && !briefReady ? (
+                <button
+                  type="button"
+                  className="plexus-btn"
+                  onClick={() => {
+                    setNudgedHoleMap((m) => ({ ...m, [hole.siteId]: true }));
+                    void onNudgeHole(run.runId, hole.siteId);
                   }}
-                />
-                <div className="plexus-row-between" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    className="plexus-btn-primary"
-                    onClick={() => {
-                      const decision = (decisionDrafts[hole.siteId] ?? "").trim();
-                      if (!decision) return;
-                      onSendHoleDecision(run.runId, hole.siteId, decision);
-                      setDecisionSentMap((m) => ({ ...m, [hole.siteId]: true }));
-                    }}
-                  >
-                    {msg.sendHoleDecisionBtn}
-                  </button>
+                >
+                  <Bell size={12} />
+                  <span>{msg.nudgeMainAgentBtn}</span>
+                </button>
+              ) : null}
+              {nudged && !briefReady ? (
+                <span className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+                  {msg.holeNudgeSent}
+                </span>
+              ) : null}
+            </div>
+
+            {hole.prompt || onSendHoleDecision || onFillHole ? (
+              <CollapsiblePanel title={msg.developerOptionsToggle} defaultOpen={false}>
+                <div className="plexus-confirm-section" style={{ gap: 8 }}>
+                  <div className="plexus-row-between" style={{ gap: 8 }}>
+                    <span className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+                      {msg.holeIdLabel}: <code>{hole.siteId}</code>
+                    </span>
+                    {hole.type ? <span className="plexus-badge">{hole.type}</span> : null}
+                  </div>
+                  {hole.prompt ? (
+                    <div className="plexus-confirm-section" style={{ gap: 4 }}>
+                      <div className="plexus-section-label">{msg.internalPromptLabel}</div>
+                      <p className="plexus-mono-muted" style={{ margin: 0, whiteSpace: "pre-wrap" }}>
+                        {hole.prompt}
+                      </p>
+                    </div>
+                  ) : null}
+                  {onSendHoleDecision ? (
+                    <div className="plexus-confirm-section" style={{ gap: 6 }}>
+                      <div className="plexus-section-label">{msg.holeDecisionLabel}</div>
+                      <textarea
+                        aria-label={`Decision for ${hole.siteId}`}
+                        className="plexus-textarea"
+                        rows={2}
+                        placeholder={msg.holeDecisionPlaceholder}
+                        value={decisionDrafts[hole.siteId] ?? ""}
+                        onChange={(e) => {
+                          setDecisionDrafts((d) => ({ ...d, [hole.siteId]: e.target.value }));
+                          if (sent) setDecisionSentMap((m) => ({ ...m, [hole.siteId]: false }));
+                        }}
+                      />
+                      <div>
+                        <button
+                          type="button"
+                          className="plexus-btn-primary"
+                          onClick={() => {
+                            const decision = (decisionDrafts[hole.siteId] ?? "").trim();
+                            if (!decision) return;
+                            onSendHoleDecision(run.runId, hole.siteId, decision);
+                            setDecisionSentMap((m) => ({ ...m, [hole.siteId]: true }));
+                          }}
+                        >
+                          {msg.sendHoleDecisionBtn}
+                        </button>
+                      </div>
+                      {sent ? (
+                        <div className="plexus-mono-muted" style={{ color: "var(--green, #7aae66)" }}>
+                          {msg.holeDecisionSent}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                   {onFillHole ? (
-                    <button
-                      type="button"
-                      className="plexus-btn-xs"
-                      onClick={() =>
-                        setDirectCodeOpenMap((m) => ({
-                          ...m,
-                          [hole.siteId]: !m[hole.siteId],
-                        }))
-                      }
-                    >
-                      {msg.advancedCodeFillToggle}
-                    </button>
+                    <div className="plexus-confirm-section" style={{ gap: 6 }}>
+                      <textarea
+                        aria-label={`Fill code for ${hole.siteId}`}
+                        className="plexus-textarea"
+                        rows={3}
+                        placeholder={msg.fillHolePlaceholder}
+                        value={holeDrafts[hole.siteId] ?? ""}
+                        onChange={(e) =>
+                          setHoleDrafts((d) => ({ ...d, [hole.siteId]: e.target.value }))
+                        }
+                      />
+                      <div>
+                        <button
+                          type="button"
+                          className="plexus-btn-primary"
+                          onClick={() => {
+                            const code = (holeDrafts[hole.siteId] ?? "").trim();
+                            if (!code) return;
+                            onFillHole(run.runId, hole.siteId, code);
+                          }}
+                        >
+                          {msg.fillHoleBtn}
+                        </button>
+                      </div>
+                    </div>
                   ) : null}
                 </div>
-                {sent ? (
-                  <div className="plexus-mono-muted" style={{ color: "var(--green, #7aae66)" }}>
-                    {msg.holeDecisionSent}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {onFillHole && directOpen ? (
-              <div className="plexus-confirm-section" style={{ marginTop: 6 }}>
-                <textarea
-                  aria-label={`Fill code for ${hole.siteId}`}
-                  className="plexus-textarea"
-                  rows={3}
-                  placeholder={msg.fillHolePlaceholder}
-                  value={holeDrafts[hole.siteId] ?? ""}
-                  onChange={(e) =>
-                    setHoleDrafts((d) => ({ ...d, [hole.siteId]: e.target.value }))
-                  }
-                />
-                <div>
-                  <button
-                    type="button"
-                    className="plexus-btn-primary"
-                    onClick={() => {
-                      const code = (holeDrafts[hole.siteId] ?? "").trim();
-                      if (!code) return;
-                      onFillHole(run.runId, hole.siteId, code);
-                    }}
-                  >
-                    {msg.fillHoleBtn}
-                  </button>
-                </div>
-              </div>
+              </CollapsiblePanel>
             ) : null}
           </div>
         );
@@ -907,10 +967,10 @@ export function WorkflowRunSidePane({
             const totalCount = station.fraction?.observed ?? station.pills.length;
             const isPending = (station.status ?? "pending") === "pending";
             const fillHeads = fillsByStation.get(idx) ?? [];
-            const moreLabel =
-              locale === "zh-CN"
-                ? `${msg.moreActorsPrefix} ${msg.moreActorsSuffix} ${part?.overflow.length ?? 0} 个`
-                : `+${part?.overflow.length ?? 0} ${msg.moreActorsSuffix}`;
+            const moreLabel = msg.moreActorsLabel.replace(
+              "{count}",
+              String(part?.overflow.length ?? 0),
+            );
 
             const renderActorItem = (
               pill: TimelineStation["pills"][number],
@@ -986,9 +1046,9 @@ export function WorkflowRunSidePane({
                   {activeNode?.lastTool ? (
                     <div className="wf-spine-tool-line">
                       <code className="plexus-last-tool">
-                        {locale === "zh-CN"
-                          ? `${msg.turnLabel} ${activeNode.turn ?? 1} 轮 · ${activeNode.lastTool.name}`
-                          : `turn ${activeNode.turn ?? 1} · ${activeNode.lastTool.name}`}
+                        {msg.turnToolLabel
+                          .replace("{turn}", String(activeNode.turn ?? 1))
+                          .replace("{tool}", activeNode.lastTool.name)}
                         {activeNode.lastTool.target ? ` ${activeNode.lastTool.target}` : ""}
                       </code>
                     </div>

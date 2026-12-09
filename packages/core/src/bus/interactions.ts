@@ -1,6 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { SQLInputValue } from "node:sqlite";
 import type {
+  InteractionBriefState,
   InteractionDecision,
   InteractionOption,
   InteractionRequest,
@@ -27,6 +28,43 @@ export interface RaiseInteractionInput {
   context?: string;
   options?: InteractionOption[];
   initialStatus?: "pending" | "escalated";
+  runId?: string;
+  holeSiteId?: string;
+  briefState?: InteractionBriefState;
+  summaryLabel?: string;
+}
+
+export interface UpsertInteractionInput extends RaiseInteractionInput {
+  preserveReadyBrief?: boolean;
+  reopen?: boolean;
+}
+
+export interface PublishDecisionBriefInput {
+  runId?: string;
+  holeSiteId?: string;
+  scope?: string;
+  sessionId?: string;
+  parentSessionId?: string;
+  actorName?: string;
+  title: string;
+  prompt: string;
+  context?: string;
+  options?: InteractionOption[];
+  summaryLabel?: string;
+}
+
+export function holeInteractionId(runId: string, holeSiteId: string): string {
+  const raw = `holeint_${runId}_${holeSiteId}`;
+  if (raw.length <= 128) return raw;
+  const digest = createHash("sha256").update(`${runId}:${holeSiteId}`).digest("hex").slice(0, 24);
+  return `holeint_${runId.slice(0, 64)}_${digest}`.slice(0, 128);
+}
+
+interface InteractionMeta {
+  runId?: string;
+  holeSiteId?: string;
+  briefState?: InteractionBriefState;
+  summaryLabel?: string;
 }
 
 interface RawInteractionRow {
@@ -43,6 +81,7 @@ interface RawInteractionRow {
   status: InteractionStatus;
   decision_json: string | null;
   responder_id: string | null;
+  meta_json: string | null;
   created_at: number;
   updated_at: number;
   resolved_at: number | null;
@@ -53,7 +92,46 @@ interface LiveInteractionWaiter {
   reject: (err: unknown) => void;
 }
 
+const SELECT_INTERACTION_COLS = `
+  interaction_id, scope_id, source_kind, session_id, parent_session_id, actor_name,
+  title, prompt, context_json, options_json, status, decision_json, responder_id,
+  meta_json, created_at, updated_at, resolved_at
+`.trim();
+
+function parseMetaJson(raw: string | null | undefined): InteractionMeta {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    return {
+      ...(typeof parsed.runId === "string" && parsed.runId ? { runId: parsed.runId } : {}),
+      ...(typeof parsed.holeSiteId === "string" && parsed.holeSiteId
+        ? { holeSiteId: parsed.holeSiteId }
+        : {}),
+      ...(parsed.briefState === "awaiting_agent" || parsed.briefState === "ready"
+        ? { briefState: parsed.briefState }
+        : {}),
+      ...(typeof parsed.summaryLabel === "string" && parsed.summaryLabel
+        ? { summaryLabel: parsed.summaryLabel }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function serializeMetaJson(input: InteractionMeta): string | null {
+  const meta: InteractionMeta = {
+    ...(input.runId ? { runId: input.runId } : {}),
+    ...(input.holeSiteId ? { holeSiteId: input.holeSiteId } : {}),
+    ...(input.briefState ? { briefState: input.briefState } : {}),
+    ...(input.summaryLabel ? { summaryLabel: input.summaryLabel } : {}),
+  };
+  return Object.keys(meta).length > 0 ? JSON.stringify(meta) : null;
+}
+
 function decodeRow(row: RawInteractionRow): InteractionRequest {
+  const meta = parseMetaJson(row.meta_json);
   return InteractionRequestSchema.parse({
     interactionId: row.interaction_id,
     scope: row.scope_id,
@@ -72,6 +150,10 @@ function decodeRow(row: RawInteractionRow): InteractionRequest {
       ? { decision: JSON.parse(row.decision_json) as InteractionDecision }
       : {}),
     ...(row.responder_id !== null ? { responderId: row.responder_id } : {}),
+    ...(meta.runId ? { runId: meta.runId } : {}),
+    ...(meta.holeSiteId ? { holeSiteId: meta.holeSiteId } : {}),
+    ...(meta.briefState ? { briefState: meta.briefState } : {}),
+    ...(meta.summaryLabel ? { summaryLabel: meta.summaryLabel } : {}),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     ...(row.resolved_at !== null ? { resolvedAt: Number(row.resolved_at) } : {}),
@@ -113,15 +195,14 @@ export class InteractionStore {
     };
   }
 
-  raise(input: RaiseInteractionInput): {
-    record: InteractionRequest;
-    waitForDecision: (signal?: AbortSignal) => Promise<InteractionDecision>;
-  } {
-    const interactionId = input.interactionId ?? `int_${randomUUID()}`;
-    const now = this.clock.now();
-    const initialStatus: "pending" | "escalated" = input.initialStatus ?? "pending";
-
-    const record = InteractionRequestSchema.parse({
+  private buildRecord(
+    input: RaiseInteractionInput,
+    interactionId: string,
+    createdAt: number,
+    updatedAt: number,
+    status: "pending" | "escalated",
+  ): InteractionRequest {
+    return InteractionRequestSchema.parse({
       interactionId,
       scope: input.scope,
       sourceKind: input.sourceKind,
@@ -132,18 +213,171 @@ export class InteractionStore {
       prompt: input.prompt,
       ...(input.context !== undefined ? { context: input.context } : {}),
       ...(input.options ? { options: input.options } : {}),
-      status: initialStatus,
-      createdAt: now,
-      updatedAt: now,
+      ...(input.runId ? { runId: input.runId } : {}),
+      ...(input.holeSiteId ? { holeSiteId: input.holeSiteId } : {}),
+      ...(input.briefState ? { briefState: input.briefState } : {}),
+      ...(input.summaryLabel ? { summaryLabel: input.summaryLabel } : {}),
+      status,
+      createdAt,
+      updatedAt,
     });
+  }
+
+  private enqueueParentWakeIfNeeded(record: InteractionRequest): void {
+    // Only native daemon sessions waiting on an agent answer need outbox wakes;
+    // workflow_hole wakes Sidecar directly via workflow.hole-reached, and ready briefs await human input.
+    if (
+      !record.parentSessionId ||
+      record.status !== "pending" ||
+      record.sourceKind === "workflow_hole" ||
+      record.briefState === "ready"
+    ) {
+      return;
+    }
+    this.outbox.enqueue({
+      topic: TOPIC_WAKE_PARENT,
+      laneKey: `session:${record.parentSessionId}`,
+      dedupeKey: wakeDedupeKey(record.interactionId),
+      payload: {
+        interactionId: record.interactionId,
+        parentSessionId: record.parentSessionId,
+        sessionId: record.sessionId,
+        scope: record.scope,
+        sourceKind: record.sourceKind,
+        title: record.title,
+        prompt: record.prompt,
+        ...(record.options ? { options: record.options } : {}),
+      },
+    });
+  }
+
+  private insertRecord(record: InteractionRequest): void {
+    this.db.run(
+      `INSERT INTO plexus_interactions (
+        interaction_id, scope_id, source_kind, session_id, parent_session_id, actor_name,
+        title, prompt, context_json, options_json, status, meta_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      record.interactionId,
+      record.scope,
+      record.sourceKind,
+      record.sessionId,
+      record.parentSessionId ?? null,
+      record.actorName ?? null,
+      record.title,
+      record.prompt,
+      record.context !== undefined ? JSON.stringify(record.context) : null,
+      record.options ? JSON.stringify(record.options) : null,
+      record.status,
+      serializeMetaJson(record),
+      record.createdAt,
+      record.updatedAt,
+    );
+    this.enqueueParentWakeIfNeeded(record);
+    this.bus.publish({
+      scope: record.scope,
+      type: "interaction.raised",
+      senderId: record.sessionId,
+      ...(record.parentSessionId ? { targetIds: [record.parentSessionId] } : {}),
+      payload: { interaction: record as unknown as Record<string, unknown> },
+    });
+  }
+
+  raise(input: RaiseInteractionInput): {
+    record: InteractionRequest;
+    waitForDecision: (signal?: AbortSignal) => Promise<InteractionDecision>;
+  } {
+    const interactionId = input.interactionId ?? `int_${randomUUID()}`;
+    const now = this.clock.now();
+    const initialStatus: "pending" | "escalated" = input.initialStatus ?? "pending";
+    const record = this.buildRecord(input, interactionId, now, now, initialStatus);
 
     this.db.transaction(() => {
+      this.insertRecord(record);
+    });
+
+    return {
+      record,
+      waitForDecision: (signal) => this.waitForDecision(record.interactionId, signal),
+    };
+  }
+
+  upsert(input: UpsertInteractionInput): {
+    record: InteractionRequest;
+    created: boolean;
+    waitForDecision: (signal?: AbortSignal) => Promise<InteractionDecision>;
+  } {
+    const interactionId =
+      input.interactionId ??
+      (input.sourceKind === "workflow_hole" && input.runId && input.holeSiteId
+        ? holeInteractionId(input.runId, input.holeSiteId)
+        : `int_${randomUUID()}`);
+
+    const result = this.db.transaction(() => {
+      const now = this.clock.now();
+      const existing = this.get(interactionId);
+      if (!existing) {
+        const initialStatus: "pending" | "escalated" = input.initialStatus ?? "pending";
+        const record = this.buildRecord(input, interactionId, now, now, initialStatus);
+        this.insertRecord(record);
+        return { record, created: true };
+      }
+
+      const isOpen = existing.status === "pending" || existing.status === "escalated";
+      if (!isOpen && !input.reopen) {
+        return { record: existing, created: false };
+      }
+
+      if (input.preserveReadyBrief && isOpen && existing.briefState === "ready") {
+        const nextParent = existing.parentSessionId ?? input.parentSessionId;
+        const nextSummary = existing.summaryLabel ?? input.summaryLabel;
+        if (nextParent === existing.parentSessionId && nextSummary === existing.summaryLabel) {
+          return { record: existing, created: false };
+        }
+        const meta = serializeMetaJson({
+          runId: existing.runId ?? input.runId,
+          holeSiteId: existing.holeSiteId ?? input.holeSiteId,
+          briefState: existing.briefState,
+          summaryLabel: nextSummary,
+        });
+        this.db.run(
+          `UPDATE plexus_interactions
+           SET parent_session_id = ?, meta_json = ?, updated_at = ?
+           WHERE interaction_id = ?`,
+          nextParent ?? null,
+          meta,
+          now,
+          interactionId,
+        );
+        const refreshed = this.get(interactionId)!;
+        this.bus.publish({
+          scope: refreshed.scope,
+          type: "interaction.updated",
+          senderId: refreshed.sessionId,
+          ...(refreshed.parentSessionId ? { targetIds: [refreshed.parentSessionId] } : {}),
+          payload: { interaction: refreshed as unknown as Record<string, unknown> },
+        });
+        return { record: refreshed, created: false };
+      }
+
+      const nextStatus: "pending" | "escalated" =
+        isOpen && existing.status === "escalated" && !input.reopen
+          ? "escalated"
+          : (input.initialStatus ?? "pending");
+      const mergedInput: RaiseInteractionInput = {
+        ...input,
+        parentSessionId: input.parentSessionId ?? existing.parentSessionId,
+        actorName: input.actorName ?? existing.actorName,
+        runId: input.runId ?? existing.runId,
+        holeSiteId: input.holeSiteId ?? existing.holeSiteId,
+        summaryLabel: input.summaryLabel ?? existing.summaryLabel,
+      };
+      const record = this.buildRecord(mergedInput, interactionId, existing.createdAt, now, nextStatus);
       this.db.run(
-        `INSERT INTO plexus_interactions (
-          interaction_id, scope_id, source_kind, session_id, parent_session_id, actor_name,
-          title, prompt, context_json, options_json, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        record.interactionId,
+        `UPDATE plexus_interactions
+         SET scope_id = ?, source_kind = ?, session_id = ?, parent_session_id = ?, actor_name = ?,
+             title = ?, prompt = ?, context_json = ?, options_json = ?, status = ?,
+             decision_json = NULL, responder_id = NULL, resolved_at = NULL, meta_json = ?, updated_at = ?
+         WHERE interaction_id = ?`,
         record.scope,
         record.sourceKind,
         record.sessionId,
@@ -154,57 +388,82 @@ export class InteractionStore {
         record.context !== undefined ? JSON.stringify(record.context) : null,
         record.options ? JSON.stringify(record.options) : null,
         record.status,
-        record.createdAt,
+        serializeMetaJson(record),
         record.updatedAt,
+        interactionId,
       );
-
-      if (record.parentSessionId && record.status === "pending") {
-        this.outbox.enqueue({
-          topic: TOPIC_WAKE_PARENT,
-          laneKey: `session:${record.parentSessionId}`,
-          dedupeKey: wakeDedupeKey(record.interactionId),
-          payload: {
-            interactionId: record.interactionId,
-            parentSessionId: record.parentSessionId,
-            sessionId: record.sessionId,
-            scope: record.scope,
-            sourceKind: record.sourceKind,
-            title: record.title,
-            prompt: record.prompt,
-            ...(record.options ? { options: record.options } : {}),
-          },
-        });
-      }
-
+      this.enqueueParentWakeIfNeeded(record);
       this.bus.publish({
         scope: record.scope,
-        type: "interaction.raised",
+        type: "interaction.updated",
         senderId: record.sessionId,
         ...(record.parentSessionId ? { targetIds: [record.parentSessionId] } : {}),
         payload: { interaction: record as unknown as Record<string, unknown> },
       });
+      return { record, created: false };
     });
 
     return {
-      record,
-      waitForDecision: (signal) => this.waitForDecision(record.interactionId, signal),
+      record: result.record,
+      created: result.created,
+      waitForDecision: (signal) => this.waitForDecision(result.record.interactionId, signal),
     };
+  }
+
+  publishDecisionBrief(input: PublishDecisionBriefInput): InteractionRequest {
+    const scope =
+      input.scope?.trim() ||
+      (input.runId
+        ? `run:${input.runId}`
+        : input.parentSessionId
+          ? `session:${input.parentSessionId}`
+          : "global");
+    const sessionId = input.sessionId?.trim() || input.runId || input.parentSessionId || "agent";
+    if (input.runId && input.holeSiteId) {
+      return this.upsert({
+        interactionId: holeInteractionId(input.runId, input.holeSiteId),
+        scope,
+        sourceKind: "workflow_hole",
+        sessionId,
+        parentSessionId: input.parentSessionId,
+        actorName: input.actorName ?? "主代理",
+        title: input.title,
+        prompt: input.prompt,
+        context: input.context,
+        options: input.options,
+        runId: input.runId,
+        holeSiteId: input.holeSiteId,
+        briefState: "ready",
+        summaryLabel: input.summaryLabel,
+        reopen: true,
+      }).record;
+    }
+    return this.raise({
+      scope,
+      sourceKind: "workflow_ask",
+      sessionId,
+      parentSessionId: input.parentSessionId,
+      actorName: input.actorName ?? "主代理",
+      title: input.title,
+      prompt: input.prompt,
+      context: input.context,
+      options: input.options,
+      runId: input.runId,
+      briefState: "ready",
+      summaryLabel: input.summaryLabel,
+    }).record;
   }
 
   get(interactionId: string): InteractionRequest | undefined {
     const row = this.db
-      .prepare(
-        `SELECT interaction_id, scope_id, source_kind, session_id, parent_session_id, actor_name,
-                title, prompt, context_json, options_json, status, decision_json, responder_id,
-                created_at, updated_at, resolved_at
-         FROM plexus_interactions WHERE interaction_id = ?`,
-      )
+      .prepare(`SELECT ${SELECT_INTERACTION_COLS} FROM plexus_interactions WHERE interaction_id = ?`)
       .get(interactionId) as RawInteractionRow | undefined;
     return row ? decodeRow(row) : undefined;
   }
 
   list(opts: {
     scope?: string;
+    sourceKind?: InteractionSourceKind;
     status?: InteractionStatus;
     statuses?: readonly InteractionStatus[];
     sessionId?: string;
@@ -215,6 +474,10 @@ export class InteractionStore {
     if (opts.scope) {
       clauses.push("scope_id = ?");
       params.push(opts.scope);
+    }
+    if (opts.sourceKind) {
+      clauses.push("source_kind = ?");
+      params.push(opts.sourceKind);
     }
     if (opts.status) {
       clauses.push("status = ?");
@@ -233,10 +496,7 @@ export class InteractionStore {
 
     const rows = this.db
       .prepare(
-        `SELECT interaction_id, scope_id, source_kind, session_id, parent_session_id, actor_name,
-                title, prompt, context_json, options_json, status, decision_json, responder_id,
-                created_at, updated_at, resolved_at
-         FROM plexus_interactions ${where} ORDER BY created_at ASC${limitSql}`,
+        `SELECT ${SELECT_INTERACTION_COLS} FROM plexus_interactions ${where} ORDER BY created_at ASC${limitSql}`,
       )
       .all(...params) as unknown as RawInteractionRow[];
     return rows.map(decodeRow);
@@ -292,6 +552,7 @@ export class InteractionStore {
         );
       }
 
+      let storedDecision = decision;
       if (decision.outcome !== "cancelled" && existing.options && existing.options.length > 0) {
         const matchedOption = existing.options.find(
           (o) =>
@@ -303,18 +564,21 @@ export class InteractionStore {
             `Option "${matchedOption.label}" requires a reason before submitting`,
           );
         }
+        if (matchedOption?.label && !decision.label) {
+          storedDecision = { ...decision, label: matchedOption.label };
+        }
       }
 
       const now = this.clock.now();
       const nextStatus: InteractionStatus =
-        decision.outcome === "cancelled" ? "cancelled" : "answered";
+        storedDecision.outcome === "cancelled" ? "cancelled" : "answered";
 
       this.db.run(
         `UPDATE plexus_interactions
          SET status = ?, decision_json = ?, responder_id = ?, resolved_at = ?, updated_at = ?
          WHERE interaction_id = ?`,
         nextStatus,
-        JSON.stringify(decision),
+        JSON.stringify(storedDecision),
         responderId,
         now,
         now,
@@ -325,7 +589,7 @@ export class InteractionStore {
       const updated: InteractionRequest = {
         ...existing,
         status: nextStatus,
-        decision,
+        decision: storedDecision,
         responderId,
         updatedAt: now,
         resolvedAt: now,
@@ -338,20 +602,102 @@ export class InteractionStore {
         targetIds: [updated.sessionId],
         payload: {
           interaction: updated as unknown as Record<string, unknown>,
-          decision: decision as unknown as Record<string, unknown>,
+          decision: storedDecision as unknown as Record<string, unknown>,
           responderId,
         },
       });
 
+      if (
+        responderId !== "agent" &&
+        storedDecision.outcome !== "cancelled" &&
+        updated.parentSessionId &&
+        updated.sourceKind !== "workflow_hole" &&
+        updated.briefState === "ready"
+      ) {
+        this.bus.publish({
+          scope: updated.scope,
+          type: "interaction.human_responded",
+          senderId: responderId,
+          targetIds: [updated.parentSessionId],
+          payload: {
+            interaction: updated as unknown as Record<string, unknown>,
+            decision: storedDecision as unknown as Record<string, unknown>,
+            parentSessionId: updated.parentSessionId,
+            responderId,
+          },
+        });
+      }
+
       for (const listener of [...this.resolvedListeners]) {
-        listener(updated, decision, responderId);
+        listener(updated, storedDecision, responderId);
       }
 
       this.db.afterCommit(() => {
-        this.resolveWaiters(interactionId, decision);
+        this.resolveWaiters(interactionId, storedDecision);
       });
 
       return updated;
+    });
+  }
+
+  resolveByAgent(interactionId: string, note?: string): InteractionRequest | undefined {
+    const existing = this.get(interactionId);
+    if (!existing || (existing.status !== "pending" && existing.status !== "escalated")) {
+      return existing;
+    }
+    return this.respond(
+      interactionId,
+      { outcome: "answered", value: note ?? "Filled by main agent" },
+      "agent",
+    );
+  }
+
+  cancelOpenForRun(runId: string, reason = "Workflow settled"): InteractionRequest[] {
+    return this.db.transaction(() => {
+      const open = this.list({ statuses: ["pending", "escalated"] }).filter(
+        (item) => item.runId === runId || item.scope === `run:${runId}` || item.scope === runId,
+      );
+      return open.map((item) =>
+        this.respond(item.interactionId, { outcome: "cancelled", reason }, "system"),
+      );
+    });
+  }
+
+  updateRunSummaryLabel(runId: string, summaryLabel: string | undefined): number {
+    return this.db.transaction(() => {
+      const open = this.list({ sourceKind: "workflow_hole", statuses: ["pending", "escalated"] }).filter(
+        (item) => item.runId === runId || item.scope === `run:${runId}`,
+      );
+      let updatedCount = 0;
+      const normalized = summaryLabel?.trim() || undefined;
+      for (const item of open) {
+        if (item.summaryLabel === normalized) continue;
+        const now = this.clock.now();
+        const nextMeta = serializeMetaJson({
+          runId: item.runId ?? runId,
+          holeSiteId: item.holeSiteId,
+          briefState: item.briefState,
+          summaryLabel: normalized,
+        });
+        this.db.run(
+          `UPDATE plexus_interactions SET meta_json = ?, updated_at = ? WHERE interaction_id = ?`,
+          nextMeta,
+          now,
+          item.interactionId,
+        );
+        const refreshed = this.get(item.interactionId);
+        if (refreshed) {
+          this.bus.publish({
+            scope: refreshed.scope,
+            type: "interaction.updated",
+            senderId: refreshed.sessionId,
+            ...(refreshed.parentSessionId ? { targetIds: [refreshed.parentSessionId] } : {}),
+            payload: { interaction: refreshed as unknown as Record<string, unknown> },
+          });
+          updatedCount += 1;
+        }
+      }
+      return updatedCount;
     });
   }
 

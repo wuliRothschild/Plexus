@@ -23,6 +23,7 @@ import {
 import { WebSocket, WebSocketServer } from "ws";
 import { EventBus } from "../bus/event-bus.js";
 import { InteractionReactor, InteractionStore } from "../bus/interactions.js";
+import { PLEXUS_CORE_VERSION } from "../version.js";
 import { MessageBroker } from "../bus/message-broker.js";
 import { HarnessRegistryStore } from "../config/harnesses.js";
 import { detectHostPermissionPolicy } from "../config/host-permissions.js";
@@ -227,7 +228,7 @@ export class PlexusDaemon {
     }
     this.paths = options.paths ?? resolvePlexusPaths();
     this.requestedPort = options.port ?? 0;
-    this.version = options.version ?? "0.1.1";
+    this.version = options.version ?? PLEXUS_CORE_VERSION;
     this.buildHash = options.buildHash ?? computeDaemonBuildHash();
     this.enableLock = options.enableLock ?? true;
     this.inheritHostPermissions = options.inheritHostPermissions === true;
@@ -1045,6 +1046,69 @@ export class PlexusDaemon {
       const body = (await readJsonBody(req)) as Parameters<InteractionStore["raise"]>[0];
       const raised = this.interactions.raise(body);
       sendJson(res, 201, { interaction: raised.record });
+      return true;
+    }
+
+    if (pathname === "/api/interactions/decision" && method === "POST") {
+      const body = (await readJsonBody(req)) as {
+        runId?: string;
+        holeSiteId?: string;
+        scope?: string;
+        sessionId?: string;
+        parentSessionId?: string;
+        actorName?: string;
+        title?: string;
+        prompt?: string;
+        context?: string;
+        options?: Array<{
+          value: string;
+          label: string;
+          optionId?: string;
+          kind?: "allow_once" | "allow_always" | "reject_once" | "reject_always";
+          description?: string;
+          requireReason?: boolean;
+        }>;
+        summaryLabel?: string;
+      };
+      const title = String(body.title ?? "").trim();
+      const prompt = String(body.prompt ?? "").trim();
+      if (!title || !prompt) {
+        sendJson(res, 400, { error: "Both title and prompt are required for request_decision" });
+        return true;
+      }
+      const runId = body.runId?.trim() || undefined;
+      const holeSiteId = body.holeSiteId?.trim() || undefined;
+      const run = runId ? this.journal.getRun(runId) : undefined;
+      if (runId && holeSiteId && run?.status === "completed") {
+        sendJson(res, 409, { error: `Workflow run "${runId}" is already completed` });
+        return true;
+      }
+      const resolvedParent =
+        body.parentSessionId?.trim() ||
+        run?.parentSessionId ||
+        this.getLatestHostConversationId(run?.cwd);
+      const interaction = this.interactions.publishDecisionBrief({
+        ...(runId ? { runId } : {}),
+        ...(holeSiteId ? { holeSiteId } : {}),
+        ...(body.scope?.trim()
+          ? { scope: body.scope.trim() }
+          : runId
+            ? { scope: `run:${runId}` }
+            : {}),
+        ...(body.sessionId?.trim() ? { sessionId: body.sessionId.trim() } : {}),
+        ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+        ...(body.actorName?.trim() ? { actorName: body.actorName.trim() } : {}),
+        title,
+        prompt,
+        ...(body.context !== undefined ? { context: body.context } : {}),
+        ...(body.options ? { options: body.options } : {}),
+        ...(body.summaryLabel?.trim()
+          ? { summaryLabel: body.summaryLabel.trim() }
+          : run?.name
+            ? { summaryLabel: run.name }
+            : {}),
+      });
+      sendJson(res, 201, { interaction });
       return true;
     }
 

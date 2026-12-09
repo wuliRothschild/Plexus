@@ -30,6 +30,10 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
       />,
     );
 
+    expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
+    expect(screen.getByTestId("providers-kpi-strip")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-providers-list")).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "Edit provider demo-p" }));
     const endpointInput = screen.getByLabelText("https://api.example.com/v1") as HTMLInputElement;
     fireEvent.change(endpointInput, { target: { value: "https://api2.example.com/v1" } });
@@ -75,6 +79,9 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
       />,
     );
 
+    expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
+    expect(screen.getByTestId("rv-handle-providers-harnesses")).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "Edit harness zcode" }));
     fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "ZCode CLI" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
@@ -104,6 +111,7 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
       />,
     );
 
+    expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
     expect(screen.queryByLabelText("Harness ID")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "深邃曜石" }));

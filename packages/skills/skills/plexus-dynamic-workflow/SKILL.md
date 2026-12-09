@@ -1028,21 +1028,12 @@ the winner, whose shape depends on what won.
 **Not a hole:** a verdict, a summary, a choice among options, an answer per item — those are
 subagent asks — and any branch an `if` over a typed result can express.
 
-**Filling one.** The notification carries the run, the hole's site id (`hole#21b40fca`), its name
-and type, the prompt with its values in, the draft's path and the hole's line, and the phases
-before and after. Then:
+**Filling one & Frontstage/Backstage Separation.** The `hole<T>(name, prompt)` `prompt` argument is an internal note passed between agents; raw file paths, internal IDs, or engineering scaffolding should not appear in user-facing UI. When woken by `<workflow-hole>`:
 
-1. Read the draft around the line: the body is compiled where the hole stands and sees what
-   is declared above it.
-2. Write only the statements — no `hole(...)` call, no arrow — returning a value of `T`, or
-   ending in a new tail hole when the next step is not known yet; rehearse fixed logic in
-   `plexus_workflow (prepare)` first (§6).
-3. Call `plexus_workflow (fill_hole)` with `run_id`, `hole_id` and `script` (or `path`, §16.7). The run
-   grows by the body and goes on; the response names the phases added and the draft, now
-   holding the effective script, for any later `plexus_workflow (amend)`.
-4. Diagnostics mean nothing was spliced and the hole still waits: edit the fill file the
-   response names and resubmit with `path`, never paste it again (§13). A line in the
-   draft's file is the run's recorded script: `plexus_workflow (amend)`, not a draft edit.
+1. Call `plexus_workflow(action: "status", runId)` and review completed phase results and artifacts.
+2. Summarize the key findings and choices into a concise Markdown summary with clear user options (omitting internal paths, hash IDs, or scaffolding), then push it to **Needs You / 待我处理** via `plexus_message(action: "request_decision", runId, holeSiteId, title, prompt, options)`.
+3. Wait for the user's response via `<workflow-hole-decision>` or chat, inspect the script around the hole line (the body compiles at that site and sees declarations above it), write the continuation TypeScript statements, check with `plexus_workflow(action: "prepare")` if needed, and submit via `plexus_workflow(action: "fill_hole", runId, holeSiteId, body)`.
+4. Diagnostics mean nothing was spliced and the hole still waits: fix and resubmit `fill_hole` instead of spawning a new run.
 
 A fill that throws at run time rejects at the site and ends the run errored unless caught;
 amend the draft as usual. Full scripts: `patterns.md` #14–#16, `examples.md` #7.
@@ -1601,7 +1592,8 @@ Use these exact arguments on the unified `plexus_workflow` MCP tool (or `plexus 
 
 - **Compile & dry-run check (`prepare`)**: `{ "action": "prepare", "cwd": ".", "scriptText": "...", "name": "...", "parentSessionId": "<conversation-id>", "subagentModel": "...", "maxConcurrency": 4 }` (or `savedWorkflowId`, `args`). Validates syntax, `FACADE_DTS` types, and explicit `$effort` against registered model `reasoningLevels` (`ok: false` + diagnostic `9011` on mismatch), and returns diagnostics, declared artifacts, `world.run` commands, phases, `modelBindings`, `approvalId`, and Mermaid graph while persisting the non-blocking approval in SQLite and surfacing it under **Needs You / 待我处理** (`workflow_approval`) in Plexus Desktop / Sidecar. **Never call `launch` with `confirmed: true` without explicit user confirmation (either in chat or via Plexus Needs You approval).**
 - **Launch (`launch`)**: `{ "action": "launch", "cwd": ".", "scriptText": "...", "name": "...", "parentSessionId": "<conversation-id>", "maxConcurrency": 4, "subagentModel": "provider/model", "fallbackModels": ["..."], "confirmed": true }`. Inheriting the host `cwd` and permission preset automatically (`permissionPolicy` optional override).
-- **Bidirectional wakeup & provider pause/resume**: When a run hits `hole<T>()`, raises an escalation, receives a human decision in Plexus UI, pauses cleanly on quota/network/auth/upstream unavailability (`stopped(provider)`), or settles, the Antigravity Sidecar automatically wakes `parentSessionId` via official `agentapi send-message` so you can immediately call `fill_hole`, reply, or resume without manual polling.
+- **User-facing decision requests (`request_decision`)**: At `hole<T>()` checkpoints or standalone approvals, summarize settled outputs into concise Markdown with clear options and call `plexus_message(action: "request_decision", runId, holeSiteId, title, prompt, options)` before awaiting confirmation, omitting raw file paths, backend IDs, or internal engineering details.
+- **Bidirectional wakeup & provider pause/resume**: When a run hits `hole<T>()`, raises an escalation, receives a human decision in Plexus UI (`<workflow-hole-decision>` / `<interaction-decision>`), pauses cleanly on quota/network/auth/upstream unavailability (`stopped(provider)`), or settles, the Antigravity Sidecar automatically wakes `parentSessionId` via official `agentapi send-message` so you can immediately publish `request_decision`, call `fill_hole`, reply, or resume without manual polling.
 - **Inspect / List / Hub / Delete**: `action: "status"` (`runId`), `action: "list"`, `action: "hub"` (`cwd`), `{ "action": "delete", "runId": "..." }`.
 - **Resume / Amend / Fill hole / Stop / Delete**:
   - `{ "action": "resume", "runId": "...", "maxConcurrency": 4 }`

@@ -85,4 +85,45 @@ return { a, b, verdict };
     const spine = spineLayout(timeline);
     expect(spine.sections.length).toBe(timeline.stations.length);
   });
+
+  it("does not copy the 'hole-reached' event discriminator into hole.type while preserving explicit valueType", () => {
+    let state = reduceWorkflowRunsState(undefined, {
+      runId: "dwfrun-hole-type",
+      sequence: 1,
+      eventType: "run-started",
+      payload: {
+        status: "running",
+        caps: { maxConcurrency: 4 },
+      },
+    })!;
+
+    state = reduceWorkflowRunsState(state, {
+      runId: "dwfrun-hole-type",
+      sequence: 2,
+      eventType: "hole-reached",
+      payload: {
+        type: "hole-reached",
+        instance: { siteId: "hole#plain", ordinal: 1 },
+        name: "Confirm selection",
+        prompt: "Internal agent note",
+      },
+    })!;
+
+    state = reduceWorkflowRunsState(state, {
+      runId: "dwfrun-hole-type",
+      sequence: 3,
+      eventType: "hole-reached",
+      payload: {
+        type: "hole-reached",
+        valueType: "SelectionPlan",
+        instance: { siteId: "hole#typed", ordinal: 1 },
+        name: "Select model",
+        prompt: "Internal typed note",
+      },
+    })!;
+
+    const holes = state.runs[0]?.holes ?? [];
+    expect(holes.find((h) => h.siteId === "hole#plain")?.type).toBeUndefined();
+    expect(holes.find((h) => h.siteId === "hole#typed")?.type).toBe("SelectionPlan");
+  });
 });

@@ -13,6 +13,8 @@ import type {
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
 import { CollapsiblePanel } from "../layout/CollapsiblePanel.js";
+import { ResizableViewport } from "../layout/ResizableViewport.js";
+import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
 
 export interface HostMcpServerPreview {
@@ -261,29 +263,62 @@ export function ProvidersView({
   const hasProviderActions = Boolean(onSaveProvider || onRemoveProvider);
   const hasHarnessActions = Boolean(onSaveHarness || onRemoveHarness || onProbeHarness);
 
-  return (
-    <div className="plexus-providers-layout plexus-view-enter">
-      {/* 1. Unified Agent Harnesses & Runtimes */}
-      <div className="plexus-confirm-section" style={{ gap: 12 }}>
-        <CollapsiblePanel
-          title={msg.runtimesTitle}
-          icon={<Cpu size={14} style={{ color: "var(--plexus-accent)" }} />}
-          badge={runtimeCount}
-          ariaLabel={msg.runtimesTitle}
-        >
-          <div className="plexus-confirm-section" style={{ gap: 12 }}>
-            {onSaveHarness && gatewayBaseUrl ? (
-              <div className="plexus-row-between">
-                <span className="plexus-mono-muted">{msg.gatewayLabel}</span>
-                <code className="plexus-chip">{gatewayBaseUrl}</code>
-              </div>
-            ) : null}
+  const mcpCount = mcpPreview?.servers.length ?? 0;
 
-            {runtimeCount === 0 ? (
-              <p className="plexus-mono-muted">
-                {harnesses.length === 0 && onSaveHarness ? msg.noHarnesses : msg.noAdapters}
-              </p>
-            ) : (
+  return (
+    <div className="plexus-stage-root plexus-providers-layout plexus-view-enter">
+      <WorkbenchViewHeader
+        icon={<Cpu size={15} />}
+        title={msg.title}
+        badge={runtimeCount + providers.length}
+        meta={
+          onSaveHarness && gatewayBaseUrl ? (
+            <span className="plexus-row-gap" style={{ gap: 6 }}>
+              <span className="plexus-mono-muted">{msg.gatewayLabel}</span>
+              <code className="plexus-chip">{gatewayBaseUrl}</code>
+            </span>
+          ) : undefined
+        }
+      />
+
+      <div
+        className="plexus-stage-kpi-strip"
+        data-cols="3"
+        data-testid="providers-kpi-strip"
+      >
+        <div className="wf-kpi-tile is-accent">
+          <span className="wf-kpi-label">{msg.kpiRuntimes}</span>
+          <span className="wf-kpi-value plexus-num">{runtimeCount}</span>
+        </div>
+        <div className="wf-kpi-tile">
+          <span className="wf-kpi-label">{msg.kpiProviders}</span>
+          <span className="wf-kpi-value plexus-num">{providers.length}</span>
+        </div>
+        <div className="wf-kpi-tile">
+          <span className="wf-kpi-label">{msg.kpiMcp}</span>
+          <span className="wf-kpi-value plexus-num">{mcpCount}</span>
+        </div>
+      </div>
+
+      {/* 1. Unified Agent Harnesses & Runtimes */}
+      <CollapsiblePanel
+        title={msg.runtimesTitle}
+        icon={<Cpu size={14} style={{ color: "var(--plexus-accent)" }} />}
+        badge={runtimeCount}
+        ariaLabel={msg.runtimesTitle}
+      >
+        <div className="plexus-confirm-section" style={{ gap: 12 }}>
+          {runtimeCount === 0 ? (
+            <p className="plexus-mono-muted" style={{ margin: 0 }}>
+              {harnesses.length === 0 && onSaveHarness ? msg.noHarnesses : msg.noAdapters}
+            </p>
+          ) : (
+            <ResizableViewport
+              storageKey="providers-harnesses"
+              defaultHeight={340}
+              minHeight={160}
+              className="plexus-table-viewport"
+            >
               <div className="plexus-table-wrap">
                 <table className="plexus-table">
                   <thead>
@@ -453,10 +488,11 @@ export function ProvidersView({
                   </tbody>
                 </table>
               </div>
-            )}
+            </ResizableViewport>
+          )}
 
-            {onSaveHarness ? (
-              <form onSubmit={handleSubmitHarness} className="plexus-form-grid">
+          {onSaveHarness ? (
+            <form onSubmit={handleSubmitHarness} className="plexus-subcard plexus-form-grid-wide">
                 <div className="plexus-field-full plexus-row-gap" style={{ gap: 6 }}>
                   {editingHarnessId ? (
                     <Pencil size={13} style={{ color: "var(--plexus-accent)" }} />
@@ -653,20 +689,28 @@ export function ProvidersView({
                   ) : null}
                 </div>
               </form>
-            ) : null}
-          </div>
-        </CollapsiblePanel>
+          ) : null}
+        </div>
+      </CollapsiblePanel>
 
-        {/* 2. Model Providers Table */}
-        <CollapsiblePanel
-          title={msg.providersTitle}
-          icon={<Server size={14} style={{ color: "var(--plexus-slate)" }} />}
-          badge={providers.length}
-          ariaLabel={msg.providersTitle}
-        >
-          {providers.length === 0 ? (
-            <p className="plexus-mono-muted">{msg.noProviders}</p>
-          ) : (
+      {/* 2. Model Providers Table */}
+      <CollapsiblePanel
+        title={msg.providersTitle}
+        icon={<Server size={14} style={{ color: "var(--plexus-slate)" }} />}
+        badge={providers.length}
+        ariaLabel={msg.providersTitle}
+      >
+        {providers.length === 0 ? (
+          <p className="plexus-mono-muted" style={{ margin: 0 }}>
+            {msg.noProviders}
+          </p>
+        ) : (
+          <ResizableViewport
+            storageKey="providers-list"
+            defaultHeight={340}
+            minHeight={160}
+            className="plexus-table-viewport"
+          >
             <div className="plexus-table-wrap">
               <table className="plexus-table">
                 <thead>
@@ -751,87 +795,11 @@ export function ProvidersView({
                 </tbody>
               </table>
             </div>
-          )}
-        </CollapsiblePanel>
+          </ResizableViewport>
+        )}
+      </CollapsiblePanel>
 
-        {/* 3. Read-Only Host MCP Scan Preview */}
-        {onScanHostMcp || mcpPreview ? (
-          <CollapsiblePanel
-            title={msg.mcpTitle}
-            icon={<ShieldCheck size={14} style={{ color: "var(--plexus-green)" }} />}
-            badge={mcpPreview?.servers.length ?? 0}
-            ariaLabel={msg.mcpTitle}
-          >
-            <div className="plexus-confirm-section" style={{ gap: 10 }}>
-              {onScanHostMcp ? (
-                <div className="plexus-row-between">
-                  <span className="plexus-mono-muted">
-                    {mcpPreview?.sourcesChecked.length
-                      ? `${mcpPreview.sourcesChecked.length}`
-                      : ""}
-                  </span>
-                  <button
-                    type="button"
-                    className="plexus-btn-xs"
-                    disabled={mcpLoading}
-                    onClick={onScanHostMcp}
-                  >
-                    <RefreshCw size={11} />
-                    <span>{mcpLoading ? msg.mcpScanningLabel : msg.mcpRescanBtn}</span>
-                  </button>
-                </div>
-              ) : null}
-
-              {!mcpPreview || mcpPreview.servers.length === 0 ? (
-                <p className="plexus-mono-muted">{msg.mcpEmpty}</p>
-              ) : (
-                <div className="plexus-table-wrap">
-                  <table className="plexus-table">
-                    <thead>
-                      <tr>
-                        <th>{msg.colName}</th>
-                        <th>{msg.mcpCommandCol}</th>
-                        <th>{msg.mcpSourceCol}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {mcpPreview.servers.map((srv, idx) => (
-                        <tr key={`${srv.name}-${srv.sourcePath}-${idx}`}>
-                          <td>
-                            <div className="plexus-row-gap" style={{ gap: 6, flexWrap: "wrap" }}>
-                              <strong>{srv.name}</strong>
-                              {srv.redactedKeys.length > 0 ? (
-                                <span className="plexus-chip">
-                                  {srv.redactedKeys.length} {msg.mcpRedactedSuffix}
-                                </span>
-                              ) : null}
-                            </div>
-                          </td>
-                          <td className="plexus-mono-muted">
-                            <span
-                              className="plexus-path-trunc"
-                              title={[srv.command, ...srv.args].join(" ")}
-                            >
-                              {[srv.command, ...srv.args].join(" ")}
-                            </span>
-                          </td>
-                          <td className="plexus-mono-muted">
-                            <span className="plexus-path-trunc" title={srv.sourcePath}>
-                              {srv.sourcePath}
-                            </span>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </CollapsiblePanel>
-        ) : null}
-      </div>
-
-      {/* Right Column: Add / Edit Provider Form */}
+      {/* 3. Add / Edit Provider Form */}
       {onSaveProvider ? (
         <CollapsiblePanel
           title={editingId ? msg.editFormTitle : msg.formTitle}
@@ -844,7 +812,7 @@ export function ProvidersView({
           }
           ariaLabel={editingId ? msg.editFormTitle : msg.formTitle}
         >
-          <form onSubmit={handleSubmitProvider} className="plexus-form-grid">
+          <form onSubmit={handleSubmitProvider} className="plexus-subcard plexus-form-grid-wide">
             <label className="plexus-field">
               <span className="plexus-field-label">{msg.fieldId}</span>
               <input
@@ -933,6 +901,85 @@ export function ProvidersView({
               ) : null}
             </div>
           </form>
+        </CollapsiblePanel>
+      ) : null}
+
+      {/* 4. Read-Only Host MCP Scan Preview */}
+      {onScanHostMcp || mcpPreview ? (
+        <CollapsiblePanel
+          title={msg.mcpTitle}
+          icon={<ShieldCheck size={14} style={{ color: "var(--plexus-green)" }} />}
+          badge={mcpCount}
+          actions={
+            onScanHostMcp ? (
+              <button
+                type="button"
+                className="plexus-btn-xs"
+                disabled={mcpLoading}
+                onClick={onScanHostMcp}
+              >
+                <RefreshCw size={11} />
+                <span>{mcpLoading ? msg.mcpScanningLabel : msg.mcpRescanBtn}</span>
+              </button>
+            ) : undefined
+          }
+          ariaLabel={msg.mcpTitle}
+        >
+          <div className="plexus-confirm-section" style={{ gap: 10 }}>
+            {!mcpPreview || mcpPreview.servers.length === 0 ? (
+              <p className="plexus-mono-muted" style={{ margin: 0 }}>
+                {msg.mcpEmpty}
+              </p>
+            ) : (
+              <ResizableViewport
+                storageKey="providers-mcp"
+                defaultHeight={300}
+                minHeight={160}
+                className="plexus-table-viewport"
+              >
+                <div className="plexus-table-wrap">
+                  <table className="plexus-table">
+                    <thead>
+                      <tr>
+                        <th>{msg.colName}</th>
+                        <th>{msg.mcpCommandCol}</th>
+                        <th>{msg.mcpSourceCol}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {mcpPreview.servers.map((srv, idx) => (
+                        <tr key={`${srv.name}-${srv.sourcePath}-${idx}`}>
+                          <td>
+                            <div className="plexus-row-gap" style={{ gap: 6, flexWrap: "wrap" }}>
+                              <strong>{srv.name}</strong>
+                              {srv.redactedKeys.length > 0 ? (
+                                <span className="plexus-chip">
+                                  {srv.redactedKeys.length} {msg.mcpRedactedSuffix}
+                                </span>
+                              ) : null}
+                            </div>
+                          </td>
+                          <td className="plexus-mono-muted">
+                            <span
+                              className="plexus-path-trunc"
+                              title={[srv.command, ...srv.args].join(" ")}
+                            >
+                              {[srv.command, ...srv.args].join(" ")}
+                            </span>
+                          </td>
+                          <td className="plexus-mono-muted">
+                            <span className="plexus-path-trunc" title={srv.sourcePath}>
+                              {srv.sourcePath}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </ResizableViewport>
+            )}
+          </div>
         </CollapsiblePanel>
       ) : null}
     </div>

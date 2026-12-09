@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   AdapterCapabilities,
@@ -1015,12 +1016,12 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const paths = resolvePlexusPaths({ plexusHome, cwd: repo });
     const daemon = new PlexusDaemon({ paths, port: 0, enableLock: false });
     daemon.providers.upsert({
-      id: "vendorx",
-      displayName: "VendorX",
+      id: "stepfun",
+      displayName: "StepFun",
       protocol: "openai",
-      baseUrl: "https://api.vendorx.example/v1",
-      defaultModel: "model-alpha",
-      models: [{ id: "model-alpha", enabled: true, vision: false }],
+      baseUrl: "https://api.stepfun.com/v1",
+      defaultModel: "step-5",
+      models: [{ id: "step-5", enabled: true, vision: false }],
       vision: false,
     });
 
@@ -1030,7 +1031,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       createScriptedAdapter({
         harnessId: "dsh",
         tier: "L1",
-        ownedPrefixes: ["vendorx"],
+        ownedPrefixes: ["stepfun"],
         onTurn: async (input) => {
           seenInstructions.push(input.prompt);
           if (input.prompt.includes("trigger-451") && blockFirst) {
@@ -1063,7 +1064,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       cwd: repo,
       name: "Live 451 Pause",
       confirmed: true,
-      subagentModel: "vendorx/model-alpha",
+      subagentModel: "stepfun/step-5",
       enableCheckpoints: false,
       scriptText: `
         const checker = agent("checker");
@@ -1090,7 +1091,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       cwd: repo,
       name: "Legacy Poisoned Stopped Run",
       confirmed: true,
-      subagentModel: "vendorx/model-alpha",
+      subagentModel: "stepfun/step-5",
       enableCheckpoints: false,
       scriptText: `
         const w = agent("worker");
@@ -1268,12 +1269,12 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const paths = resolvePlexusPaths({ plexusHome, cwd: repo });
     const daemon = new PlexusDaemon({ paths, port: 0, enableLock: false });
     daemon.providers.upsert({
-      id: "vendorx",
-      displayName: "VendorX",
+      id: "stepfun",
+      displayName: "StepFun",
       protocol: "openai",
-      baseUrl: "https://api.vendorx.example/v1",
-      defaultModel: "model-alpha",
-      models: [{ id: "model-alpha", enabled: true, vision: false }],
+      baseUrl: "https://api.stepfun.com/v1",
+      defaultModel: "step-5",
+      models: [{ id: "step-5", enabled: true, vision: false }],
       vision: false,
     });
     daemon.providers.upsert({
@@ -1297,10 +1298,10 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const baseAdapter = createScriptedAdapter({
       harnessId: "dsh",
       tier: "L1",
-      ownedPrefixes: ["vendorx", "deepseek"],
+      ownedPrefixes: ["stepfun", "deepseek"],
       onTurn: async (input, sess) => {
         if (input.prompt.includes("trigger-451-a")) {
-          if (sess.modelTarget.providerId === "vendorx") {
+          if (sess.modelTarget.providerId === "stepfun") {
             return {
               status: "failed",
               text: "",
@@ -1368,7 +1369,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       subagentModel: "deepseek/deepseek-chat",
       enableCheckpoints: false,
       scriptText: `
-        const blocked = agent("blocked-worker", { model: "vendorx/model-alpha" });
+        const blocked = agent("blocked-worker", { model: "stepfun/step-5" });
         const healthy = agent("healthy-worker", { model: "deepseek/deepseek-chat" });
         const [a, b] = await Promise.all([
           blocked.ask("trigger-451-a"),
@@ -1434,7 +1435,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       subagentModel: "deepseek/deepseek-chat",
       enableCheckpoints: false,
       scriptText: `
-        const blocked = agent("blocked-worker", { model: "vendorx/model-alpha" });
+        const blocked = agent("blocked-worker", { model: "stepfun/step-5" });
         const healthy = agent("healthy-worker", { model: "deepseek/deepseek-chat" });
         const [a, b] = await Promise.all([
           blocked.ask("trigger-451-a"),
@@ -1456,7 +1457,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     }
     const aActor = daemon.journal
       .listActors(switchRun.runId, { withPersona: false })
-      .find((a) => a.name === "blocked-worker" || a.resolvedModel?.includes("model-alpha"));
+      .find((a) => a.name === "blocked-worker" || a.resolvedModel?.includes("step-5"));
     expect(aActor).toBeDefined();
 
     await wf.switchActorModel(
@@ -1495,12 +1496,12 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const paths = resolvePlexusPaths({ plexusHome, cwd: repo });
     const daemon = new PlexusDaemon({ paths, port: 0, enableLock: false });
     daemon.providers.upsert({
-      id: "vendorx",
-      displayName: "VendorX",
+      id: "stepfun",
+      displayName: "StepFun",
       protocol: "openai",
-      baseUrl: "https://api.vendorx.example/v1",
-      defaultModel: "model-alpha",
-      models: [{ id: "model-alpha", enabled: true, vision: false }],
+      baseUrl: "https://api.stepfun.com/v1",
+      defaultModel: "step-5",
+      models: [{ id: "step-5", enabled: true, vision: false }],
       vision: false,
     });
     daemon.providers.upsert({
@@ -1522,7 +1523,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       createScriptedAdapter({
         harnessId: "dsh",
         tier: "L1",
-        ownedPrefixes: ["vendorx", "deepseek"],
+        ownedPrefixes: ["stepfun", "deepseek"],
         onTurn: async (input) => {
           if (input.sessionId.startsWith("wf_")) {
             wfAttempts += 1;
@@ -1603,7 +1604,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       cwd: repo,
       name: "Idempotent Retry Run",
       confirmed: true,
-      subagentModel: "vendorx/model-alpha",
+      subagentModel: "stepfun/step-5",
       enableCheckpoints: false,
       scriptText: `
         const w = agent("retryer");
@@ -1743,16 +1744,16 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const cliParsed = parseCliTabModelsOutput(
       [
         "Fetching models from server...",
-        "gemini-pro-xhigh\tGemini Pro (XHigh)",
+        "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
         "claude-sonnet-4-6\tClaude Sonnet 4.6",
       ].join("\n"),
       "antigravity",
     );
     expect(cliParsed.map((m) => m.value)).toEqual([
-      "antigravity:antigravity/gemini-pro-xhigh",
+      "antigravity:antigravity/gemini-4-hydrogen-xhigh",
       "antigravity:antigravity/claude-sonnet-4-6",
     ]);
-    expect(cliParsed[0]?.label).toBe("Gemini Pro (XHigh) · gemini-pro-xhigh");
+    expect(cliParsed[0]?.label).toBe("Gemini 4 Hydrogen (XHigh) · gemini-4-hydrogen-xhigh");
     expect(cliParsed[0]?.source).toBe("native");
 
     // 2. Passive ACP session metadata parser (plain options, JSON tuples, thought_level, models.availableModels)
@@ -1809,10 +1810,10 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       join(fakeHome, ".dsh", "profiles", "acp", "cordis.patch.yml"),
       [
         "providers:",
-        "  acme-gateway:",
-        '    displayName: "Command Code Goat"',
+        "  custom-gateway:",
+        '    displayName: "Custom Gateway"',
         "    models:",
-        '      - id: "deepseek/deepseek-chat-flash"',
+        '      - id: "deepseek/deepseek-v4.1-flash"',
         "        reasoningEfforts:",
         "          high: 8192",
         "          max: 16384",
@@ -1824,9 +1825,9 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       userHome: fakeHome,
     });
     expect(dshParsed).toHaveLength(1);
-    expect(dshParsed[0]?.value).toBe("dsh:acme-gateway/deepseek/deepseek-chat-flash");
-    expect(dshParsed[0]?.providerId).toBe("acme-gateway");
-    expect(dshParsed[0]?.modelId).toBe("deepseek/deepseek-chat-flash");
+    expect(dshParsed[0]?.value).toBe("dsh:custom-gateway/deepseek/deepseek-v4.1-flash");
+    expect(dshParsed[0]?.providerId).toBe("custom-gateway");
+    expect(dshParsed[0]?.modelId).toBe("deepseek/deepseek-v4.1-flash");
     expect(dshParsed[0]?.reasoningLevels).toEqual(["high", "max"]);
 
     const zcodePersonal = join(fakeHome, "provider_config.json");
@@ -1907,12 +1908,12 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       modelInjection: { mode: "openai-env" },
     });
     daemon.providers.upsert({
-      id: "vendorx",
-      displayName: "VendorX",
+      id: "stepfun",
+      displayName: "StepFun",
       protocol: "openai",
-      baseUrl: "https://api.vendorx.example/v1",
-      defaultModel: "model-alpha",
-      models: [{ id: "model-alpha", enabled: true, vision: false, reasoningLevels: ["medium", "max"] }],
+      baseUrl: "https://api.stepfun.com/v1",
+      defaultModel: "step-5",
+      models: [{ id: "step-5", enabled: true, vision: false, reasoningLevels: ["medium", "max"] }],
       vision: false,
     });
 
@@ -1927,10 +1928,10 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
         ...baseAgy.runtime,
         listModels: async () => [
           {
-            value: "antigravity:antigravity/gemini-pro-xhigh",
+            value: "antigravity:antigravity/gemini-4-hydrogen-xhigh",
             providerId: "antigravity",
-            modelId: "gemini-pro-xhigh",
-            label: "Gemini Pro (XHigh) · gemini-pro-xhigh",
+            modelId: "gemini-4-hydrogen-xhigh",
+            label: "Gemini 4 Hydrogen (XHigh) · gemini-4-hydrogen-xhigh",
             source: "native",
           },
         ],
@@ -1938,7 +1939,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     };
     daemon.registerAdapter(agyWithCatalog, "antigravity");
     daemon.registerAdapter(
-      createScriptedAdapter({ harnessId: "dsh", tier: "L1", ownedPrefixes: ["vendorx"] }),
+      createScriptedAdapter({ harnessId: "dsh", tier: "L1", ownedPrefixes: ["stepfun"] }),
       "dsh",
     );
 
@@ -1956,13 +1957,13 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     expect(agyEntry).toBeDefined();
     expect(dshEntry).toBeDefined();
     expect(agyEntry!.models.map((m) => m.value)).toEqual([
-      "antigravity:antigravity/gemini-pro-xhigh",
+      "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     ]);
-    expect(agyEntry!.models.some((m) => m.providerId === "vendorx")).toBe(false);
+    expect(agyEntry!.models.some((m) => m.providerId === "stepfun")).toBe(false);
     expect(dshEntry!.isDefaultExternal).toBe(true);
-    expect(dshEntry!.models.map((m) => m.value)).toEqual(["dsh:vendorx/model-alpha"]);
+    expect(dshEntry!.models.map((m) => m.value)).toEqual(["dsh:stepfun/step-5"]);
     expect(dshEntry!.models[0]?.reasoningLevels).toEqual(["medium", "max"]);
-    expect(dshEntry!.models.some((m) => m.modelId === "gemini-pro-xhigh")).toBe(false);
+    expect(dshEntry!.models.some((m) => m.modelId === "gemini-4-hydrogen-xhigh")).toBe(false);
 
     // Provider update invalidates catalog cache immediately
     const putProv = await fetch(`${conn.url}/api/providers/deepseek`, {
@@ -2034,12 +2035,12 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       modelInjection: { mode: "openai-env" },
     });
     daemon.providers.upsert({
-      id: "vendorx",
-      displayName: "VendorX",
+      id: "stepfun",
+      displayName: "StepFun",
       protocol: "openai",
-      baseUrl: "https://api.vendorx.example/v1",
-      defaultModel: "model-alpha",
-      models: [{ id: "model-alpha", enabled: true, vision: false, reasoningLevels: ["medium", "max"] }],
+      baseUrl: "https://api.stepfun.com/v1",
+      defaultModel: "step-5",
+      models: [{ id: "step-5", enabled: true, vision: false, reasoningLevels: ["medium", "max"] }],
       vision: false,
     });
 
@@ -2055,7 +2056,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       createScriptedAdapter({
         harnessId: "dsh",
         tier: "L1",
-        ownedPrefixes: ["vendorx", "kimi"],
+        ownedPrefixes: ["stepfun", "kimi"],
         onTurn: async (input) => {
           dshTurns.push(input.prompt);
           if (input.prompt.includes("task-2c")) {
@@ -2132,7 +2133,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       cwd: repo,
       name: "Cross-Runtime Actor Recovery",
       confirmed: true,
-      subagentModel: "dsh:vendorx/model-alpha$max",
+      subagentModel: "dsh:stepfun/step-5$max",
       enableCheckpoints: false,
       scriptText: `
         const a1 = agent("dup-1c");
@@ -2157,7 +2158,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
         Authorization: `Bearer ${conn.token}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ target: "antigravity:antigravity/gemini-pro-xhigh" }),
+      body: JSON.stringify({ target: "antigravity:antigravity/gemini-4-hydrogen-xhigh" }),
     });
     expect(swRes.status).toBe(200);
     const swJson = (await swRes.json()) as {
@@ -2166,7 +2167,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       workflowActorSynced?: boolean;
     };
     expect(swJson.ok).toBe(true);
-    expect(swJson.canonicalModel).toBe("antigravity:antigravity/gemini-pro-xhigh");
+    expect(swJson.canonicalModel).toBe("antigravity:antigravity/gemini-4-hydrogen-xhigh");
     expect(swJson.workflowActorSynced).toBe(true);
 
     // 4. Cold & live projections overlay dwf_actor.resolved_model onto actors[].model symmetrically
@@ -2174,10 +2175,10 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const live = wf.getLiveRunState(run.runId);
     const projected2c = cold?.actors.find((a) => a.name.includes("dup-2c"));
     const projected1c = cold?.actors.find((a) => a.name.includes("dup-1c"));
-    expect(projected2c?.model).toBe("antigravity:antigravity/gemini-pro-xhigh");
-    expect(projected1c?.model).toBe("dsh:vendorx/model-alpha$max");
+    expect(projected2c?.model).toBe("antigravity:antigravity/gemini-4-hydrogen-xhigh");
+    expect(projected1c?.model).toBe("dsh:stepfun/step-5$max");
     expect(live?.actors.find((a) => a.name.includes("dup-2c"))?.model).toBe(
-      "antigravity:antigravity/gemini-pro-xhigh",
+      "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     );
 
     // 5. Resuming workflow executes only parked actor 2c on Antigravity and leaves 1c isolated on DSH
@@ -2188,7 +2189,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const finalSettled = await resumed.handle.settled;
     expect(finalSettled.status).toBe("completed");
     expect(agyTurns).toHaveLength(1);
-    expect(agyTurns[0]?.modelId).toBe("gemini-pro-xhigh");
+    expect(agyTurns[0]?.modelId).toBe("gemini-4-hydrogen-xhigh");
     expect(dshTurns.length).toBe(dshCallsBeforeResume);
     expect(JSON.stringify(wf.getLiveRunState(run.runId))).toEqual(
       JSON.stringify(wf.projectColdRunState(run.runId)),
@@ -2200,7 +2201,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       cwd: repo,
       name: "Live Mid-Run Cross-Runtime Switch",
       confirmed: true,
-      subagentModel: "dsh:vendorx/model-alpha$max",
+      subagentModel: "dsh:stepfun/step-5$max",
       enableCheckpoints: false,
       scriptText: `
         const s1 = agent("live-1c");
@@ -2234,7 +2235,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
           Authorization: `Bearer ${conn.token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ target: "antigravity:antigravity/gemini-pro-xhigh" }),
+        body: JSON.stringify({ target: "antigravity:antigravity/gemini-4-hydrogen-xhigh" }),
       },
     );
     expect(liveSwRes.status).toBe(200);
@@ -2244,7 +2245,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       restartedTurn?: boolean;
     };
     expect(liveSwJson.ok).toBe(true);
-    expect(liveSwJson.canonicalModel).toBe("antigravity:antigravity/gemini-pro-xhigh");
+    expect(liveSwJson.canonicalModel).toBe("antigravity:antigravity/gemini-4-hydrogen-xhigh");
     expect(liveSwJson.restartedTurn).toBe(true);
 
     const agyLiveDeadline = Date.now() + 5000;
@@ -2253,7 +2254,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     }
     expect(agyTurns.slice(agyCountBeforeLive)).toHaveLength(1);
     expect(agyTurns[agyCountBeforeLive]?.prompt).toBe("live-task-2c");
-    expect(agyTurns[agyCountBeforeLive]?.modelId).toBe("gemini-pro-xhigh");
+    expect(agyTurns[agyCountBeforeLive]?.modelId).toBe("gemini-4-hydrogen-xhigh");
     expect(liveSiblingCalls).toBe(1);
 
     releaseLiveSibling?.();
@@ -2605,7 +2606,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const dshAdapter = createScriptedAdapter({
       harnessId: "dsh",
       tier: "L1",
-      ownedPrefixes: ["vendorx"],
+      ownedPrefixes: ["stepfun"],
       onTurn: async (input) => {
         if (input.prompt.includes("sibling-task")) {
           markSiblingReady?.();
@@ -2649,12 +2650,12 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     });
 
     daemon.providers.upsert({
-      id: "vendorx",
-      displayName: "VendorX",
+      id: "stepfun",
+      displayName: "StepFun",
       protocol: "openai",
       baseUrl: "http://127.0.0.1:9/v1",
-      defaultModel: "model-alpha",
-      models: [{ id: "model-alpha", enabled: true, vision: false }],
+      defaultModel: "step-5",
+      models: [{ id: "step-5", enabled: true, vision: false }],
       vision: false,
     });
     const wf = new WorkflowRunService(daemon);
@@ -2679,7 +2680,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       cwd: repo,
       name: "Escalation & Quota Banner Recovery",
       confirmed: true,
-      subagentModel: "dsh:vendorx/model-alpha",
+      subagentModel: "dsh:stepfun/step-5",
       enableCheckpoints: false,
       scriptText: script,
     });
@@ -2708,7 +2709,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       run.runId,
       blockerActor!.siteId,
       blockerActor!.ordinal,
-      "antigravity:antigravity/gemini-pro-xhigh",
+      "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     );
     expect(switchToAgy.restartedActiveAsk).toBe(true);
     expect(switchToAgy.projection?.pendingQuestions ?? []).toHaveLength(0);
@@ -2754,7 +2755,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       run.runId,
       blockerActor!.siteId,
       blockerActor!.ordinal,
-      "antigravity:antigravity/gemini-pro-xhigh",
+      "antigravity:antigravity/gemini-4-hydrogen-xhigh",
     );
     expect(switchAgain.restartedActiveAsk).toBe(true);
 
@@ -2788,7 +2789,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
       cwd: repo,
       name: "Legacy Quota Banner Reopen",
       confirmed: true,
-      subagentModel: "dsh:vendorx/model-alpha",
+      subagentModel: "dsh:stepfun/step-5",
       enableCheckpoints: false,
       scriptText: legacyScript,
     });
@@ -2815,5 +2816,307 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     if (!resumedLegacy.ok) throw new Error(resumedLegacy.message);
     const resumedLegacySettled = await resumedLegacy.handle.settled;
     expect(resumedLegacySettled.status).toBe("completed");
+  });
+
+  it("unifies workflow_hole lifecycle across Needs You, request_decision briefs, fill auto-resolve, nudge, reconciliation, and legacy DB migration", async () => {
+    const repo = createTempDir("plexus-hole-lifecycle-repo-");
+    const plexusHome = createTempDir("plexus-hole-lifecycle-home-");
+    const paths = resolvePlexusPaths({ plexusHome, cwd: repo });
+    mkdirSync(paths.homeDir, { recursive: true });
+
+    // 1. Seed a legacy SQLite DB missing plexus_interactions.meta_json to verify idempotent migration.
+    const legacyDb = new DatabaseSync(paths.dbPath);
+    legacyDb.exec(`
+      CREATE TABLE plexus_interactions (
+        interaction_id TEXT PRIMARY KEY,
+        scope_id TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        parent_session_id TEXT,
+        actor_name TEXT,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        context_json TEXT,
+        options_json TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        decision_json TEXT,
+        responder_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      INSERT INTO plexus_interactions (
+        interaction_id, scope_id, source_kind, session_id, title, prompt, status, created_at, updated_at
+      ) VALUES ('int_legacy_1', 'global', 'workflow_ask', 'sess-legacy', 'Legacy Q', 'Still open?', 'pending', 100, 100);
+    `);
+    legacyDb.close();
+
+    const daemon = new PlexusDaemon({
+      paths,
+      port: 0,
+      enableLock: false,
+    });
+    cleanups.push(() => daemon.stop());
+    daemon.harnesses.upsert({
+      id: "dsh",
+      displayName: "DSH",
+      command: "dsh",
+      args: ["acp"],
+      enabled: true,
+      defaultForExternalModels: true,
+      permissionPolicy: "full-auto",
+      advertiseFsWrite: false,
+      modelInjection: { mode: "openai-env" },
+    });
+    const dshAdapter = createScriptedAdapter({
+      harnessId: "dsh",
+      tier: "L1",
+      ownedPrefixes: ["stepfun"],
+      onTurn: async () => ({ status: "completed", text: '{"summary":"stage0 done"}' }),
+    });
+    daemon.providers.upsert({
+      id: "stepfun",
+      displayName: "StepFun",
+      protocol: "openai",
+      baseUrl: "http://127.0.0.1:9/v1",
+      defaultModel: "step-5",
+      models: [{ id: "step-5", enabled: true, vision: false }],
+      vision: false,
+    });
+    const wf = new WorkflowRunService(daemon);
+    wf.registerRoutes(daemon);
+    const conn = await daemon.start();
+    daemon.registerAdapter(dshAdapter, "dsh");
+
+    // Verify migrated DB kept the legacy interaction AND now accepts meta_json columns.
+    expect(daemon.interactions.get("int_legacy_1")?.title).toBe("Legacy Q");
+
+    const busEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsub = daemon.bus.subscribe((env) => {
+      busEvents.push({ type: env.type, payload: env.payload });
+    });
+    cleanups.push(unsub);
+
+    const holeScript = `
+      phase("探索分析");
+      const w = agent("analyst");
+      const prep = await w.ask<{ summary: string }>("分析阶段零成果");
+      const picked = await hole<{ choice: string }>("确认立项选题", "INTERNAL_PATH_DO_NOT_SHOW: " + prep.summary);
+      return picked;
+    `;
+    const prep = await wf.prepare({
+      scriptText: holeScript,
+      cwd: repo,
+      name: "项目立项工作流",
+      subagentModel: "dsh:stepfun/step-5",
+    });
+    expect(prep.ok).toBe(true);
+    const holeSiteId = prep.compiled.boundedGraph?.holes?.[0]?.siteId;
+    expect(holeSiteId).toBeTruthy();
+
+    const run = await wf.launch({
+      runId: "dwfrun_hole_lifecycle_1",
+      cwd: repo,
+      name: "项目立项工作流",
+      parentSessionId: "conv_parent_main_1",
+      confirmed: true,
+      subagentModel: "dsh:stepfun/step-5",
+      enableCheckpoints: false,
+      scriptText: holeScript,
+    });
+
+    // Wait until workflow reaches the hole.
+    const holeDeadline = Date.now() + 6_000;
+    while (Date.now() < holeDeadline) {
+      const openHoleInts = daemon.interactions.list({
+        sourceKind: "workflow_hole",
+        statuses: ["pending", "escalated"],
+      });
+      if (openHoleInts.length > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    // Check started notification carried rich name/meta AND hole-reached carried top-level siteId + awaiting_agent row.
+    const startedNotif = busEvents.find(
+      (e) => e.type === "workflow.notification" && e.payload.kind === "started",
+    );
+    expect(startedNotif?.payload.name).toBe("项目立项工作流");
+    const holeBus = busEvents.find((e) => e.type === "workflow.hole-reached");
+    expect(holeBus?.payload.siteId).toBe(holeSiteId);
+    expect((holeBus?.payload.event as { instance?: { siteId?: string } })?.instance?.siteId).toBe(
+      holeSiteId,
+    );
+
+    const initialInt = daemon.interactions.list({ sourceKind: "workflow_hole", statuses: ["pending"] })[0];
+    expect(initialInt).toBeDefined();
+    expect(initialInt?.briefState).toBe("awaiting_agent");
+    expect(initialInt?.summaryLabel).toBe("项目立项工作流");
+    expect(initialInt?.parentSessionId).toBe("conv_parent_main_1");
+    expect(initialInt?.prompt).not.toContain("INTERNAL_PATH_DO_NOT_SHOW");
+
+    // 2. Main agent pushes human-first decision brief via POST /api/interactions/decision.
+    const decisionRes = await fetch(`${conn.url}/api/interactions/decision`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        runId: run.runId,
+        holeSiteId,
+        title: "请选择核心研究方向",
+        prompt: "## 探索完成\n\n- 样本完整性良好\n- 推荐 **方案 A**",
+        options: [
+          { value: "plan_a", label: "推荐：采用方案 A", optionId: "opt_a" },
+          { value: "plan_b", label: "改用方案 B", optionId: "opt_b" },
+        ],
+      }),
+    });
+    expect(decisionRes.status).toBe(201);
+    const decisionJson = (await decisionRes.json()) as { interaction: { interactionId: string; briefState: string; summaryLabel?: string } };
+    expect(decisionJson.interaction.interactionId).toBe(initialInt!.interactionId);
+    expect(decisionJson.interaction.briefState).toBe("ready");
+    expect(decisionJson.interaction.summaryLabel).toBe("项目立项工作流");
+
+    // 3. Human clicks Nudge before deciding -> re-emits workflow.hole-reached cleanly.
+    const beforeNudgeCount = busEvents.filter((e) => e.type === "workflow.hole-reached").length;
+    const nudgeRes = await fetch(
+      `${conn.url}/api/workflows/${encodeURIComponent(run.runId)}/holes/${encodeURIComponent(holeSiteId!)}/nudge`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+        body: "{}",
+      },
+    );
+    expect(nudgeRes.status).toBe(200);
+    expect(busEvents.filter((e) => e.type === "workflow.hole-reached").length).toBe(
+      beforeNudgeCount + 1,
+    );
+
+    // Boot reconciliation preserves ready brief while keeping open workflow_hole active.
+    const wfReconciled = new WorkflowRunService(daemon);
+    (wfReconciled as unknown as { reconcileOpenHoleInteractions(): void }).reconcileOpenHoleInteractions();
+    expect(daemon.interactions.get(initialInt!.interactionId)?.briefState).toBe("ready");
+
+    // 3b. Renaming run updates projection metadata, emits workflow.metadata_updated, and updates open workflow_hole summaryLabel.
+    const renameRes = await fetch(
+      `${conn.url}/api/workflows/${encodeURIComponent(run.runId)}/metadata`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "重命名同步测试" }),
+      },
+    );
+    expect(renameRes.status).toBe(200);
+    expect(daemon.interactions.get(initialInt!.interactionId)?.summaryLabel).toBe(
+      "重命名同步测试",
+    );
+    const metaUpdatedEvt = busEvents.filter((e) => e.type === "workflow.metadata_updated").at(-1);
+    const metaPayload = metaUpdatedEvt?.payload.meta as { title?: string; name?: string } | undefined;
+    expect(metaPayload?.title).toBe("重命名同步测试");
+    expect(metaPayload?.name).toBe("重命名同步测试");
+
+    // 4. Human responds via POST /api/interactions/:id/respond -> publishes workflow.hole_decision ONCE (no human_responded duplicate).
+    const beforeHoleDecisions = busEvents.filter((e) => e.type === "workflow.hole_decision").length;
+    const beforeHumanResp = busEvents.filter((e) => e.type === "interaction.human_responded").length;
+    const respondRes = await fetch(
+      `${conn.url}/api/interactions/${encodeURIComponent(initialInt!.interactionId)}/respond`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: {
+            outcome: "selected",
+            value: "plan_a",
+            optionId: "opt_a",
+            reason: "直接进入主队列分析",
+            text: "直接进入主队列分析",
+          },
+        }),
+      },
+    );
+    expect(respondRes.status).toBe(200);
+    const afterHoleDecisions = busEvents.filter((e) => e.type === "workflow.hole_decision");
+    expect(afterHoleDecisions).toHaveLength(beforeHoleDecisions + 1);
+    expect(String(afterHoleDecisions.at(-1)?.payload.decision)).toContain("推荐：采用方案 A (plan_a)");
+    expect(String(afterHoleDecisions.at(-1)?.payload.decision)).toContain("补充说明：直接进入主队列分析");
+    expect(busEvents.filter((e) => e.type === "interaction.human_responded")).toHaveLength(
+      beforeHumanResp,
+    );
+
+    // 5. Re-push updated brief and test Developer Options /decision route + fillHole auto-resolve.
+    const secondBriefRes = await fetch(`${conn.url}/api/interactions/decision`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        runId: run.runId,
+        holeSiteId,
+        title: "二次确认方案",
+        prompt: "请再次确认。",
+      }),
+    });
+    expect(secondBriefRes.status).toBe(201);
+    expect(daemon.interactions.get(initialInt!.interactionId)?.status).toBe("pending");
+
+    const directDecisionRes = await fetch(
+      `${conn.url}/api/workflows/${encodeURIComponent(run.runId)}/holes/${encodeURIComponent(holeSiteId!)}/decision`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ decision: "Developer Options approve" }),
+      },
+    );
+    expect(directDecisionRes.status).toBe(200);
+    expect(daemon.interactions.get(initialInt!.interactionId)?.status).toBe("answered");
+
+    // Reopen briefly then verify fillHole auto-resolves without emitting workflow.hole_decision.
+    await fetch(`${conn.url}/api/interactions/decision`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        runId: run.runId,
+        holeSiteId,
+        title: "填补前检查",
+        prompt: "即将填入代码块",
+      }),
+    });
+    const holeDecisionsBeforeFill = busEvents.filter((e) => e.type === "workflow.hole_decision").length;
+    const fillRes = wf.fillHole(run.runId, holeSiteId!, 'return { choice: "plan_a" };', "main-agent");
+    expect(fillRes.ok).toBe(true);
+    const filledInt = daemon.interactions.get(initialInt!.interactionId);
+    expect(filledInt?.status).toBe("answered");
+    expect(filledInt?.responderId).toBe("agent");
+    expect(busEvents.filter((e) => e.type === "workflow.hole_decision")).toHaveLength(
+      holeDecisionsBeforeFill,
+    );
+
+    const finalSettled = await run.settled;
+    expect(finalSettled.status).toBe("completed");
+
+    // 6. Standalone request_decision (no holeSiteId) emits interaction.human_responded upon human answer.
+    const standaloneRes = await fetch(`${conn.url}/api/interactions/decision`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        parentSessionId: "conv_parent_main_1",
+        title: "投稿期刊确认",
+        prompt: "是否优先投递 Ageing Research Reviews？",
+        options: [{ value: "yes", label: "确认投递", optionId: "opt_yes" }],
+      }),
+    });
+    expect(standaloneRes.status).toBe(201);
+    const standaloneJson = (await standaloneRes.json()) as { interaction: { interactionId: string } };
+    const humanRespCountBefore = busEvents.filter((e) => e.type === "interaction.human_responded").length;
+    const standaloneReply = await fetch(
+      `${conn.url}/api/interactions/${encodeURIComponent(standaloneJson.interaction.interactionId)}/respond`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${conn.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: { outcome: "selected", value: "yes", optionId: "opt_yes" },
+        }),
+      },
+    );
+    expect(standaloneReply.status).toBe(200);
+    expect(busEvents.filter((e) => e.type === "interaction.human_responded")).toHaveLength(
+      humanRespCountBefore + 1,
+    );
   });
 });

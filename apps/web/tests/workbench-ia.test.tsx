@@ -34,9 +34,9 @@ const mockGraph: CreateWorkflowCausalityGraph = {
 
 const mockMeta: Record<string, WorkflowMetaItem> = {
   dwfrun_ia_alpha: {
-    name: "多模态数据调研流水线",
-    cwd: "C:/Projects/sample-workspace",
-    groupName: "研究项目",
+    name: "架构重构工作流",
+    cwd: "C:/Projects/demo-app",
+    groupName: "核心研发",
     sortOrder: 0,
     createdAt: Date.now() - 120_000,
     updatedAt: Date.now() - 30_000,
@@ -46,11 +46,11 @@ const mockMeta: Record<string, WorkflowMetaItem> = {
 
 const mockTemplates: SavedWorkflowHubItem[] = [
   {
-    id: "tpl-sample-pipeline",
-    name: "标准调研工作流模板",
-    description: "End-to-end clinical analysis",
+    id: "tpl-demo",
+    name: "标准评审模板",
+    description: "End-to-end engineering pipeline",
     source: "project",
-    filePath: "C:/Projects/sample-workspace/.plexus/workflows/pipeline.dwf.ts",
+    filePath: "C:/Projects/demo-app/.plexus/workflows/demo.dwf.ts",
     defaultConcurrency: 4,
   },
 ];
@@ -96,22 +96,22 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
     expect(overviewHtml).toContain("总览列表");
     expect(overviewHtml).toContain("运行画布");
     expect(overviewHtml).toContain("模板库");
-    expect(overviewHtml).toContain("多模态数据调研流水线");
-    expect(overviewHtml).toContain("Projects/sample-workspace");
-    expect(overviewHtml).not.toContain("标准调研工作流模板");
+    expect(overviewHtml).toContain("架构重构工作流");
+    expect(overviewHtml).toContain("Projects/demo-app");
+    expect(overviewHtml).not.toContain("标准评审模板");
 
     const canvasHtml = renderToString(
       React.createElement(WorkflowWorkbenchView, { ...commonProps, subView: "canvas" }),
     );
     expect(canvasHtml).toContain("workflow-canvas-view");
     expect(canvasHtml).toContain("存为模板");
-    expect(canvasHtml).not.toContain("标准调研工作流模板");
+    expect(canvasHtml).not.toContain("标准评审模板");
 
     const templatesHtml = renderToString(
       React.createElement(WorkflowWorkbenchView, { ...commonProps, subView: "templates" }),
     );
     expect(templatesHtml).toContain("workflow-templates-view");
-    expect(templatesHtml).toContain("标准调研工作流模板");
+    expect(templatesHtml).toContain("标准评审模板");
   });
 
   it("renders workflow controls & groups ONLY on the workflow tab and hides workflow runs on all non-workflow tabs", () => {
@@ -181,8 +181,8 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
     );
     expect(wfSidebarHtml).toContain("sidebar-project-filter");
     expect(wfSidebarHtml).toContain("sidebar-workflow-search");
-    expect(wfSidebarHtml).toContain("研究项目");
-    expect(wfSidebarHtml).toContain("多模态数据调研流水线");
+    expect(wfSidebarHtml).toContain("核心研发");
+    expect(wfSidebarHtml).toContain("架构重构工作流");
     expect(wfSidebarHtml).not.toContain('draggable="true"');
     expect(wfSidebarHtml).toContain('data-sortable-scope="sidebar-workflow-runs"');
     expect(wfSidebarHtml).toContain("data-sortable-id=");
@@ -205,7 +205,7 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
         React.createElement(WorkbenchSidebar, { ...baseSidebarProps, activeTab: nonWfTab }),
       );
       expect(html).not.toContain("sidebar-workflow-context");
-      expect(html).not.toContain("多模态数据调研流水线");
+      expect(html).not.toContain("架构重构工作流");
     }
 
     const kanbanSidebarHtml = renderToString(
@@ -231,8 +231,10 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
     expect(appSessionsHtml).not.toContain("sc-session-rail");
     expect(appSessionsHtml).toContain("拖拽调整宽度，双击恢复默认");
 
-    // 20%-80% manual pane resize bounds across container widths
+    // 20%-80% manual pane resize bounds across container widths & spacious default right pane
     const bounds = computePaneBounds(1400);
+    expect(bounds.defaultRight).toBeGreaterThanOrEqual(480);
+    expect(bounds.expandedRight).toBeGreaterThanOrEqual(660);
     expect(bounds.minSidebar).toBeLessThanOrEqual(1400 * 0.2);
     expect(bounds.maxSidebar).toBeGreaterThanOrEqual(1400 * 0.8);
     expect(bounds.minRight).toBeLessThanOrEqual(1400 * 0.2);
@@ -247,9 +249,10 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
     expect(draggedRight.rightPaneWidth).toBe(1120);
     expect(draggedRight.sidebarWidth).toBeLessThan(256);
 
-    // Topbar restores recessed glowing green "已连接" pill that pulses when runs are active
+    // Topbar restores exact v0.1.0 recessed green "已连接" pill (no invented plexus-connection-pill wrapper)
     expect(appSessionsHtml).toContain('data-testid="topbar-connection-pill"');
-    expect(appSessionsHtml).toContain("plexus-telemetry-pill plexus-connection-pill");
+    expect(appSessionsHtml).toContain('class="plexus-telemetry-pill"');
+    expect(appSessionsHtml).not.toContain("plexus-connection-pill");
 
     const connectedActiveHtml = renderToString(
       React.createElement(TopbarConnectionPill, {
@@ -260,10 +263,11 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
       }),
     );
     expect(connectedActiveHtml).toContain(
-      "plexus-telemetry-pill plexus-connection-pill is-connected is-working",
+      'class="plexus-telemetry-pill" data-connected="true" data-working="true"',
     );
+    expect(connectedActiveHtml).not.toContain("plexus-connection-pill");
     expect(connectedActiveHtml).toContain(
-      'class="plexus-status-dot" data-connected="true" data-running="true"',
+      'class="plexus-status-dot" data-running="true" style="background-color:var(--plexus-green)"',
     );
     expect(connectedActiveHtml).toContain("plexus-shimmer-text");
     expect(connectedActiveHtml).toContain("已连接");
@@ -277,10 +281,10 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
       }),
     );
     expect(connectedIdleHtml).toContain(
-      'class="plexus-telemetry-pill plexus-connection-pill is-connected"',
+      'class="plexus-telemetry-pill" data-connected="true" data-working="false"',
     );
     expect(connectedIdleHtml).toContain(
-      'class="plexus-status-dot" data-connected="true" data-running="false"',
+      'class="plexus-status-dot" data-running="false" style="background-color:var(--plexus-green)"',
     );
     expect(connectedIdleHtml).not.toContain("plexus-shimmer-text");
   });

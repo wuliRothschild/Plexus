@@ -166,33 +166,42 @@ impl ManagedDaemon {
     /// via `POST /api/shutdown`, falling back to verified daemon-process termination if needed.
     pub fn shutdown_all(&self, home: &Path) {
         let lock_info = read_lock_and_token(home);
-        if let Some(ref info) = lock_info {
-            let _ = http_post_shutdown(&info.host, info.port, &info.token, false);
-        }
-
         let managed_pid = {
             let guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
             guard.as_ref().map(|c| c.id())
         };
         let target_pid = lock_info.as_ref().and_then(|l| l.pid).or(managed_pid);
 
+        if lock_info.is_none() && managed_pid.is_none() {
+            return;
+        }
+
+        let shutdown_accepted = lock_info
+            .as_ref()
+            .and_then(|info| http_post_shutdown(&info.host, info.port, &info.token, false))
+            .is_some_and(|status| (200..300).contains(&status));
+
         if let Some(pid) = target_pid {
-            let deadline = Instant::now() + Duration::from_millis(5500);
-            while Instant::now() < deadline {
-                let child_done = {
-                    let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
-                    match guard.as_mut() {
-                        Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-                        None => true,
-                    }
+            if shutdown_accepted || is_process_alive(pid) {
+                let wait_budget = if shutdown_accepted {
+                    Duration::from_millis(3000)
+                } else {
+                    Duration::from_millis(400)
                 };
-                let healthy = lock_info
-                    .as_ref()
-                    .is_some_and(|l| probe_daemon_health(&l.host, l.port, &l.token));
-                if child_done && !healthy && !is_process_alive(pid) {
-                    break;
+                let deadline = Instant::now() + wait_budget;
+                while Instant::now() < deadline {
+                    let child_done = {
+                        let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+                        match guard.as_mut() {
+                            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+                            None => true,
+                        }
+                    };
+                    if child_done && !is_process_alive(pid) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
                 }
-                std::thread::sleep(Duration::from_millis(80));
             }
         }
 
@@ -205,7 +214,7 @@ impl ManagedDaemon {
                     force_kill_process_tree(pid);
                     let wait_dead = Instant::now() + Duration::from_millis(1200);
                     while Instant::now() < wait_dead && is_process_alive(pid) {
-                        std::thread::sleep(Duration::from_millis(50));
+                        std::thread::sleep(Duration::from_millis(40));
                     }
                 }
                 if !is_process_alive(pid) {
@@ -420,25 +429,38 @@ pub fn read_healthy_daemon(home: &Path) -> Option<DaemonConnectionInfo> {
 }
 
 fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("tasklist");
-        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
-        let Ok(out) = cmd.output() else {
-            return false;
-        };
-        let txt = String::from_utf8_lossy(&out.stdout);
-        let needle = format!("\"{pid}\"");
-        txt.lines().any(|line| {
-            line.split(',')
-                .nth(1)
-                .map(str::trim)
-                == Some(needle.as_str())
-        })
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(
+                process: *mut std::ffi::c_void,
+                exit_code: *mut u32,
+            ) -> i32;
+            fn CloseHandle(object: *mut std::ffi::c_void) -> i32;
+        }
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            let _ = CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
     }
     #[cfg(not(windows))]
     {
@@ -750,5 +772,26 @@ mod tests {
         assert!(!temp_home.join("daemon.lock.json").exists());
 
         let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn native_pid_probe_and_empty_shutdown_are_instant() {
+        assert!(is_process_alive(std::process::id()));
+        assert!(!is_process_alive(0));
+        assert!(!is_process_alive(u32::MAX));
+
+        let empty_home = std::env::temp_dir().join(format!(
+            "plexus-empty-shutdown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&empty_home);
+        let manager = ManagedDaemon::new();
+        let started = Instant::now();
+        manager.shutdown_all(&empty_home);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "empty shutdown_all should return immediately"
+        );
+        let _ = std::fs::remove_dir_all(&empty_home);
     }
 }

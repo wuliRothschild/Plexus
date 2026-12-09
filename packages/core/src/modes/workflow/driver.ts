@@ -567,6 +567,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         runId: this.opts.runId,
         ...(this.opts.runName ? { runName: this.opts.runName } : {}),
         ...(this.opts.parentSessionId ? { parentSessionId: this.opts.parentSessionId } : {}),
+        ...(event.type === "hole-reached" ? { siteId: event.instance.siteId } : {}),
         event,
       },
     });

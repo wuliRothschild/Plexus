@@ -302,11 +302,11 @@ describe("Phase 3 Workflow: within() pools, rich ask choices, dynamic ContextHan
       targetContextWindow: 65_536,
       targetMaxOutputTokens: 16_384,
       budgetRatio: 0.25,
-      goal: "骨科临床回顾性研究数据分析".repeat(4_000),
+      goal: "多模块重构与回归验证分析".repeat(4_000),
       summary: "基线统计表格已完成".repeat(4_000),
       recentMessages: Array.from({ length: 40 }, (_, i) => ({
         role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
-        text: `第${i}轮讨论内容：骨密度T值与术后愈合时间相关性`.repeat(30),
+        text: `第${i}轮讨论内容：接口延迟与吞吐量相关性分析`.repeat(30),
       })),
     });
     expect(tightHandoff.maxTokens).toBe(12_288);

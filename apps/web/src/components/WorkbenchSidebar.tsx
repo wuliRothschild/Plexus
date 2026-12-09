@@ -14,8 +14,10 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  ContextMenu,
   HoverPreviewCard,
   getActivePlexusDrag,
+  getEffectiveWorkflowStatus,
   getMessages,
   getWorkflowRunControlFlags,
   reorderById,
@@ -26,6 +28,7 @@ import {
   type HoverPreviewCardProps,
   type WorkflowMetaItem,
 } from "@plexus/ui";
+import { InlineRenameInput, buildWorkflowCardMenuItems } from "./workflow-card-menu.js";
 import {
   enrichAndFilterWorkflows,
   formatRelativeTimestamp,
@@ -75,6 +78,9 @@ export interface WorkbenchSidebarProps {
   onDeleteRun: (runId: string) => void;
   onReorderRuns: (orderedRunIds: string[]) => void;
   onAssignGroup: (runId: string, groupName: string | null) => void;
+  onRenameRun?: (runId: string, title: string) => void;
+  onSaveRunAsTemplate?: (runId: string) => void;
+  onCopyRunId?: (runId: string) => void;
 }
 
 type PreviewPayload = Omit<HoverPreviewCardProps, "visible">;
@@ -153,6 +159,9 @@ export function WorkbenchSidebar({
   onDeleteRun,
   onReorderRuns,
   onAssignGroup,
+  onRenameRun,
+  onSaveRunAsTemplate,
+  onCopyRunId,
 }: WorkbenchSidebarProps) {
   const locale = usePlexusStore((s) => s.locale);
   const msg = getMessages(locale);
@@ -160,6 +169,9 @@ export function WorkbenchSidebar({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [editingGroupRunId, setEditingGroupRunId] = useState<string | null>(null);
   const [groupDraft, setGroupDraft] = useState("");
+  const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [contextMenu, setContextMenu] = useState<{ runId: string; x: number; y: number } | null>(null);
   const { preview, schedulePreview, hidePreview } = useDelayedHoverPreview();
 
   const getBoardId = useCallback((b: KanbanBoard) => b.id, []);
@@ -207,7 +219,7 @@ export function WorkbenchSidebar({
     scope: WF_DRAG_SCOPE,
     ids: allRunIds,
     axis: "vertical",
-    disabled: editingGroupRunId !== null,
+    disabled: editingGroupRunId !== null || renamingRunId !== null,
     onDropItem: ({ sourceId, targetId, targetGroup, edge }) => {
       const sourceItem = grouped.allItems.find((r) => r.runId === sourceId);
       const targetBucket = targetGroup
@@ -362,6 +374,8 @@ export function WorkbenchSidebar({
                           const busy = busyRunActions[item.runId];
                           const confirmingDelete = confirmDeleteSidebarRunId === item.runId;
                           const editingGroup = editingGroupRunId === item.runId;
+                          const effectiveStatus = getEffectiveWorkflowStatus(item.run);
+                          const isRenaming = renamingRunId === item.runId;
                           const runItemProps = workflowSortable.getItemProps(item.runId, bucket.key);
 
                           return (
@@ -372,7 +386,15 @@ export function WorkbenchSidebar({
                               className="plexus-run-item plexus-sortable-item"
                               aria-current={isCurrent ? "true" : undefined}
                               {...runItemProps}
-                              onClick={() => onSelectRun(item.runId)}
+                              onClick={() => {
+                                if (!isRenaming) onSelectRun(item.runId);
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                hidePreview();
+                                setContextMenu({ runId: item.runId, x: e.clientX, y: e.clientY });
+                              }}
                               onKeyDown={(e) => {
                                 runItemProps.onKeyDown(e);
                                 if (e.defaultPrevented) return;
@@ -384,11 +406,12 @@ export function WorkbenchSidebar({
                                 }
                               }}
                               onMouseEnter={(e) => {
+                                if (isRenaming) return;
                                 const el = e.currentTarget;
                                 schedulePreview(el, () => ({
                                   title: item.title,
-                                  badge: msg.workflow.statusLabel[item.run.status],
-                                  badgeStatus: item.run.status,
+                                  badge: msg.workflow.statusLabel[effectiveStatus],
+                                  badgeStatus: effectiveStatus,
                                   subtitle: item.cwd || item.runId,
                                   rows: [
                                     {
@@ -404,17 +427,14 @@ export function WorkbenchSidebar({
                                       value: `${item.run.actors.length}`,
                                     },
                                     {
-                                      label: locale === "zh-CN" ? "更新" : "Updated",
+                                      label: msg.app.updatedLabel,
                                       value: formatRelativeTimestamp(
                                         item.updatedAt || item.createdAt,
                                         msg,
                                       ),
                                     },
                                   ],
-                                  footer:
-                                    locale === "zh-CN"
-                                      ? "拖拽可调整顺序或拖至分组标题归组"
-                                      : "Drag to reorder or drop onto a group header",
+                                  footer: msg.app.dragReorderHint,
                                 }));
                               }}
                               onMouseLeave={hidePreview}
@@ -428,16 +448,33 @@ export function WorkbenchSidebar({
                                   />
                                   <span
                                     className="plexus-status-dot"
-                                    data-status={item.run.status}
-                                    data-running={item.run.status === "running" ? "true" : "false"}
+                                    data-status={effectiveStatus}
+                                    data-running={effectiveStatus === "running" ? "true" : "false"}
                                     aria-hidden="true"
                                   />
-                                  <span
-                                    className="plexus-row-title-ellipsis"
-                                    style={{ fontSize: 12.2, fontWeight: 500 }}
-                                  >
-                                    {item.title}
-                                  </span>
+                                  {isRenaming ? (
+                                    <InlineRenameInput
+                                      value={renameDraft}
+                                      placeholder={msg.app.renamePlaceholder}
+                                      ariaLabel={msg.app.rename}
+                                      onChange={setRenameDraft}
+                                      onCommit={() => {
+                                        const trimmed = renameDraft.trim();
+                                        setRenamingRunId(null);
+                                        if (trimmed && trimmed !== item.title) {
+                                          onRenameRun?.(item.runId, trimmed);
+                                        }
+                                      }}
+                                      onCancel={() => setRenamingRunId(null)}
+                                    />
+                                  ) : (
+                                    <span
+                                      className="plexus-row-title-ellipsis"
+                                      style={{ fontSize: 12.2, fontWeight: 500 }}
+                                    >
+                                      {item.title}
+                                    </span>
+                                  )}
                                 </span>
                                 <span
                                   className="plexus-mono-muted"
@@ -474,7 +511,9 @@ export function WorkbenchSidebar({
                                           onDeleteRun(item.runId);
                                         }}
                                       >
-                                        {msg.workflow.confirmDeleteBtn}
+                                        {controls.canPause
+                                          ? msg.workflow.stopAndDeleteBtn
+                                          : msg.workflow.confirmDeleteBtn}
                                       </button>
                                       <button
                                         type="button"
@@ -569,7 +608,7 @@ export function WorkbenchSidebar({
                                 </form>
                               ) : null}
 
-                              {item.run.status === "running" ? (
+                              {effectiveStatus === "running" ? (
                                 <span className="plexus-run-shimmer" aria-hidden="true" />
                               ) : null}
                             </div>
@@ -674,6 +713,44 @@ export function WorkbenchSidebar({
       </div>
 
       {preview ? <HoverPreviewCard visible {...preview} /> : null}
+      {contextMenu ? (() => {
+        const target = grouped.allItems.find((r) => r.runId === contextMenu.runId);
+        if (!target) return null;
+        return (
+          <ContextMenu
+            open
+            x={contextMenu.x}
+            y={contextMenu.y}
+            ariaLabel={target.title}
+            onClose={() => setContextMenu(null)}
+            items={buildWorkflowCardMenuItems({
+              run: target.run,
+              msg,
+              busy: busyRunActions[target.runId],
+              onOpenCanvas: () => onSelectRun(target.runId),
+              onStartRename: onRenameRun
+                ? () => {
+                    setEditingGroupRunId(null);
+                    setRenamingRunId(target.runId);
+                    setRenameDraft(target.meta.name ?? target.title);
+                  }
+                : undefined,
+              onStartGroup: () => {
+                setRenamingRunId(null);
+                setEditingGroupRunId(target.runId);
+                setGroupDraft(target.groupName ?? "");
+              },
+              onStop: () => onStopRun(target.runId),
+              onResume: () => onResumeRun(target.runId),
+              onSaveAsTemplate: onSaveRunAsTemplate
+                ? () => onSaveRunAsTemplate(target.runId)
+                : undefined,
+              onCopyId: onCopyRunId ? () => onCopyRunId(target.runId) : undefined,
+              onRequestDelete: () => onRequestDeleteRun(target.runId),
+            })}
+          />
+        );
+      })() : null}
     </aside>
   );
 }
@@ -809,22 +886,19 @@ function SidebarSessionsSection({
                 rows: [
                   { label: "Harness", value: sess.harnessId },
                   {
-                    label: locale === "zh-CN" ? "模型" : "Model",
+                    label: msg.app.modelLabel,
                     value: `${sess.modelTarget.providerId}/${sess.modelTarget.modelId}`,
                   },
                   {
-                    label: locale === "zh-CN" ? "会话 ID" : "Session",
+                    label: msg.app.sessionIdLabel,
                     value: sess.sessionId.slice(0, 18),
                   },
                   {
-                    label: locale === "zh-CN" ? "更新" : "Updated",
+                    label: msg.app.updatedLabel,
                     value: formatRelativeTimestamp(sess.updatedAt, msg),
                   },
                 ],
-                footer:
-                  locale === "zh-CN"
-                    ? "拖拽调整会话排序 · Alt+↑/↓ 键盘排序"
-                    : "Drag to reorder · Alt+Up/Down for keyboard",
+                footer: msg.sessions.reorderHint,
               }));
             }}
             onMouseLeave={hidePreview}

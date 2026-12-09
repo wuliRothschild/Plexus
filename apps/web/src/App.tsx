@@ -29,6 +29,7 @@ import {
   Square,
 } from "lucide-react";
 import {
+  GlobalOverlayScrollbars,
   KanbanBoardView,
   ModelSwitchModal,
   NeedsYouView,
@@ -38,6 +39,7 @@ import {
   SessionInspectorView,
   SettingsView,
   TeamworkView,
+  ViewportWidthResizeProvider,
   WorkflowConfirmModal,
   WorkflowRunSidePane,
   getMessages,
@@ -46,6 +48,7 @@ import {
   type HostMcpImportPreview,
   type PendingConfirmWorkflow,
   type SavedWorkflowHubItem,
+  type ViewportWidthResizeContextValue,
   type WorkflowMetaItem,
   type WorkflowRunSettingsUpdate,
 } from "@plexus/ui";
@@ -81,7 +84,7 @@ const DEFAULT_LAYOUT: LayoutState = {
   sidebarOpen: true,
   rightPaneOpen: true,
   sidebarWidth: 256,
-  rightPaneWidth: 420,
+  rightPaneWidth: 560,
   rightPaneExpanded: false,
 };
 
@@ -232,15 +235,15 @@ export function TopbarConnectionPill({
 }) {
   return (
     <span
-      className={`plexus-telemetry-pill plexus-connection-pill${connected ? " is-connected" : " is-connecting"}${working ? " is-working" : ""}`}
+      className="plexus-telemetry-pill"
       data-connected={connected ? "true" : "false"}
       data-working={working ? "true" : "false"}
       data-testid="topbar-connection-pill"
     >
       <span
         className="plexus-status-dot"
-        data-connected={connected ? "true" : "false"}
         data-running={working || !connected ? "true" : "false"}
+        style={{ backgroundColor: connected ? "var(--plexus-green)" : "var(--plexus-accent)" }}
       />
       <span className={working ? "plexus-shimmer-text" : undefined}>
         {connected ? connectedLabel : connectingLabel}
@@ -312,6 +315,59 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   }, []);
 
   const paneBounds = useMemo(() => computePaneBounds(workspaceWidth), [workspaceWidth]);
+
+  const activeRightWidth = Math.min(
+    paneBounds.maxRight,
+    Math.max(
+      paneBounds.minRight,
+      layout.rightPaneExpanded
+        ? Math.max(layout.rightPaneWidth, paneBounds.expandedRight)
+        : layout.rightPaneWidth,
+    ),
+  );
+  const latestPaneParamsRef = useRef({
+    activeRightWidth,
+    sidebarWidth: layout.sidebarWidth,
+    sidebarOpen: layout.sidebarOpen,
+    workspaceWidth,
+    defaultRight: paneBounds.defaultRight,
+  });
+  latestPaneParamsRef.current = {
+    activeRightWidth,
+    sidebarWidth: layout.sidebarWidth,
+    sidebarOpen: layout.sidebarOpen,
+    workspaceWidth,
+    defaultRight: paneBounds.defaultRight,
+  };
+  const viewportWidthResize = useMemo<ViewportWidthResizeContextValue>(
+    () => ({
+      horizontalSign: -1,
+      beginWidthResize: () => {
+        const baseRight = latestPaneParamsRef.current.activeRightWidth;
+        return (widthDeltaPx: number) => {
+          const cur = latestPaneParamsRef.current;
+          const resized = resizeRightPaneWidth(
+            baseRight + widthDeltaPx,
+            cur.sidebarWidth,
+            cur.sidebarOpen,
+            cur.workspaceWidth,
+          );
+          updateLayout({
+            sidebarWidth: resized.sidebarWidth,
+            rightPaneWidth: resized.rightPaneWidth,
+            rightPaneExpanded: false,
+          });
+        };
+      },
+      resetWidth: () => {
+        updateLayout({
+          rightPaneWidth: latestPaneParamsRef.current.defaultRight,
+          rightPaneExpanded: false,
+        });
+      },
+    }),
+    [updateLayout],
+  );
 
   const [appearance, setAppearance] = useState<AppearanceSettings>(() => readInitialAppearance());
   const handleChangeAppearance = useCallback((next: AppearanceSettings) => {
@@ -696,6 +752,30 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     });
   };
 
+  const handleRenameRun = async (runId: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    const prevName = usePlexusStore.getState().workflowMeta[runId]?.name;
+    usePlexusStore.getState().setWorkflowMeta(runId, { name: trimmed });
+    try {
+      await client.updateWorkflowMetadata(runId, { title: trimmed });
+    } catch (err) {
+      usePlexusStore.getState().setWorkflowMeta(runId, { name: prevName });
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyRunId = async (runId: string) => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(runId);
+      }
+      setStatusNote(msg.app.runIdCopied);
+    } catch {
+      setStatusNote(runId);
+    }
+  };
+
   const handlePrepare = async (input: { scriptText?: string; savedWorkflowId?: string; name?: string; maxConcurrency?: number }) => {
     try {
       const res = await client.prepareWorkflow({
@@ -757,6 +837,15 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         store.selectedProjectCwd ?? undefined,
       );
       usePlexusStore.getState().setSavedWorkflows(res.workflows);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleNudgeHole = async (runId: string, holeSiteId: string) => {
+    try {
+      await client.nudgeWorkflowHole(runId, holeSiteId);
+      setStatusNote(msg.workflow.holeNudgeSent);
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err));
     }
@@ -856,7 +945,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
           <span className="plexus-topbar-breadcrumb" data-tauri-drag-region="">
             {currentTabLabel}
             {activeTab === "workflow" && activeRunId
-              ? ` / ${activeMeta?.name ?? msg.workflow.defaultTitle}`
+              ? ` / ${activeMeta?.name?.trim() || msg.workflow.defaultTitle}`
               : ""}
           </span>
         </div>
@@ -1010,6 +1099,9 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               onDeleteRun={(runId) => void handleDeleteRun(runId)}
               onReorderRuns={(orderedIds) => void handleReorderRuns(orderedIds)}
               onAssignGroup={(runId, g) => void handleAssignGroup(runId, g)}
+              onRenameRun={(runId, title) => void handleRenameRun(runId, title)}
+              onSaveRunAsTemplate={(runId) => void handleOpenSaveRunAsTemplate(runId)}
+              onCopyRunId={(runId) => void handleCopyRunId(runId)}
             />
             <ResizableSplitter
               ariaLabel="Resize sidebar"
@@ -1070,7 +1162,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     <Inbox size={13} style={{ color: "var(--plexus-accent)", flexShrink: 0 }} />
                     <span className="plexus-station-title" style={{ fontSize: 12.5 }}>
                       {msg.inbox.newApprovalNotice}:{" "}
-                      <strong>{latestPendingApproval.name ?? msg.workflow.defaultTitle}</strong>
+                      <strong>{latestPendingApproval.name?.trim() || msg.workflow.defaultTitle}</strong>
                       {store.pendingApprovals.length > 1
                         ? ` (+${store.pendingApprovals.length - 1})`
                         : ""}
@@ -1132,6 +1224,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   onDeleteRun={(runId) => void handleDeleteRun(runId)}
                   onReorderRuns={(orderedIds) => void handleReorderRuns(orderedIds)}
                   onAssignGroup={(runId, g) => void handleAssignGroup(runId, g)}
+                  onRenameRun={(runId, title) => void handleRenameRun(runId, title)}
+                  onCopyRunId={(runId) => void handleCopyRunId(runId)}
                   onUpdateSettings={(runId, next) => void handleUpdateRunSettings(runId, next)}
                   onInspectSidePane={(runId) => {
                     setSelectedRunId(runId);
@@ -1192,6 +1286,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       .then(() => hydrateAll())
                       .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
                   }
+                  onNudgeHole={(id, siteId) => handleNudgeHole(id, siteId)}
                   onApproveWorkflow={(approval, opts) => {
                     const id = approval.approvalId;
                     if (!id) return;
@@ -1350,23 +1445,26 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         }
                         if (res.supportsExactSession) {
                           setStatusNote(
-                            store.locale === "zh-CN"
-                              ? `已定位原生会话：${res.target ?? sess.sessionId}`
-                              : `Opened native session: ${res.target ?? sess.sessionId}`,
+                            msg.sessions.openedNativeExact.replace(
+                              "{target}",
+                              res.target ?? sess.sessionId,
+                            ),
                           );
                           return;
                         }
                         const copiedHint = res.copiedSessionId
-                          ? store.locale === "zh-CN"
-                            ? `（该客户端协议仅支持唤起窗口/工作区，已自动复制会话 ID：${res.clipboardSessionId}）`
-                            : ` (window focused; session ID copied: ${res.clipboardSessionId})`
+                          ? msg.sessions.openedNativeCopiedHint.replace(
+                              "{sessionId}",
+                              res.clipboardSessionId ?? "",
+                            )
                           : res.note
                             ? ` — ${res.note}`
                             : "";
                         setStatusNote(
-                          store.locale === "zh-CN"
-                            ? `已唤起 ${sess.harnessId} 原生窗口${copiedHint}`
-                            : `${res.label ?? msg.sessions.openNativeBtn}${copiedHint}`,
+                          msg.sessions.openedNativeWindow
+                            .replace("{harness}", sess.harnessId)
+                            .replace("{label}", res.label ?? msg.sessions.openNativeBtn)
+                            .replace("{hint}", copiedHint),
                         );
                       })
                       .catch((err) => {
@@ -1469,15 +1567,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         {/* Right Split Pane — strictly only on Workflow tab */}
         {supportsRightPane && layout.rightPaneOpen ? (
           (() => {
-            const effectiveRightWidth = Math.min(
-              paneBounds.maxRight,
-              Math.max(
-                paneBounds.minRight,
-                layout.rightPaneExpanded
-                  ? Math.max(layout.rightPaneWidth, paneBounds.expandedRight)
-                  : layout.rightPaneWidth,
-              ),
-            );
+            const effectiveRightWidth = activeRightWidth;
             return (
               <>
                 <ResizableSplitter
@@ -1537,64 +1627,78 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
 
               <div className="plexus-agy-right-scroll">
                 {activeRun && activeGraph ? (
-                  <WorkflowRunSidePane
-                    run={activeRun}
-                    graph={activeGraph}
-                    scriptText={activeMeta?.scriptText}
-                    title={activeMeta?.name}
-                    maxConcurrency={activeMeta?.maxConcurrency}
-                    runtimeCatalog={runtimeCatalog}
-                    availableModels={availableModels}
-                    catalogLoading={catalogLoading}
-                    onRefreshCatalog={() => refreshModelCatalog(true)}
-                    busyAction={busyRunActions[activeRun.runId]}
-                    onStop={(id) => void handleStopRun(id)}
-                    onResume={(id) => void handleResumeRun(id)}
-                    onDelete={(id) => void handleDeleteRun(id)}
-                    onAmend={(id, txt) =>
-                      void client.amendWorkflow(id, txt).then(() => hydrateAll())
-                    }
-                    onFillHole={(id, siteId, body) =>
-                      void client.fillWorkflowHole(id, siteId, body).then(() => hydrateAll())
-                    }
-                    onSendHoleDecision={(id, siteId, decision) =>
-                      void client.sendWorkflowHoleDecision(id, siteId, decision)
-                    }
-                    onReplyEscalation={(qid, answer) =>
-                      void client.replyEscalation(qid, answer)
-                    }
-                    onDismissEscalation={(qid) =>
-                      void client.dismissEscalation(qid, { runId: activeRun.runId })
-                    }
-                    onUpdateSettings={(id, next) => void handleUpdateRunSettings(id, next)}
-                    onOpenArtifact={(artifactId) => {
-                      const existing = store.openedArtifactsByRunId[activeRun.runId] ?? [];
-                      if (!existing.includes(artifactId)) {
-                        store.setOpenedArtifactsForRun(activeRun.runId, [...existing, artifactId]);
+                  <ViewportWidthResizeProvider value={viewportWidthResize}>
+                    <WorkflowRunSidePane
+                      run={activeRun}
+                      graph={activeGraph}
+                      scriptText={activeMeta?.scriptText}
+                      title={activeMeta?.name}
+                      maxConcurrency={activeMeta?.maxConcurrency}
+                      runtimeCatalog={runtimeCatalog}
+                      availableModels={availableModels}
+                      catalogLoading={catalogLoading}
+                      onRefreshCatalog={() => refreshModelCatalog(true)}
+                      busyAction={busyRunActions[activeRun.runId]}
+                      onStop={(id) => void handleStopRun(id)}
+                      onResume={(id) => void handleResumeRun(id)}
+                      onDelete={(id) => void handleDeleteRun(id)}
+                      onAmend={(id, txt) =>
+                        void client.amendWorkflow(id, txt).then(() => hydrateAll())
                       }
-                    }}
-                    onOpenSession={(sid) => {
-                      setSelectedSessionId(sid);
-                      navigateTab("sessions");
-                    }}
-                    onLoadArtifactDetail={(id, artifactId) =>
-                      client.getWorkflowArtifactDetail(id, artifactId)
-                    }
-                    onSaveAsTemplate={(id) => void handleOpenSaveRunAsTemplate(id)}
-                    onSwitchActorModel={(input) => setActorSwitchModal(input)}
-                    workspaceLanding={
-                      workspaceLanding?.runId === activeRun.runId ? workspaceLanding : undefined
-                    }
-                    phaseLanding={
-                      phaseLanding?.runId === activeRun.runId ? phaseLanding : undefined
-                    }
-                    onConsumeWorkspaceLanding={() => setWorkspaceLanding(undefined)}
-                    onConsumePhaseLanding={() => setPhaseLanding(undefined)}
-                    onLoadWorkspace={(id) => client.loadWorkflowWorkspace(id)}
-                    onLoadNodeResult={(id, siteId, ord) =>
-                      client.loadWorkflowNodeResult(id, siteId, ord)
-                    }
-                  />
+                      onFillHole={(id, siteId, body) =>
+                        void client.fillWorkflowHole(id, siteId, body).then(() => hydrateAll())
+                      }
+                      onSendHoleDecision={(id, siteId, decision) =>
+                        void client.sendWorkflowHoleDecision(id, siteId, decision)
+                      }
+                      onNudgeHole={(id, siteId) => handleNudgeHole(id, siteId)}
+                      onOpenNeedsYou={(siteId) => {
+                        const matched = store.interactions.find(
+                          (i) =>
+                            i.sourceKind === "workflow_hole" &&
+                            (i.status === "pending" || i.status === "escalated") &&
+                            i.runId === activeRun.runId &&
+                            i.holeSiteId === siteId,
+                        );
+                        setSelectedInboxKey(matched ? `interaction:${matched.interactionId}` : undefined);
+                        navigateTab("inbox");
+                      }}
+                      onReplyEscalation={(qid, answer) =>
+                        void client.replyEscalation(qid, answer)
+                      }
+                      onDismissEscalation={(qid) =>
+                        void client.dismissEscalation(qid, { runId: activeRun.runId })
+                      }
+                      onUpdateSettings={(id, next) => void handleUpdateRunSettings(id, next)}
+                      onOpenArtifact={(artifactId) => {
+                        const existing = store.openedArtifactsByRunId[activeRun.runId] ?? [];
+                        if (!existing.includes(artifactId)) {
+                          store.setOpenedArtifactsForRun(activeRun.runId, [...existing, artifactId]);
+                        }
+                      }}
+                      onOpenSession={(sid) => {
+                        setSelectedSessionId(sid);
+                        navigateTab("sessions");
+                      }}
+                      onLoadArtifactDetail={(id, artifactId) =>
+                        client.getWorkflowArtifactDetail(id, artifactId)
+                      }
+                      onSaveAsTemplate={(id) => void handleOpenSaveRunAsTemplate(id)}
+                      onSwitchActorModel={(input) => setActorSwitchModal(input)}
+                      workspaceLanding={
+                        workspaceLanding?.runId === activeRun.runId ? workspaceLanding : undefined
+                      }
+                      phaseLanding={
+                        phaseLanding?.runId === activeRun.runId ? phaseLanding : undefined
+                      }
+                      onConsumeWorkspaceLanding={() => setWorkspaceLanding(undefined)}
+                      onConsumePhaseLanding={() => setPhaseLanding(undefined)}
+                      onLoadWorkspace={(id) => client.loadWorkflowWorkspace(id)}
+                      onLoadNodeResult={(id, siteId, ord) =>
+                        client.loadWorkflowNodeResult(id, siteId, ord)
+                      }
+                    />
+                  </ViewportWidthResizeProvider>
                 ) : (
                   <div className="plexus-mono-muted" style={{ padding: 14, fontSize: 12.5 }}>
                     {msg.workflow.emptyRunHint}
@@ -1714,6 +1818,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
           onClose={() => setActorSwitchModal(null)}
         />
       ) : null}
+
+      <GlobalOverlayScrollbars />
     </div>
   );
 }
