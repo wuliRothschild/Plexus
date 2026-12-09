@@ -15,7 +15,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/plexus-preview.png" alt="Plexus 桌面工作台界面预览" width="100%" />
+  <img src="docs/assets/plexus-demo.gif" alt="Plexus 全流程编排演示" width="100%" />
 </p>
 
 ## 简介

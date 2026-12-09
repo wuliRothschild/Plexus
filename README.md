@@ -15,7 +15,7 @@ Orchestration control plane and desktop workbench for native Agent Harnesses.
 </div>
 
 <p align="center">
-  <img src="docs/assets/plexus-preview.png" alt="Plexus Workbench Preview" width="100%" />
+  <img src="docs/assets/plexus-demo.gif" alt="Plexus End-to-End Orchestration Demo" width="100%" />
 </p>
 
 ## Overview
