@@ -1,7 +1,15 @@
+import fs from "node:fs";
+import path from "node:path";
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CollapsiblePanel, ResizableSplitter } from "../src/index.js";
+import {
+  CollapsiblePanel,
+  PLEXUS_LOGO_BLADE_PATH,
+  PLEXUS_LOGO_GRADIENTS,
+  PlexusLogo,
+  ResizableSplitter,
+} from "../src/index.js";
 
 afterEach(() => {
   cleanup();
@@ -70,5 +78,27 @@ describe("@plexus/ui layout primitives", () => {
     const rightSep = screen.getByRole("separator", { name: "切换分栏" });
     fireEvent.keyDown(rightSep, { key: "ArrowLeft" });
     expect(onChangeRight).toHaveBeenCalledWith(456);
+  });
+
+  it("keeps PlexusLogo, docs SVG, and web favicon in single-source parity", () => {
+    const { container } = render(<PlexusLogo size={32} />);
+    const paths = container.querySelectorAll("path");
+    expect(paths).toHaveLength(3);
+    paths.forEach((p) => expect(p.getAttribute("d")).toBe(PLEXUS_LOGO_BLADE_PATH));
+    expect(container.querySelectorAll("linearGradient")).toHaveLength(6);
+
+    const repoRoot = path.resolve(import.meta.dirname, "../../..");
+    const docsSvg = fs.readFileSync(path.join(repoRoot, "docs/assets/plexus-logo.svg"), "utf8");
+    const faviconSvg = fs.readFileSync(path.join(repoRoot, "apps/web/public/favicon.svg"), "utf8");
+    expect(faviconSvg).toBe(docsSvg);
+    expect(docsSvg).toContain(PLEXUS_LOGO_BLADE_PATH);
+    for (const stop of [
+      ...PLEXUS_LOGO_GRADIENTS.bg,
+      ...PLEXUS_LOGO_GRADIENTS.light,
+      ...PLEXUS_LOGO_GRADIENTS.slate,
+      ...PLEXUS_LOGO_GRADIENTS.amber,
+    ]) {
+      expect(docsSvg).toContain(stop);
+    }
   });
 });

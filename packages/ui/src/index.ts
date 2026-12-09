@@ -1,5 +1,7 @@
 export {
   PlexusLogo,
+  PLEXUS_LOGO_BLADE_PATH,
+  PLEXUS_LOGO_GRADIENTS,
   type PlexusLogoProps,
 } from "./components/common/PlexusLogo.js";
 export {
