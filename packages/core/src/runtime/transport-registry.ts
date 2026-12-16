@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import type {
   HarnessAdapter,
   HarnessProbeResult,
@@ -7,6 +8,14 @@ import type {
 import type { ProviderRegistryStore } from "../config/providers.js";
 import type { ModelGateway } from "../gateway/model-gateway.js";
 import { AcpHarnessAdapter, probeAcpHarness, type AcpDriverOptions } from "./acp-driver.js";
+import {
+  ClaudeStreamJsonHarnessAdapter,
+  probeClaudeStreamJsonHarness,
+} from "./claude-stream-json-driver.js";
+import {
+  CodexAppServerHarnessAdapter,
+  probeCodexAppServerHarness,
+} from "./codex-app-server-driver.js";
 import { HostPullHarnessAdapter, type HostPullBridge } from "./host-pull-driver.js";
 import {
   ZCodeAppServerHarnessAdapter,
@@ -19,6 +28,7 @@ export interface TransportRuntimeContext {
   hostPull: HostPullBridge;
   getGatewayBaseUrl: () => string | undefined;
   dataDir?: string;
+  harnessStateDir?: string;
   getMcpServers?: AcpDriverOptions["getMcpServers"];
   onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
@@ -29,7 +39,10 @@ export interface TransportRuntimeContext {
 export interface TransportFactory {
   readonly transport: HarnessTransport;
   create(profile: HarnessProfile, ctx: TransportRuntimeContext): HarnessAdapter;
-  probe(profile: HarnessProfile, ctx: Pick<TransportRuntimeContext, "env" | "dataDir">): Promise<HarnessProbeResult>;
+  probe(
+    profile: HarnessProfile,
+    ctx: Pick<TransportRuntimeContext, "env" | "dataDir" | "harnessStateDir">,
+  ): Promise<HarnessProbeResult>;
 }
 
 /** Registry mapping declared `HarnessTransport` kinds to clean, pluggable adapter factories. */
@@ -54,7 +67,7 @@ export class TransportRegistry {
 
   async probe(
     profile: HarnessProfile,
-    ctx: Pick<TransportRuntimeContext, "env" | "dataDir"> = {},
+    ctx: Pick<TransportRuntimeContext, "env" | "dataDir" | "harnessStateDir"> = {},
   ): Promise<HarnessProbeResult> {
     const factory = this.factories.get(profile.transport);
     if (!factory) {
@@ -72,6 +85,8 @@ export class TransportRegistry {
 
 export function createDefaultTransportRegistry(): TransportRegistry {
   const registry = new TransportRegistry();
+  const resolveStateDir = (ctx: Pick<TransportRuntimeContext, "dataDir" | "harnessStateDir">) =>
+    ctx.harnessStateDir ?? (ctx.dataDir ? join(ctx.dataDir, "harness-state") : undefined);
 
   registry.register({
     transport: "acp-stdio",
@@ -81,13 +96,19 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         providers: ctx.providers,
         gateway: ctx.gateway,
         getGatewayBaseUrl: ctx.getGatewayBaseUrl,
+        harnessStateDir: resolveStateDir(ctx),
         getMcpServers: ctx.getMcpServers,
         onPermissionRequest: ctx.onPermissionRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
       }),
-    probe: (profile, ctx) => probeAcpHarness(profile, { env: ctx.env }),
+    probe: (profile, ctx) =>
+      probeAcpHarness(profile, {
+        env: ctx.env,
+        dataDir: ctx.dataDir,
+        harnessStateDir: resolveStateDir(ctx),
+      }),
   });
 
   registry.register({
@@ -110,6 +131,7 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         gateway: ctx.gateway,
         getGatewayBaseUrl: ctx.getGatewayBaseUrl,
         dataDir: ctx.dataDir,
+        harnessStateDir: resolveStateDir(ctx),
         getMcpServers: ctx.getMcpServers,
         onPermissionRequest: ctx.onPermissionRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
@@ -117,7 +139,47 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         env: ctx.env,
       }),
     probe: (profile, ctx) =>
-      probeZCodeAppServerHarness(profile, { env: ctx.env, dataDir: ctx.dataDir }),
+      probeZCodeAppServerHarness(profile, {
+        env: ctx.env,
+        dataDir: ctx.dataDir,
+        harnessStateDir: resolveStateDir(ctx),
+      }),
+  });
+
+  registry.register({
+    transport: "claude-stream-json",
+    create: (profile, ctx) =>
+      new ClaudeStreamJsonHarnessAdapter({
+        profile,
+        providers: ctx.providers,
+        gateway: ctx.gateway,
+        getGatewayBaseUrl: ctx.getGatewayBaseUrl,
+        harnessStateDir: resolveStateDir(ctx),
+        getMcpServers: ctx.getMcpServers,
+        onPermissionRequest: ctx.onPermissionRequest,
+        onBeforeFileWrite: ctx.onBeforeFileWrite,
+        onSessionClosed: ctx.onSessionClosed,
+        env: ctx.env,
+      }),
+    probe: (profile, ctx) => probeClaudeStreamJsonHarness(profile, { env: ctx.env }),
+  });
+
+  registry.register({
+    transport: "codex-app-server",
+    create: (profile, ctx) =>
+      new CodexAppServerHarnessAdapter({
+        profile,
+        providers: ctx.providers,
+        gateway: ctx.gateway,
+        getGatewayBaseUrl: ctx.getGatewayBaseUrl,
+        harnessStateDir: resolveStateDir(ctx),
+        getMcpServers: ctx.getMcpServers,
+        onPermissionRequest: ctx.onPermissionRequest,
+        onBeforeFileWrite: ctx.onBeforeFileWrite,
+        onSessionClosed: ctx.onSessionClosed,
+        env: ctx.env,
+      }),
+    probe: (profile, ctx) => probeCodexAppServerHarness(profile, { env: ctx.env }),
   });
 
   return registry;

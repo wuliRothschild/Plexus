@@ -8,7 +8,7 @@ Orchestration control plane and desktop workbench for native Agent Harnesses.
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![Version](https://img.shields.io/badge/version-v0.1.2-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.2)
+[![Version](https://img.shields.io/badge/version-v0.1.4-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.4)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Node%2024%20%2B%20React%2019-Tauri%202-5BC67A?style=flat-square)](https://tauri.app)
 
@@ -20,11 +20,23 @@ Orchestration control plane and desktop workbench for native Agent Harnesses.
 
 ## Overview
 
-Plexus coordinates heterogeneous coding agents across real Agent Harnesses from a single local control plane. Each workflow node, Kanban worker, and teamwork role runs inside its target harness, keeping that harness's native system prompt, tool suite, skills, MCP servers, context compaction, and sandbox policy intact.
+Plexus coordinates heterogeneous coding agents across real Agent Harnesses from a single local control plane. Every workflow actor, Kanban worker, group participant, teamwork role, and bridged subagent runs inside its target harness, keeping that harness's native system prompt, tool suite, skills, MCP servers, context compaction, and sandbox policy intact.
 
-A local daemon (`PlexusDaemon`) manages scheduling, routes external models through an embedded multi-protocol gateway, persists events and transcripts in WAL SQLite, and serves the Tauri 2 desktop workbench, browser UI, thin stdio MCP server, and embedded SEP-1865 interactive cards.
+A local daemon (`PlexusDaemon`) manages scheduling, routes external models through an embedded multi-protocol gateway, isolates Plexus-spawned subagent storage from native client GUIs, persists events and transcripts in WAL SQLite, and serves the Tauri 2 desktop workbench, browser UI, thin stdio MCP server, and embedded SEP-1865 interactive cards.
 
 ## Orchestration modes
+
+### Multi-runtime group chat (`plexus-group`)
+
+Groups bring existing native Agent Harness sessions (Codex, DeepSeek Harness, Antigravity, ZCode, Kimi Code, Claude Code, Hermes Agent, OpenCode) into a shared room with `@member`, `@prefix`, `@all` / `@全体`, and `@#channel` reactive wakeups, inline member rename/removal, sliding-window `BotLoopGuard` cooldowns, and a 1:1 linked Kanban board.
+
+Every group member stays a strictly native session with zero Plexus-imposed permission limits (`nativeUnrestricted: true`). Groups share the exact same multimodal composer and transcript primitives as standalone Sessions: `/skill` autocomplete and catalog injection, `Ctrl+V` clipboard image paste, image and text/binary file uploads staged cleanly inside `<PLEXUS_HOME>/group-attachments/` (cascade-deleted with the group), lightbox previews, and live collapsible reasoning and tool cards.
+
+### Universal agent bridge (`plexus-bridge`)
+
+`BridgeService` lets any host agent or terminal user spawn, steer, resume, inspect, message, approve, and cancel subagents across any configured harness without writing a workflow script. Tasks form hierarchical trees with monotonic permission tiers (`read` < `work` < `full`), decoupled non-consuming `wait` and exact-once cursor `inbox` delivery, peer `tell` notes, and lead-workspace `cwd` alignment.
+
+Default subagent routing (`native`, `plexus_default`, `plexus_only`) is enforced strictly through native host lifecycle hooks (`SessionStart` / `PreToolUse` / DSH Cordis) with anti-recursion guards (`PLEXUS_BRIDGE_TASK_ID`) and never edits `AGENTS.md` or `CLAUDE.md`.
 
 ### Dynamic workflows (`.dwf.ts`)
 
@@ -42,11 +54,13 @@ Teamwork runs open N-stage engineering pipelines defined by `StageSpec[]`, pairi
 
 ## Runtime and interface design
 
-### Native harness adapters and local model gateway
+### Native harness drivers, session isolation, and local model gateway
 
-Plexus connects to runtimes through three adapter paths: a generic ACP (Agent Client Protocol) stdio driver (`AcpHarnessAdapter`) for ACP-compatible harnesses such as Kimi Code, Hermes Agent, Claude Code, Codex, OpenCode, and Gemini CLI; dedicated drivers for ZCode (`app-server` stdio) and Antigravity (L1 Connect driver plus L2 sidecar plugin); and a generic MCP worker-pull bridge (`plexus_session`) so any MCP host can claim jobs with its own subagents.
+Plexus connects to runtimes through first-class native drivers: generic ACP stdio (`AcpHarnessAdapter` for DeepSeek Harness, Kimi Code, Hermes Agent, OpenCode, Gemini CLI), `codex-app-server` (`CodexAppServerHarnessAdapter`), `claude-stream-json` (`ClaudeStreamJsonHarnessAdapter`), `zcode-app-server`, Antigravity (L1 Connect driver plus L2 Sidecar plugin), and a generic MCP worker-pull bridge (`plexus_session`).
 
-Configured external providers route through `/gateway/:providerId/*` inside `PlexusDaemon`. Child harness processes receive short-lived per-session local tokens; raw upstream API keys never enter the child environment. The gateway handles pass-through requests and protocol translation across OpenAI, OpenAI Responses, Anthropic, and Gemini endpoints.
+All Plexus-managed subagent sessions isolate their native state under `<PLEXUS_HOME>/harness-state/<harnessId>/` using each harness's official override mechanism (`--patch`, `ZCODE_SESSION_DB_PATH`, `CODEX_HOME`, `KIMI_CODE_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_DATA_HOME`), keeping native client session lists clean while remaining fully inspectable inside Plexus.
+
+Configured external providers route through `/gateway/:providerId/*` inside `PlexusDaemon`. Child harness processes receive short-lived per-session local tokens; raw upstream API keys never enter the child environment. Each provider model entry supports custom context window, max output tokens, input modalities (`text`, `image`, `video`, `pdf`), capabilities, ordered custom reasoning levels, and declarative JSON reasoning parameter mapping across OpenAI, OpenAI Responses, Anthropic, and Gemini endpoints.
 
 ### Cross-runtime model switching
 
@@ -54,9 +68,9 @@ The cascading selector (`GET /api/models/catalog`) discovers runtimes, models, a
 
 ### Unified workbench and desktop shell
 
-All seven workbench views (Workflows, Needs You, Kanban, Team, Sessions, Models & Runtimes, and Settings) share one design system built around frosted view headers, collapsible panels, resizable display viewports with top-right corner drag grips, and ambient overlay scrollbars. The three-pane shell supports 20% to 80% drag-resizable splits, right-click workflow context menus with inline rename, three themes (`slate`, `obsidian`, `light`), three motion levels (`full`, `subtle`, `reduced`), and OS deep links into native client sessions.
+All eight workbench views (Workflows, Needs You, Kanban, Groups, Team, Sessions, Models & Runtimes, and Settings) share one design system built around frosted view headers, collapsible panels, resizable display viewports with top-right corner drag grips, ambient overlay scrollbars, and unified multimodal conversation primitives shared across Sessions and Groups. The three-pane shell supports 20% to 80% drag-resizable splits, right-click workflow context menus with inline rename, three themes (`slate`, `obsidian`, `light`), three motion levels (`full`, `subtle`, `reduced`), and OS deep links into native client sessions.
 
-The Tauri 2 desktop binary enforces single-instance startup via `tauri-plugin-single-instance`, focusing the existing window on repeat launches without creating duplicate windows or tray icons. Quitting from the system tray hides the window and clears the tray immediately while tearing down the local daemon on a background thread.
+The Tauri 2 desktop binary enforces single-instance startup via `tauri-plugin-single-instance`, self-heals automatically when the local daemon restarts on a new ephemeral port, and hides the window and tray icon immediately on quit while tearing down the daemon on a background thread.
 
 ## Architecture
 
@@ -69,6 +83,8 @@ The Tauri 2 desktop binary enforces single-instance startup via `tauri-plugin-si
 +-------------------------------------------------------------------------+
 |                        PlexusDaemon (@plexus/core)                      |
 |  - Dynamic Workflow Engine (.dwf.ts compiler, sandbox, SQLite journal)  |
+|  - Group Chat (native-only rooms, BotLoopGuard, shared multimodal pipe) |
+|  - Universal Agent Bridge (hierarchical tasks, wait/inbox cursors)      |
 |  - Kanban Swarm (atomic leases, Git worktrees) & Teamwork (N-stage)     |
 |  - EventBus, InteractionStore (Needs You), TranscriptStore (WAL SQLite) |
 |  - Embedded ModelGateway (/gateway/:providerId/*, ephemeral tokens)     |
@@ -76,10 +92,10 @@ The Tauri 2 desktop binary enforces single-instance startup via `tauri-plugin-si
                       |                                   |
                       v                                   v
 +-------------------------------+     +-----------------------------------+
-|   Generic ACP / App-Server    |     |        Host native bridges        |
-|  - Kimi Code / Hermes Agent   |     |  - Antigravity adapter & sidecar  |
-|  - ZCode / Claude Code        |     |  - MCP worker-pull (any MCP host) |
-|  - Codex / OpenCode / etc.    |     |                                   |
+|  Native Drivers & Isolation   |     |        Host native bridges        |
+|  - Codex / Claude / ZCode     |     |  - Antigravity adapter & sidecar  |
+|  - DSH / Kimi Code / Hermes   |     |  - Native hooks & Cordis routing  |
+|  - OpenCode / ACP harnesses   |     |  - MCP worker-pull (any MCP host) |
 +-------------------------------+     +-----------------------------------+
 ```
 
@@ -87,15 +103,16 @@ The Tauri 2 desktop binary enforces single-instance startup via `tauri-plugin-si
 
 | Path | Package / App | Role |
 | --- | --- | --- |
-| `packages/protocol` | `@plexus/protocol` | Browser-safe Zod schemas, model reference parser, runtime error classifier |
+| `packages/protocol` | `@plexus/protocol` | Browser-safe Zod schemas, model reference parser, group/bridge contracts, runtime error classifier |
 | `packages/workflow-engine` | `@plexus/workflow-engine` | `.dwf.ts` compiler, causal graph builder, deterministic DAG engine, UI projections |
 | `packages/workflow-sandbox` | `@plexus/workflow-sandbox` | Isolated execution host for compiled workflow scripts |
-| `packages/core` | `@plexus/core` | `PlexusDaemon`, SQLite stores, EventBus, `ModelGateway`, ACP/ZCode drivers, orchestration modes |
-| `packages/mcp` | `@plexus/mcp` | Thin stdio MCP server (under 300 LOC, 7 tools, SEP-1865 UI resources) |
-| `packages/cli` | `@plexus/cli` | CLI commands (`daemon`, `workflow`, `kanban`, `team`, `message`, `plugin install`) |
-| `packages/ui` | `@plexus/ui` | Shared React 19 UI library (workflow canvas, session inspector, kanban, teamwork, inbox, settings) |
-| `packages/skills` | `@plexus/skills` | Bundled orchestration skills (`plexus-dynamic-workflow`, `plexus-kanban-swarm`, `plexus-teamwork`) |
+| `packages/core` | `@plexus/core` | `PlexusDaemon`, SQLite stores, EventBus, `ModelGateway`, native drivers, isolation, orchestration modes |
+| `packages/mcp` | `@plexus/mcp` | Thin stdio MCP server (under 300 LOC, 9 tools, SEP-1865 UI resources) |
+| `packages/cli` | `@plexus/cli` | CLI commands (`daemon`, `spawn`/`wait`/`inbox`, `group`, `workflow`, `kanban`, `team`, `routing`, `plugin`) |
+| `packages/ui` | `@plexus/ui` | Shared React 19 UI library (workflow canvas, groups, unified multimodal composer & transcript primitives, kanban, teamwork, inbox, providers, settings) |
+| `packages/skills` | `@plexus/skills` | Bundled orchestration skills (`plexus-bridge`, `plexus-group`, `plexus-dynamic-workflow`, `plexus-kanban-swarm`, `plexus-teamwork`) |
 | `adapters/antigravity` | `@plexus/adapter-antigravity` | Antigravity L1 runtime driver and L2 plugin/sidecar bridge |
+| `adapters/hosts` | Native host plugins | Native marketplace plugins and Cordis/hook integrations for Codex, ZCode, Kimi Code, and DeepSeek Harness |
 | `apps/web` | `@plexus/web` | Vite + React 19 standalone SPA and single-file SEP-1865 cards |
 | `apps/desktop` | `plexus-desktop` | Tauri 2 native desktop shell (`src-tauri`) |
 | `docs/` | Docs and assets | Architecture record (`docs/decisions-harness-architecture.md`), logo, and preview assets |
@@ -104,7 +121,7 @@ The Tauri 2 desktop binary enforces single-instance startup via `tauri-plugin-si
 
 ### Prebuilt binary (Windows x64)
 
-1. Download `Plexus-v0.1.2-windows-x64.exe` from the [v0.1.2 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.2).
+1. Download `Plexus-v0.1.4-windows-x64.exe` from the [v0.1.4 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.4).
 2. Install Node.js 24 or newer when running the local daemon alongside the desktop shell (build from source below for full CLI, MCP, and plugin installation).
 3. Open Models & Runtimes to add your local providers and Agent Harnesses. Default configurations ship empty with no embedded keys or paths.
 
@@ -137,17 +154,41 @@ node packages/cli/dist/index.js plugin install antigravity
 pnpm build:desktop
 ```
 
+### Connect local hosts
+
+Run these commands from the built checkout. Keep it in place while using the local integrations. The installer resolves the Node executable and service entry points at install time.
+
+```sh
+node packages/cli/dist/index.js plugin status
+node packages/cli/dist/index.js plugin install all
+node packages/cli/dist/index.js plugin status
+```
+
+`all` selects existing Codex, ZCode, Kimi Code and DeepSeek Harness user profiles. To install one, replace `all` with `codex`, `zcode`, `kimi-code` or `dsh`. Antigravity has its own installer. Each host uses a single MCP server and the same playbooks in `~/.agents/skills`. Existing server options are preserved. Resolve conflicts or disabled entries in the host before retrying.
+
+| Host | Native registration | Check after installing |
+| --- | --- | --- |
+| Codex | Local marketplace plugin, user MCP and Hooks | Run `codex mcp get plexus`. Review SessionStart and PreToolUse in `/hooks` or Settings → Hooks. |
+| ZCode | Local marketplace plugin and `~/.zcode/cli/config.json` | Check `zcode plugins list`, `zcode skills list` and the MCP settings. The installer also accepts the CLI entry from the configured ZCode harness. |
+| Kimi Code | Local plugin via the loopback server, `mcp.json` and `config.toml` | Run `kimi doctor config`, then check `/plugins` and `/mcp`. |
+| DeepSeek Harness | Cordis middleware and MCP client in the user patch | Check `dsh --profile acp --dump-config` locally for one `plexus-routing` and one `plexus-mcp`. Keep profile overrides private. |
+
+Restart clients that cache their tool list. The marketplace plugins provide the `plexus-status` connection guide. In DSH the plugin handles delegation through the Cordis tool pipeline. Routing follows the saved mode strictly through runtime hooks without modifying `AGENTS.md` or `CLAUDE.md`. Installation leaves that choice and host permissions unchanged. The status command checks files. To check the running service, call `plexus_providers` with `{"action":"harnesses"}`.
+
+To disable routing, run `node packages/cli/dist/index.js routing disable <host>`. Use `routing sync <host>` to restore it. Remove the companion in the host's plugin manager and remove the Plexus MCP entry separately when no longer needed. DSH users can remove the `plexus-mcp` insertion from `cordis.patch.yml`. Keep the shared skills while other hosts use them.
+
 ## Security and privacy
 
 Default `harnesses.json` and `providers.json` files start empty. Provider API keys stay in local configuration or environment variables and are exchanged for ephemeral per-session tokens inside `ModelGateway` before reaching child harness processes.
 
-Local daemon HTTP, SSE, and WebSocket endpoints bind to loopback (`127.0.0.1`) and require a per-install bearer token stored under `PLEXUS_HOME`. Upstream runtime permission and data-handling disclosures appear in [NOTICE.md](NOTICE.md).
+Local daemon HTTP, SSE, and WebSocket endpoints bind to loopback (`127.0.0.1`) and require a per-install bearer token stored under `PLEXUS_HOME`. Staged multimodal attachments live strictly inside `PLEXUS_HOME` (never inside user repositories) and cascade-delete with their group. Upstream runtime permission and data-handling disclosures appear in [NOTICE.md](NOTICE.md).
 
 ## Acknowledgments
 
-Plexus builds on code and ideas from three projects.
+Plexus builds on code and ideas from four projects.
 
 - [ZCode](https://github.com/zai-org/ZCode) (Apache-2.0, `v4.0.0`): Dynamic Workflow compiler, deterministic replay engine, isolated sandbox runtime, and metro-rail timeline projections integrated into `packages/workflow-engine`, `packages/workflow-sandbox`, and `packages/ui` (full attribution in [NOTICE.md](NOTICE.md)).
+- [Axiopera](https://github.com/Victor-Quqi/Axiopera): lightweight cross-agent bridge ergonomics, decoupled `wait`/`inbox` cursor delivery, and monotonic permission tiers.
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) (MIT): agentic harness patterns and autonomous multi-worker collaboration ergonomics.
 - Antigravity (`agy`): Kanban, Swarm, and Teamwork multi-agent coordination models and floating multi-pane workbench interactions.
 

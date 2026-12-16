@@ -17,6 +17,9 @@ export interface PlexusPaths {
   readonly tokenPath: string;
   readonly worktreesDir: string;
   readonly workflowRunsDir: string;
+  readonly harnessStateDir: string;
+  readonly groupAttachmentsDir: string;
+  readonly sessionAttachmentsDir: string;
   readonly savedWorkflowsGlobalDir: string;
   readonly providersConfigPath: string;
   readonly harnessesConfigPath: string;
@@ -63,6 +66,9 @@ export function resolvePlexusPaths(options: ResolvePlexusPathsOptions = {}): Ple
     tokenPath: join(homeDir, "daemon.token"),
     worktreesDir: join(homeDir, "worktrees"),
     workflowRunsDir: join(homeDir, "workflow-runs"),
+    harnessStateDir: join(homeDir, "harness-state"),
+    groupAttachmentsDir: join(homeDir, "group-attachments"),
+    sessionAttachmentsDir: join(homeDir, "session-attachments"),
     savedWorkflowsGlobalDir: join(configDir, "workflows"),
     providersConfigPath: join(configDir, "providers.json"),
     harnessesConfigPath: join(configDir, "harnesses.json"),

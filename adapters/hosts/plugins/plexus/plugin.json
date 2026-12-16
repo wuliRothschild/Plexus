@@ -1,0 +1,17 @@
+{
+  "name": "plexus",
+  "version": "0.1.4",
+  "description": "Coordinate native agents with Plexus and verify the local bridge, workflows, groups, boards and teams.",
+  "skills": "./skills/",
+  "author": {
+    "name": "Plexus"
+  },
+  "interface": {
+    "displayName": "Plexus",
+    "shortDescription": "Inspect local agents and coordinate work across native tools",
+    "category": "Productivity",
+    "defaultPrompt": [
+      "Check the available Plexus tools and runtimes."
+    ]
+  }
+}

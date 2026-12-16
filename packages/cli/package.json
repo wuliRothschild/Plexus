@@ -1,6 +1,6 @@
 {
   "name": "@plexus/cli",
-  "version": "0.1.2",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "bin": {
@@ -17,7 +17,8 @@
   "dependencies": {
     "@plexus/adapter-antigravity": "workspace:*",
     "@plexus/core": "workspace:*",
-    "@plexus/protocol": "workspace:*"
+    "@plexus/protocol": "workspace:*",
+    "@plexus/skills": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

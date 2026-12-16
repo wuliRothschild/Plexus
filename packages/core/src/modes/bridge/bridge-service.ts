@@ -1,0 +1,1703 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import type { SQLInputValue } from "node:sqlite";
+import {
+  ACTIONABLE_BRIDGE_EVENT_KINDS,
+  BRIDGE_TIER_RANK,
+  BridgeAskRequestSchema,
+  BridgeInboxRequestSchema,
+  BridgeSendRequestSchema,
+  BridgeSpawnRequestSchema,
+  BridgeTaskRecordSchema,
+  BridgeTellRequestSchema,
+  BridgeWaitRequestSchema,
+  bridgeTierToPermissions,
+  canDelegateBridgeTier,
+  packBridgeInboxItems,
+  parseCallerIdentity,
+  parseModelRef,
+  type BridgeEventKind,
+  type BridgeEventRecord,
+  type BridgePermissionTier,
+  type BridgeTaskRecord,
+  type BridgeTaskStatus,
+  type ModelTarget,
+  type PackedInboxItem,
+  type RuntimePermissionDecision,
+  type RuntimePermissionRequest,
+  type SessionRecord,
+} from "@plexus/protocol";
+import { permissionPolicyToBridgeTier } from "../../config/host-permissions.js";
+import type { PlexusDaemon } from "../../daemon/server.js";
+import { cleanupPlexusOwnedNativeSessionArtifacts } from "../../runtime/model-switch-service.js";
+import { recordTurnRuntimeEvent } from "../../runtime/turn-utils.js";
+import {
+  HostNotifierRegistry,
+  buildPendingReminderSummary,
+  type PendingReminderSummary,
+} from "./host-notifier.js";
+
+export interface BridgeServiceOptions {
+  maxDepth?: number;
+  maxConcurrentPerCaller?: number;
+  defaultTimeoutMs?: number;
+  stallTimeoutMs?: number;
+}
+
+interface RawBridgeTaskRow {
+  task_id: string;
+  session_id: string;
+  name: string | null;
+  caller: string;
+  parent_task_id: string | null;
+  depth: number;
+  harness_id: string;
+  model_ref: string | null;
+  effort: string | null;
+  tier: BridgePermissionTier;
+  cwd: string;
+  status: BridgeTaskStatus;
+  stalled: number;
+  turns_completed: number;
+  queued_json: string;
+  last_result: string | null;
+  last_error: string | null;
+  timeout_ms: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RawBridgeEventRow {
+  seq: number;
+  task_id: string;
+  kind: BridgeEventKind;
+  recipient: string;
+  summary: string;
+  body: string | null;
+  turn: number | null;
+  ref_id: string | null;
+  from_task_id: string | null;
+  wakes_wait: number;
+  created_at: number;
+}
+
+interface ActiveBridgeRun {
+  abortController: AbortController;
+  turnTimer?: ReturnType<typeof setTimeout>;
+  stallTimer?: ReturnType<typeof setTimeout>;
+  lastProgressAt: number;
+}
+
+interface PendingBridgeApproval {
+  reqId: string;
+  interactionId: string;
+  taskId: string;
+  approver: string;
+  resolve: (decision: RuntimePermissionDecision) => void;
+  resolved: boolean;
+}
+
+export interface BridgeWaitResult {
+  status: "ready" | "timeout" | "idle_empty";
+  exitCode: 0 | 3 | 4;
+  caller: string;
+  count: number;
+  lines: string[];
+  hint: string;
+}
+
+export interface BridgeInboxResult {
+  batchId: string;
+  caller: string;
+  items: PackedInboxItem[];
+  remainingCount: number;
+  estimatedTokens: number;
+  formatted: string;
+}
+
+export class BridgeError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "BridgeError";
+  }
+}
+
+function makeBatchId(): string {
+  return `plexus:${randomBytes(6).toString("hex")}`;
+}
+
+function makeTaskId(harnessId: string): string {
+  const clean = harnessId.replace(/[^a-z0-9]/gi, "").slice(0, 8) || "agent";
+  return `bt_${clean}_${randomBytes(4).toString("hex")}`;
+}
+
+function parseQueuedPrompts(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function decodeTaskRow(row: RawBridgeTaskRow): BridgeTaskRecord {
+  const queued = parseQueuedPrompts(row.queued_json);
+  return BridgeTaskRecordSchema.parse({
+    taskId: row.task_id,
+    sessionId: row.session_id,
+    ...(row.name ? { name: row.name } : {}),
+    caller: row.caller,
+    ...(row.parent_task_id ? { parentTaskId: row.parent_task_id } : {}),
+    depth: Number(row.depth),
+    harnessId: row.harness_id,
+    ...(row.model_ref ? { modelRef: row.model_ref } : {}),
+    ...(row.effort ? { effort: row.effort } : {}),
+    tier: row.tier,
+    cwd: row.cwd,
+    status: row.status,
+    stalled: Boolean(row.stalled),
+    turnsCompleted: Number(row.turns_completed),
+    queuedMessages: queued.length,
+    ...(row.last_result !== null ? { lastResult: row.last_result } : {}),
+    ...(row.last_error !== null ? { lastError: row.last_error } : {}),
+    ...(row.timeout_ms !== null ? { timeoutMs: Number(row.timeout_ms) } : {}),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  });
+}
+
+function decodeEventRow(row: RawBridgeEventRow): BridgeEventRecord {
+  return {
+    seq: Number(row.seq),
+    taskId: row.task_id,
+    kind: row.kind,
+    recipient: row.recipient,
+    summary: row.summary,
+    ...(row.body !== null ? { body: row.body } : {}),
+    ...(row.turn !== null ? { turn: Number(row.turn) } : {}),
+    ...(row.ref_id !== null ? { refId: row.ref_id } : {}),
+    ...(row.from_task_id !== null ? { fromTaskId: row.from_task_id } : {}),
+    wakesWait: Boolean(row.wakes_wait),
+    createdAt: Number(row.created_at),
+  };
+}
+
+/**
+ * Durable WAL SQLite-backed L1 Universal Agent Bridge unified with PlexusDaemon.
+ * Allows any host agent or user to spawn, steer, resume, message, approve, and inspect
+ * any configured Agent Harness while mirroring 1:1 into Sessions and Needs You.
+ */
+export class BridgeService {
+  readonly maxDepth: number;
+  readonly maxConcurrentPerCaller: number;
+  readonly defaultTimeoutMs: number;
+  readonly stallTimeoutMs: number;
+  readonly notifiers = new HostNotifierRegistry();
+
+  private readonly activeRuns = new Map<string, ActiveBridgeRun>();
+  private readonly activeLoops = new Set<Promise<void>>();
+  private readonly pendingApprovals = new Map<string, PendingBridgeApproval>();
+  private readonly waiters = new Map<string, Set<() => void>>();
+  private disposed = false;
+
+  constructor(
+    private readonly daemon: PlexusDaemon,
+    opts: BridgeServiceOptions = {},
+  ) {
+    this.maxDepth = opts.maxDepth ?? 4;
+    this.maxConcurrentPerCaller = opts.maxConcurrentPerCaller ?? 8;
+    this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30 * 60_000;
+    this.stallTimeoutMs = opts.stallTimeoutMs ?? 120_000;
+
+    // Default bus accelerator: broadcast bridge events over PlexusDaemon SSE/WebSocket bus.
+    this.notifiers.register({
+      id: "plexus-bus",
+      matches: () => true,
+      notify: ({ event, task }) => {
+        this.daemon.bus.publish({
+          scope: `bridge:${task.taskId}`,
+          type: `bridge.${event.kind}`,
+          senderId: task.taskId,
+          targetIds: [event.recipient],
+          payload: { event, task },
+        });
+      },
+    });
+
+    this.recoverInterruptedTasksOnStartup();
+    this.daemon.registerActiveWorkCounter(() => this.activeRuns.size);
+  }
+
+  /** Transitions any persisted in-flight tasks from a previous daemon lifetime to resumable `interrupted`. */
+  private recoverInterruptedTasksOnStartup(): void {
+    const rows = this.daemon.db
+      .prepare(`SELECT * FROM plexus_bridge_tasks WHERE status IN ('running', 'queued')`)
+      .all() as unknown as RawBridgeTaskRow[];
+    const now = Date.now();
+    for (const row of rows) {
+      this.daemon.db.run(
+        `UPDATE plexus_bridge_tasks SET status = 'interrupted', stalled = 0, updated_at = ? WHERE task_id = ?`,
+        now,
+        row.task_id,
+      );
+      this.daemon.sessions.updateStatus(row.session_id, "idle", now);
+      this.recordEvent({
+        taskId: row.task_id,
+        kind: "interrupted",
+        recipient: row.caller,
+        summary: "Daemon restarted while task was in flight; use send to resume native session.",
+        wakesWait: true,
+      });
+    }
+  }
+
+  private notifyWaiters(caller: string): void {
+    const set = this.waiters.get(caller);
+    if (!set) return;
+    for (const fn of [...set]) {
+      fn();
+    }
+  }
+
+  private getTaskRow(taskId: string): RawBridgeTaskRow | undefined {
+    return this.daemon.db
+      .prepare(`SELECT * FROM plexus_bridge_tasks WHERE task_id = ?`)
+      .get(taskId) as RawBridgeTaskRow | undefined;
+  }
+
+  /** Resolves a task by exact `taskId` OR by caller-scoped alias `name`. */
+  resolveTask(ref: string, caller?: string): BridgeTaskRecord | undefined {
+    const trimmed = ref.trim();
+    if (!trimmed) return undefined;
+    const direct = this.getTaskRow(trimmed);
+    if (direct) return decodeTaskRow(direct);
+    if (caller) {
+      const normalizedCaller = parseCallerIdentity(caller).raw;
+      const byAlias = this.daemon.db
+        .prepare(`SELECT * FROM plexus_bridge_tasks WHERE caller = ? AND name = ?`)
+        .get(normalizedCaller, trimmed) as RawBridgeTaskRow | undefined;
+      if (byAlias) return decodeTaskRow(byAlias);
+    }
+    const fallbackAlias = this.daemon.db
+      .prepare(`SELECT * FROM plexus_bridge_tasks WHERE name = ? ORDER BY updated_at DESC LIMIT 1`)
+      .get(trimmed) as RawBridgeTaskRow | undefined;
+    return fallbackAlias ? decodeTaskRow(fallbackAlias) : undefined;
+  }
+
+  listTasks(opts: { caller?: string; status?: BridgeTaskStatus; limit?: number } = {}): BridgeTaskRecord[] {
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (opts.caller) {
+      clauses.push("caller = ?");
+      params.push(parseCallerIdentity(opts.caller).raw);
+    }
+    if (opts.status) {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limitSql = opts.limit ? " LIMIT ?" : "";
+    if (opts.limit) params.push(opts.limit);
+    const rows = this.daemon.db
+      .prepare(`SELECT * FROM plexus_bridge_tasks ${where} ORDER BY updated_at DESC${limitSql}`)
+      .all(...params) as unknown as RawBridgeTaskRow[];
+    return rows.map(decodeTaskRow);
+  }
+
+  private resolveApprover(task: BridgeTaskRecord): string {
+    let cursor: BridgeTaskRecord | undefined = task;
+    while (cursor?.parentTaskId) {
+      const parentRow = this.getTaskRow(cursor.parentTaskId);
+      if (!parentRow) break;
+      const parent = decodeTaskRow(parentRow);
+      if (parent.tier === "full") {
+        return `task:${parent.taskId}`;
+      }
+      cursor = parent;
+    }
+    return cursor?.caller ?? task.caller;
+  }
+
+  private recordEvent(input: {
+    taskId: string;
+    kind: BridgeEventKind;
+    recipient: string;
+    summary: string;
+    body?: string;
+    turn?: number;
+    refId?: string;
+    fromTaskId?: string;
+    wakesWait?: boolean;
+  }): BridgeEventRecord {
+    const now = Date.now();
+    const wakes = input.wakesWait ?? ACTIONABLE_BRIDGE_EVENT_KINDS.has(input.kind);
+    const res = this.daemon.db.run(
+      `INSERT INTO plexus_bridge_events (
+        task_id, kind, recipient, summary, body, turn, ref_id, from_task_id, wakes_wait, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.taskId,
+      input.kind,
+      input.recipient,
+      input.summary,
+      input.body ?? null,
+      input.turn ?? null,
+      input.refId ?? null,
+      input.fromTaskId ?? null,
+      wakes ? 1 : 0,
+      now,
+    );
+    const seq = Number(res.lastInsertRowid);
+    const event: BridgeEventRecord = {
+      seq,
+      taskId: input.taskId,
+      kind: input.kind,
+      recipient: input.recipient,
+      summary: input.summary,
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      ...(input.turn !== undefined ? { turn: input.turn } : {}),
+      ...(input.refId ? { refId: input.refId } : {}),
+      ...(input.fromTaskId ? { fromTaskId: input.fromTaskId } : {}),
+      wakesWait: wakes,
+      createdAt: now,
+    };
+
+    const taskRow = this.getTaskRow(input.taskId);
+    if (taskRow) {
+      void this.notifiers.dispatch({ event, task: decodeTaskRow(taskRow) });
+    }
+    if (wakes) {
+      this.notifyWaiters(input.recipient);
+    }
+    return event;
+  }
+
+  private buildModelTarget(harnessId: string, rawModel?: string, rawEffort?: string): ModelTarget {
+    if (!rawModel?.trim()) {
+      return {
+        harnessId,
+        providerId: harnessId,
+        modelId: "default",
+        ...(rawEffort ? { thinking: { mode: "effort", effort: rawEffort as NonNullable<ModelTarget["thinking"]>["effort"] } } : {}),
+      };
+    }
+    const parsed = parseModelRef(rawModel, {
+      knownHarnessIds: this.daemon.listAdapters().map((a) => a.harnessId),
+      knownProviderIds: this.daemon.providers.list().map((p) => p.id),
+      defaultExternalHarnessId: harnessId,
+    });
+    const effort = (rawEffort?.trim() || parsed.effort)?.toLowerCase() as
+      | NonNullable<ModelTarget["thinking"]>["effort"]
+      | undefined;
+    return {
+      harnessId,
+      providerId: parsed.providerId === "default" ? harnessId : parsed.providerId,
+      modelId: parsed.modelId || "default",
+      ...(effort ? { thinking: { mode: "effort", effort } } : {}),
+    };
+  }
+
+  /**
+   * Spawns a new bridged subagent task under strict caller identity, monotonic tier,
+   * depth, concurrency, and alias invariants, mirroring 1:1 into `plexus_sessions`.
+   */
+  async spawn(rawInput: unknown): Promise<BridgeTaskRecord> {
+    const input = BridgeSpawnRequestSchema.parse(rawInput);
+    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+    const caller = parsedCaller.raw;
+    const routing = this.daemon.settings.get().subagentRouting;
+
+    let resolvedHarnessId = input.harnessId?.trim() || "";
+    let resolvedModel = input.model?.trim() || undefined;
+    let resolvedEffort = input.effort?.trim() || undefined;
+
+    if (!resolvedHarnessId) {
+      const knownHarnesses = this.daemon.listAdapters().map((a) => a.harnessId);
+      const knownProviders = this.daemon.providers.list().map((p) => p.id);
+      if (!resolvedModel && routing.mode === "native") {
+        throw new BridgeError(
+          400,
+          'Subagent routing mode is "native": pass an explicit harnessId or model when invoking Plexus Bridge, or switch subagentRouting.mode to "plexus_default" or "plexus_only".',
+        );
+      }
+      const fallbackRef = resolvedModel || routing.defaultTarget?.trim();
+      if (!fallbackRef) {
+        throw new BridgeError(
+          400,
+          "harnessId is required unless a default subagent target is configured in Plexus Settings (subagentRouting.defaultTarget)",
+        );
+      }
+      const parsedRef = parseModelRef(fallbackRef, {
+        knownHarnessIds: knownHarnesses,
+        knownProviderIds: knownProviders,
+      });
+      if (!parsedRef.harnessId) {
+        throw new BridgeError(
+          400,
+          `Unable to resolve target runtime harness from "${fallbackRef}"; use canonical "harness:provider/model$effort" format`,
+        );
+      }
+      resolvedHarnessId = parsedRef.harnessId;
+      resolvedModel = parsedRef.baseValue || resolvedModel;
+      resolvedEffort = resolvedEffort || parsedRef.effort;
+    }
+
+    let parentTask: BridgeTaskRecord | undefined;
+    let depth = 0;
+
+    if (parsedCaller.taskId) {
+      const parentRow = this.getTaskRow(parsedCaller.taskId);
+      if (!parentRow) {
+        throw new BridgeError(404, `Parent bridge task "${parsedCaller.taskId}" not found`);
+      }
+      parentTask = decodeTaskRow(parentRow);
+      depth = parentTask.depth + 1;
+      if (depth > this.maxDepth) {
+        throw new BridgeError(
+          400,
+          `Maximum bridge nesting depth (${this.maxDepth}) exceeded by task "${parentTask.taskId}"`,
+        );
+      }
+    }
+
+    const rawCwd =
+      input.cwd?.trim() ||
+      parentTask?.cwd?.trim() ||
+      this.daemon.getLatestHostWorkspaceCwd(parsedCaller.host);
+    if (!rawCwd) {
+      throw new BridgeError(
+        400,
+        "cwd is required: pass the lead agent's active workspace directory",
+      );
+    }
+    const resolvedCwd = resolve(rawCwd);
+
+    const inheritedPolicy = this.daemon.getInheritedHostPermissionPolicy(parsedCaller.host);
+    const effectiveTier: BridgePermissionTier =
+      input.tier ??
+      parentTask?.tier ??
+      (inheritedPolicy ? permissionPolicyToBridgeTier(inheritedPolicy) : undefined) ??
+      routing.defaultTier ??
+      "work";
+
+    if (parentTask && !canDelegateBridgeTier(parentTask.tier, effectiveTier)) {
+      throw new BridgeError(
+        403,
+        `Permission escalation denied: "${parentTask.tier}" task "${parentTask.taskId}" cannot spawn "${effectiveTier}" child`,
+      );
+    }
+
+    const activeCountRow = this.daemon.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM plexus_bridge_tasks WHERE caller = ? AND status IN ('queued', 'running')`,
+      )
+      .get(caller) as { cnt: number };
+    if (Number(activeCountRow.cnt) >= this.maxConcurrentPerCaller) {
+      throw new BridgeError(
+        429,
+        `Caller "${caller}" reached active bridge concurrency limit (${this.maxConcurrentPerCaller})`,
+      );
+    }
+
+    if (input.name) {
+      const existingAlias = this.daemon.db
+        .prepare(`SELECT task_id FROM plexus_bridge_tasks WHERE caller = ? AND name = ?`)
+        .get(caller, input.name) as { task_id: string } | undefined;
+      if (existingAlias) {
+        throw new BridgeError(
+          409,
+          `Task alias "${input.name}" is already in use for caller "${caller}" (${existingAlias.task_id})`,
+        );
+      }
+    }
+
+    const adapter = this.daemon.getAdapter(resolvedHarnessId);
+    if (!adapter || !(await adapter.runtime.isAvailable())) {
+      throw new BridgeError(400, `Harness "${resolvedHarnessId}" is not registered or unavailable`);
+    }
+
+    const taskId = makeTaskId(resolvedHarnessId);
+    const sessionId = `sess_${taskId}`;
+    const modelTarget = this.buildModelTarget(resolvedHarnessId, resolvedModel, resolvedEffort);
+    const { permission, permissionPolicy } = bridgeTierToPermissions(effectiveTier);
+    const now = Date.now();
+    const timeoutMs = input.timeoutMs ?? this.defaultTimeoutMs;
+    const displayRole = input.role?.trim() || input.name || `${resolvedHarnessId} subagent`;
+
+    const sessionRecord: SessionRecord = {
+      sessionId,
+      harnessId: resolvedHarnessId,
+      runtimeTier: adapter.runtime.tier,
+      modelTarget,
+      cwd: resolvedCwd,
+      workspaceMode: "inherit",
+      status: "idle",
+      ...(parentTask ? { parentSessionId: parentTask.sessionId } : {}),
+      role: displayRole,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.daemon.db.transaction(() => {
+      this.daemon.db.run(
+        `INSERT INTO plexus_bridge_tasks (
+          task_id, session_id, name, caller, parent_task_id, depth, harness_id, model_ref, effort,
+          tier, cwd, status, stalled, turns_completed, queued_json, timeout_ms, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, '[]', ?, ?, ?)`,
+        taskId,
+        sessionId,
+        input.name ?? null,
+        caller,
+        parentTask?.taskId ?? null,
+        depth,
+        resolvedHarnessId,
+        resolvedModel ?? null,
+        resolvedEffort ?? null,
+        effectiveTier,
+        resolvedCwd,
+        timeoutMs,
+        now,
+        now,
+      );
+      this.daemon.sessions.upsert(sessionRecord, {
+        mode: "bridge",
+        scopeId: `bridge:${taskId}`,
+        metadata: {
+          bridgeTaskId: taskId,
+          bridgeCaller: caller,
+          bridgeTier: effectiveTier,
+          plexusOwnedNativeSession: true,
+        },
+      });
+    });
+
+    this.recordEvent({
+      taskId,
+      kind: "spawned",
+      recipient: caller,
+      summary: `Spawned ${resolvedHarnessId} (${effectiveTier}) task ${input.name ?? taskId}`,
+      wakesWait: false,
+    });
+
+    const spawned = await adapter.runtime.spawnSession({
+      sessionId,
+      cwd: resolvedCwd,
+      modelTarget,
+      permission,
+      permissionPolicy,
+      ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+      ...(parentTask ? { parentSessionId: parentTask.sessionId } : {}),
+      role: displayRole,
+      envOverrides: {
+        PLEXUS_BRIDGE_TASK_ID: taskId,
+        PLEXUS_HOME: this.daemon.paths.homeDir,
+      },
+    });
+
+    this.daemon.sessions.upsert(spawned, {
+      mode: "bridge",
+      scopeId: `bridge:${taskId}`,
+      metadata: {
+        bridgeTaskId: taskId,
+        bridgeCaller: caller,
+        bridgeTier: effectiveTier,
+        plexusOwnedNativeSession: true,
+      },
+    });
+
+    // Launch initial turn asynchronously without blocking caller spawn receipt.
+    this.launchTurnLoop(taskId, input.prompt, timeoutMs);
+
+    return decodeTaskRow(this.getTaskRow(taskId)!);
+  }
+
+  /**
+   * Sends a follow-up prompt (live steer if running & supported, queue if running without steer,
+   * or native resume if idle/failed/interrupted/cancelled) and optionally updates idle permission tier.
+   */
+  async send(
+    taskRef: string,
+    rawInput: unknown,
+  ): Promise<{ task: BridgeTaskRecord; delivery: "steered" | "queued" | "resumed" | "tier_updated" }> {
+    const input = BridgeSendRequestSchema.parse(rawInput);
+    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+    const task = this.resolveTask(taskRef, parsedCaller.raw);
+    if (!task) {
+      throw new BridgeError(404, `Bridge task "${taskRef}" not found`);
+    }
+
+    return this.daemon.lanes.enqueue(`bridge-task:${task.taskId}`, async () => {
+      const freshRow = this.getTaskRow(task.taskId);
+      if (!freshRow) throw new BridgeError(404, `Bridge task "${task.taskId}" not found`);
+      const fresh = decodeTaskRow(freshRow);
+      const queued = parseQueuedPrompts(freshRow.queued_json);
+
+      if (input.tier && input.tier !== fresh.tier) {
+        if (fresh.status === "running" || fresh.status === "queued" || this.activeRuns.has(fresh.taskId)) {
+          throw new BridgeError(409, `Cannot change tier while task "${fresh.taskId}" is active`);
+        }
+        if (queued.length > 0) {
+          throw new BridgeError(409, `Cannot change tier while task "${fresh.taskId}" has queued input`);
+        }
+        if (fresh.parentTaskId) {
+          const parentRow = this.getTaskRow(fresh.parentTaskId);
+          if (parentRow && !canDelegateBridgeTier(parentRow.tier, input.tier)) {
+            throw new BridgeError(
+              403,
+              `Cannot raise tier to "${input.tier}" above parent tier "${parentRow.tier}"`,
+            );
+          }
+        }
+        const childRows = this.daemon.db
+          .prepare(`SELECT task_id, tier FROM plexus_bridge_tasks WHERE parent_task_id = ?`)
+          .all(fresh.taskId) as Array<{ task_id: string; tier: BridgePermissionTier }>;
+        for (const child of childRows) {
+          if (BRIDGE_TIER_RANK[child.tier] > BRIDGE_TIER_RANK[input.tier]) {
+            throw new BridgeError(
+              409,
+              `Cannot lower tier to "${input.tier}" below child "${child.task_id}" tier "${child.tier}"`,
+            );
+          }
+        }
+        this.daemon.db.run(
+          `UPDATE plexus_bridge_tasks SET tier = ?, updated_at = ? WHERE task_id = ?`,
+          input.tier,
+          Date.now(),
+          fresh.taskId,
+        );
+      }
+
+      if (!input.prompt?.trim()) {
+        return { task: decodeTaskRow(this.getTaskRow(fresh.taskId)!), delivery: "tier_updated" };
+      }
+
+      const prompt = input.prompt.trim();
+      const adapter = this.daemon.getAdapter(fresh.harnessId);
+      if (!adapter || !(await adapter.runtime.isAvailable())) {
+        throw new BridgeError(400, `Harness "${fresh.harnessId}" is unavailable`);
+      }
+
+      const active = this.activeRuns.get(fresh.taskId);
+      if (active) {
+        if (adapter.runtime.steerTurn) {
+          try {
+            await adapter.runtime.steerTurn(fresh.sessionId, prompt);
+            this.daemon.transcripts.append(
+              {
+                sessionId: fresh.sessionId,
+                turnIndex: fresh.turnsCompleted + 1,
+                timestamp: Date.now(),
+                kind: "user_message",
+                text: prompt,
+              },
+              { scopeId: `bridge:${fresh.taskId}` },
+            );
+            this.recordEvent({
+              taskId: fresh.taskId,
+              kind: "steered",
+              recipient: fresh.caller,
+              summary: `Steered active turn on ${fresh.name ?? fresh.taskId}`,
+              body: prompt,
+              wakesWait: false,
+            });
+            return { task: decodeTaskRow(this.getTaskRow(fresh.taskId)!), delivery: "steered" };
+          } catch {
+            // Fall through cleanly to persistent queue if backend refuses mid-turn steer.
+          }
+        }
+
+        const nextQueue = [...queued, prompt];
+        this.daemon.db.run(
+          `UPDATE plexus_bridge_tasks SET queued_json = ?, updated_at = ? WHERE task_id = ?`,
+          JSON.stringify(nextQueue),
+          Date.now(),
+          fresh.taskId,
+        );
+        return { task: decodeTaskRow(this.getTaskRow(fresh.taskId)!), delivery: "queued" };
+      }
+
+      // Idle / failed / interrupted / cancelled / waiting -> resume native session & launch turn.
+      const updated = decodeTaskRow(this.getTaskRow(fresh.taskId)!);
+      const liveStatus = await adapter.runtime.getSessionStatus(updated.sessionId);
+      if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
+        const storedSession = this.daemon.sessions.get(updated.sessionId);
+        const { permission, permissionPolicy } = bridgeTierToPermissions(updated.tier);
+        const target =
+          storedSession?.modelTarget ??
+          this.buildModelTarget(updated.harnessId, updated.modelRef, updated.effort);
+        const bridgeEnvOverrides = {
+          PLEXUS_BRIDGE_TASK_ID: updated.taskId,
+          PLEXUS_HOME: this.daemon.paths.homeDir,
+        };
+        const revived =
+          storedSession?.nativeSessionId && adapter.runtime.resumeSession
+            ? await adapter.runtime.resumeSession({
+                sessionId: updated.sessionId,
+                nativeSessionId: storedSession.nativeSessionId,
+                cwd: updated.cwd,
+                modelTarget: target,
+                permission,
+                permissionPolicy,
+                ...(storedSession.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
+                ...(storedSession.role ? { role: storedSession.role } : {}),
+                envOverrides: bridgeEnvOverrides,
+              })
+            : await adapter.runtime.spawnSession({
+                sessionId: updated.sessionId,
+                cwd: updated.cwd,
+                modelTarget: target,
+                permission,
+                permissionPolicy,
+                ...(storedSession?.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
+                ...(storedSession?.role ? { role: storedSession.role } : {}),
+                envOverrides: bridgeEnvOverrides,
+              });
+        this.daemon.sessions.upsert(revived, {
+          mode: "bridge",
+          scopeId: `bridge:${updated.taskId}`,
+          metadata: {
+            bridgeTaskId: updated.taskId,
+            bridgeCaller: updated.caller,
+            bridgeTier: updated.tier,
+            plexusOwnedNativeSession: true,
+          },
+        });
+      }
+
+      this.launchTurnLoop(
+        updated.taskId,
+        prompt,
+        input.timeoutMs ?? updated.timeoutMs ?? this.defaultTimeoutMs,
+      );
+      return { task: decodeTaskRow(this.getTaskRow(updated.taskId)!), delivery: "resumed" };
+    });
+  }
+
+  private launchTurnLoop(taskId: string, initialPrompt: string, timeoutMs: number): void {
+    const loop = this.executeTurnLoop(taskId, initialPrompt, timeoutMs).finally(() => {
+      this.activeLoops.delete(loop);
+    });
+    this.activeLoops.add(loop);
+  }
+
+  private async executeTurnLoop(
+    taskId: string,
+    initialPrompt: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    let nextPrompt: string | undefined = initialPrompt;
+    while (nextPrompt !== undefined) {
+      if (this.disposed || !this.daemon.db.isOpen) return;
+      const prompt = nextPrompt;
+      nextPrompt = undefined;
+
+      const row = this.getTaskRow(taskId);
+      if (!row) return;
+      const task = decodeTaskRow(row);
+      const adapter = this.daemon.getAdapter(task.harnessId);
+      if (!adapter) return;
+
+      const turnNumber = task.turnsCompleted + 1;
+      const now = Date.now();
+      this.daemon.db.run(
+        `UPDATE plexus_bridge_tasks SET status = 'running', stalled = 0, updated_at = ? WHERE task_id = ?`,
+        now,
+        taskId,
+      );
+      this.daemon.sessions.updateStatus(task.sessionId, "running", now);
+      this.daemon.transcripts.append(
+        {
+          sessionId: task.sessionId,
+          turnIndex: turnNumber,
+          timestamp: now,
+          kind: "user_message",
+          text: prompt,
+        },
+        { scopeId: `bridge:${taskId}` },
+      );
+      this.recordEvent({
+        taskId,
+        kind: "turn_started",
+        recipient: task.caller,
+        summary: `Turn ${turnNumber} started`,
+        turn: turnNumber,
+        wakesWait: false,
+      });
+
+      const abortController = new AbortController();
+      let timedOut = false;
+      const runEntry: ActiveBridgeRun = {
+        abortController,
+        lastProgressAt: Date.now(),
+      };
+      this.activeRuns.set(taskId, runEntry);
+
+      const armStallTimer = () => {
+        if (runEntry.stallTimer) clearTimeout(runEntry.stallTimer);
+        runEntry.stallTimer = setTimeout(() => {
+          if (!this.activeRuns.has(taskId)) return;
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET stalled = 1, updated_at = ? WHERE task_id = ?`,
+            Date.now(),
+            taskId,
+          );
+          this.recordEvent({
+            taskId,
+            kind: "stalled",
+            recipient: task.caller,
+            summary: `Task ${task.name ?? taskId} has reported no progress for ${Math.round(this.stallTimeoutMs / 1000)}s`,
+            turn: turnNumber,
+            wakesWait: true,
+          });
+        }, this.stallTimeoutMs);
+        runEntry.stallTimer.unref?.();
+      };
+      armStallTimer();
+
+      runEntry.turnTimer = setTimeout(() => {
+        timedOut = true;
+        abortController.abort();
+      }, timeoutMs);
+      runEntry.turnTimer.unref?.();
+
+      await this.daemon.turnRollback.beginTurn({
+        sessionId: task.sessionId,
+        cwd: task.cwd,
+        workspaceMode: "inherit",
+        turnIndex: turnNumber,
+      });
+
+      let streamedText = false;
+      try {
+        const outcome = await adapter.runtime.sendTurn(
+          {
+            sessionId: task.sessionId,
+            prompt,
+            signal: abortController.signal,
+          },
+          (evt) => {
+            if (this.disposed || !this.daemon.db.isOpen) return;
+            if (evt.kind === "token") {
+              streamedText = true;
+            }
+            if (evt.kind === "token" || evt.kind === "reasoning" || evt.kind === "tool_start" || evt.kind === "tool_end") {
+              runEntry.lastProgressAt = Date.now();
+              armStallTimer();
+            }
+            if (evt.kind === "tool_start") {
+              const toolName = String(evt.data.toolName ?? "tool");
+              const target = typeof evt.data.target === "string" ? evt.data.target : undefined;
+              if (target && /write|edit|patch|create|save|append|delete|remove|rm|move/i.test(toolName)) {
+                this.daemon.turnRollback.recordBeforeWrite(task.sessionId, target);
+              }
+            }
+            recordTurnRuntimeEvent({
+              transcripts: this.daemon.transcripts,
+              sessionId: task.sessionId,
+              turnIndex: turnNumber,
+              scopeId: `bridge:${taskId}`,
+              event: evt,
+            });
+          },
+        );
+
+        if (this.disposed || !this.daemon.db.isOpen) return;
+        const doneAt = Date.now();
+        if (outcome.text && !streamedText) {
+          this.daemon.transcripts.append(
+            {
+              sessionId: task.sessionId,
+              turnIndex: turnNumber,
+              timestamp: doneAt,
+              kind: "text",
+              text: outcome.text,
+            },
+            { scopeId: `bridge:${taskId}` },
+          );
+        }
+
+        if (timedOut) {
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET status = 'interrupted', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
+            `Timed out after ${timeoutMs}ms`,
+            doneAt,
+            taskId,
+          );
+          this.daemon.sessions.updateStatus(task.sessionId, "idle", doneAt);
+          this.recordEvent({
+            taskId,
+            kind: "interrupted",
+            recipient: task.caller,
+            summary: `Task ${task.name ?? taskId} timed out after ${Math.round(timeoutMs / 1000)}s (resumable via send)`,
+            turn: turnNumber,
+            wakesWait: true,
+          });
+          this.notifyWaiters(task.caller);
+          return;
+        }
+
+        if (outcome.status === "cancelled" || abortController.signal.aborted) {
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET status = 'cancelled', stalled = 0, updated_at = ? WHERE task_id = ?`,
+            doneAt,
+            taskId,
+          );
+          this.daemon.sessions.updateStatus(task.sessionId, "cancelled", doneAt);
+          this.notifyWaiters(task.caller);
+          return;
+        }
+
+        if (outcome.status === "failed") {
+          const errText = outcome.error ?? "Turn failed";
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET status = 'failed', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
+            errText,
+            doneAt,
+            taskId,
+          );
+          this.daemon.sessions.updateStatus(task.sessionId, "failed", doneAt);
+          this.recordEvent({
+            taskId,
+            kind: "failed",
+            recipient: task.caller,
+            summary: `Turn ${turnNumber} failed: ${errText.slice(0, 180)}`,
+            body: errText,
+            turn: turnNumber,
+            wakesWait: true,
+          });
+          this.notifyWaiters(task.caller);
+          return;
+        }
+
+        const pendingQuestions = this.daemon.interactions.list({
+          scope: `bridge:${taskId}`,
+          status: "pending",
+        });
+        const nextStatus: BridgeTaskStatus = pendingQuestions.length > 0 ? "waiting" : "idle";
+        this.daemon.db.run(
+          `UPDATE plexus_bridge_tasks
+           SET status = ?, stalled = 0, turns_completed = ?, last_result = ?, last_error = NULL, updated_at = ?
+           WHERE task_id = ?`,
+          nextStatus,
+          turnNumber,
+          outcome.text,
+          doneAt,
+          taskId,
+        );
+        this.daemon.sessions.updateStatus(task.sessionId, "idle", doneAt);
+        const firstLine = outcome.text.trim().split(/\r?\n/)[0]?.slice(0, 180) || "Completed";
+        this.recordEvent({
+          taskId,
+          kind: "turn_ended",
+          recipient: task.caller,
+          summary: firstLine,
+          body: outcome.text,
+          turn: turnNumber,
+          wakesWait: true,
+        });
+      } catch (err) {
+        if (this.disposed || !this.daemon.db.isOpen) return;
+        const errText = err instanceof Error ? err.message : String(err);
+        const failAt = Date.now();
+        this.daemon.db.run(
+          `UPDATE plexus_bridge_tasks SET status = 'failed', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
+          errText,
+          failAt,
+          taskId,
+        );
+        this.daemon.sessions.updateStatus(task.sessionId, "failed", failAt);
+        this.recordEvent({
+          taskId,
+          kind: "failed",
+          recipient: task.caller,
+          summary: errText.slice(0, 180),
+          body: errText,
+          turn: turnNumber,
+          wakesWait: true,
+        });
+      } finally {
+        if (runEntry.turnTimer) clearTimeout(runEntry.turnTimer);
+        if (runEntry.stallTimer) clearTimeout(runEntry.stallTimer);
+        this.activeRuns.delete(taskId);
+      }
+
+      // Drain next queued follow-up prompt atomically if any.
+      if (this.disposed || !this.daemon.db.isOpen) return;
+      const postRow = this.getTaskRow(taskId);
+      if (postRow && (postRow.status === "idle" || postRow.status === "waiting")) {
+        const queued = parseQueuedPrompts(postRow.queued_json);
+        if (queued.length > 0) {
+          nextPrompt = queued.shift();
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET queued_json = ?, updated_at = ? WHERE task_id = ?`,
+            JSON.stringify(queued),
+            Date.now(),
+            taskId,
+          );
+          continue;
+        }
+      }
+      this.notifyWaiters(task.caller);
+    }
+  }
+
+  /**
+   * Lists unread events for a caller WITHOUT advancing cursors.
+   */
+  listUnreadEvents(
+    callerInput: string,
+    opts: { taskIds?: readonly string[]; actionableOnly?: boolean } = {},
+  ): BridgeEventRecord[] {
+    const caller = parseCallerIdentity(callerInput).raw;
+    const taskFilter = opts.taskIds && opts.taskIds.length > 0 ? new Set(opts.taskIds) : undefined;
+    const rows = this.daemon.db
+      .prepare(
+        `SELECT e.*
+         FROM plexus_bridge_events e
+         LEFT JOIN plexus_bridge_cursors c
+           ON c.caller = e.recipient AND c.task_id = e.task_id
+         WHERE e.recipient = ?
+           AND e.seq > COALESCE(c.last_seq, 0)
+           AND e.delivered_batch_id IS NULL
+           ${opts.actionableOnly ? "AND e.wakes_wait = 1" : ""}
+         ORDER BY e.seq ASC`,
+      )
+      .all(caller) as unknown as RawBridgeEventRow[];
+    const decoded = rows.map(decodeEventRow);
+    return taskFilter ? decoded.filter((e) => taskFilter.has(e.taskId)) : decoded;
+  }
+
+  private hasActiveTasksForCaller(caller: string, taskIds?: readonly string[]): boolean {
+    if (taskIds && taskIds.length > 0) {
+      const placeholders = taskIds.map(() => "?").join(", ");
+      const row = this.daemon.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM plexus_bridge_tasks
+           WHERE caller = ? AND task_id IN (${placeholders}) AND status IN ('queued', 'running')`,
+        )
+        .get(caller, ...taskIds) as { cnt: number };
+      return Number(row.cnt) > 0;
+    }
+    const row = this.daemon.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM plexus_bridge_tasks WHERE caller = ? AND status IN ('queued', 'running')`,
+      )
+      .get(caller) as { cnt: number };
+    return Number(row.cnt) > 0;
+  }
+
+  /**
+   * Non-consuming wait: never advances cursors.
+   * Exit codes follow Axiopera semantics: `0` = unread actionable events ready, `3` = timed out,
+   * `4` = nothing unread and no active tasks running.
+   */
+  async wait(rawInput: unknown): Promise<BridgeWaitResult> {
+    const input = BridgeWaitRequestSchema.parse(rawInput);
+    const caller = parseCallerIdentity(input.caller ?? "user").raw;
+    const resolvedTaskIds = input.taskIds?.map((ref) => this.resolveTask(ref, caller)?.taskId ?? ref);
+
+    const checkNow = (): BridgeWaitResult | undefined => {
+      const unread = this.listUnreadEvents(caller, {
+        taskIds: resolvedTaskIds,
+        actionableOnly: true,
+      });
+      if (unread.length > 0) {
+        const summary = buildPendingReminderSummary(caller, unread);
+        return {
+          status: "ready",
+          exitCode: 0,
+          caller,
+          count: summary.count,
+          lines: summary.lines,
+          hint: summary.hint,
+        };
+      }
+      if (!this.hasActiveTasksForCaller(caller, resolvedTaskIds)) {
+        return {
+          status: "idle_empty",
+          exitCode: 4,
+          caller,
+          count: 0,
+          lines: [],
+          hint: "",
+        };
+      }
+      return undefined;
+    };
+
+    const immediate = checkNow();
+    if (immediate) return immediate;
+    if (input.timeoutMs === 0) {
+      return { status: "timeout", exitCode: 3, caller, count: 0, lines: [], hint: "" };
+    }
+
+    return new Promise<BridgeWaitResult>((resolveWait) => {
+      let done = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        const set = this.waiters.get(caller);
+        if (set) {
+          set.delete(onSignal);
+          if (set.size === 0) this.waiters.delete(caller);
+        }
+      };
+      const onSignal = () => {
+        if (done) return;
+        const result = checkNow();
+        if (result) {
+          done = true;
+          cleanup();
+          resolveWait(result);
+        }
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        const lastCheck = checkNow();
+        resolveWait(
+          lastCheck ?? { status: "timeout", exitCode: 3, caller, count: 0, lines: [], hint: "" },
+        );
+      }, input.timeoutMs);
+      timer.unref?.();
+
+      let set = this.waiters.get(caller);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(caller, set);
+      }
+      set.add(onSignal);
+    });
+  }
+
+  /**
+   * Non-blocking exact-once inbox collection:
+   * - Serialized per caller via `SessionLaneRegistry`
+   * - Packs by urgency (`approval_request > question > failed > turn_ended > note`) within `maxTokens`
+   * - Escapes closing envelope tags
+   * - Advances `(caller, task_id)` cursors and writes an auditable delivery batch atomically
+   */
+  async inbox(rawInput: unknown): Promise<BridgeInboxResult> {
+    const input = BridgeInboxRequestSchema.parse(rawInput);
+    const caller = parseCallerIdentity(input.caller ?? "user").raw;
+    const resolvedTaskIds = input.taskIds?.map((ref) => this.resolveTask(ref, caller)?.taskId ?? ref);
+
+    return this.daemon.lanes.enqueue(`bridge-inbox:${caller}`, async () => {
+      const unread = this.listUnreadEvents(caller, {
+        taskIds: resolvedTaskIds,
+        actionableOnly: false,
+      });
+      // Filter to deliverable event kinds (exclude purely internal lifecycle logs like spawned/turn_started).
+      const deliverable = unread.filter(
+        (e) => ACTIONABLE_BRIDGE_EVENT_KINDS.has(e.kind) || e.kind === "note",
+      );
+
+      const batchId = makeBatchId();
+      if (deliverable.length === 0) {
+        // Still advance cursors past non-deliverable lifecycle noise so queries stay fast.
+        if (unread.length > 0) {
+          const maxByTask = new Map<string, number>();
+          for (const e of unread) {
+            maxByTask.set(e.taskId, Math.max(maxByTask.get(e.taskId) ?? 0, e.seq));
+          }
+          const now = Date.now();
+          this.daemon.db.transaction(() => {
+            for (const [tid, seq] of maxByTask) {
+              this.daemon.db.run(
+                `INSERT INTO plexus_bridge_cursors (caller, task_id, last_seq, updated_at)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(caller, task_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq), updated_at = excluded.updated_at`,
+                caller,
+                tid,
+                seq,
+                now,
+              );
+            }
+          });
+        }
+        return {
+          batchId,
+          caller,
+          items: [],
+          remainingCount: 0,
+          estimatedTokens: 0,
+          formatted: "",
+        };
+      }
+
+      const packed = packBridgeInboxItems(deliverable, input.maxTokens);
+      const deliveredSeqsByTask = new Map<string, number[]>();
+      const deliveredTurnsByTask = new Map<string, number[]>();
+      for (const item of packed.items) {
+        const list = deliveredSeqsByTask.get(item.event.taskId) ?? [];
+        list.push(item.event.seq);
+        deliveredSeqsByTask.set(item.event.taskId, list);
+        if (item.event.kind === "turn_ended" && item.event.turn !== undefined) {
+          const turns = deliveredTurnsByTask.get(item.event.taskId) ?? [];
+          turns.push(item.event.turn);
+          deliveredTurnsByTask.set(item.event.taskId, turns);
+        }
+      }
+
+      // Compute safe contiguous cursor advance per task (never skip an undelivered earlier event on the same task).
+      const deliveredSet = new Set(packed.items.map((x) => x.event.seq));
+      const allByTask = new Map<string, BridgeEventRecord[]>();
+      for (const e of unread) {
+        const list = allByTask.get(e.taskId) ?? [];
+        list.push(e);
+        allByTask.set(e.taskId, list);
+      }
+
+      const now = Date.now();
+      this.daemon.db.transaction(() => {
+        for (const item of packed.items) {
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_events SET delivered_batch_id = ? WHERE seq = ?`,
+            batchId,
+            item.event.seq,
+          );
+        }
+        for (const [tid, taskEvents] of allByTask) {
+          let newCursor = 0;
+          for (const e of taskEvents) {
+            const isDeliverable = ACTIONABLE_BRIDGE_EVENT_KINDS.has(e.kind) || e.kind === "note";
+            if (!isDeliverable || deliveredSet.has(e.seq)) {
+              newCursor = Math.max(newCursor, e.seq);
+            } else {
+              break;
+            }
+          }
+          if (newCursor > 0) {
+            this.daemon.db.run(
+              `INSERT INTO plexus_bridge_cursors (caller, task_id, last_seq, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(caller, task_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq), updated_at = excluded.updated_at`,
+              caller,
+              tid,
+              newCursor,
+              now,
+            );
+          }
+        }
+        for (const [tid, seqs] of deliveredSeqsByTask) {
+          this.daemon.db.run(
+            `INSERT INTO plexus_bridge_deliveries (
+              batch_id, caller, task_id, via, event_seqs_json, result_turns_json, created_at
+            ) VALUES (?, ?, ?, 'inbox', ?, ?, ?)`,
+            batchId,
+            caller,
+            tid,
+            JSON.stringify(seqs),
+            JSON.stringify(deliveredTurnsByTask.get(tid) ?? []),
+            now,
+          );
+        }
+      });
+
+      const parts = packed.items.map((x) => x.formatted);
+      if (packed.remainingCount > 0) {
+        parts.push(`[${packed.remainingCount} more unread event(s) remaining — run \`plexus inbox\` again]`);
+      }
+
+      return {
+        batchId,
+        caller,
+        items: packed.items,
+        remainingCount: packed.remainingCount,
+        estimatedTokens: packed.estimatedTokens,
+        formatted: parts.join("\n\n"),
+      };
+    });
+  }
+
+  /** Zero-side-effect summary for lightweight host PostToolUse hooks (never advances cursors). */
+  getPendingSummary(callerInput: string, maxLines = 10): PendingReminderSummary {
+    const caller = parseCallerIdentity(callerInput).raw;
+    const unread = this.listUnreadEvents(caller, { actionableOnly: true });
+    return buildPendingReminderSummary(caller, unread, maxLines);
+  }
+
+  /** Subagent non-blocking question to parent (also visible in Plexus Needs You). */
+  ask(rawInput: unknown): { qid: string; taskId: string; recipient: string } {
+    const input = BridgeAskRequestSchema.parse(rawInput);
+    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+    if (!parsedCaller.taskId) {
+      throw new BridgeError(400, "Only a running bridge subagent task can invoke `ask`");
+    }
+    const row = this.getTaskRow(parsedCaller.taskId);
+    if (!row) {
+      throw new BridgeError(404, `Bridge task "${parsedCaller.taskId}" not found`);
+    }
+    const task = decodeTaskRow(row);
+    const qid = `bq_${randomBytes(4).toString("hex")}`;
+
+    this.daemon.interactions.raise({
+      interactionId: qid,
+      scope: `bridge:${task.taskId}`,
+      sourceKind: "broker_escalation",
+      sessionId: task.sessionId,
+      parentSessionId: task.parentTaskId ? `sess_${task.parentTaskId}` : undefined,
+      actorName: task.name ?? task.taskId,
+      title: `Question from ${task.name ?? task.taskId}`,
+      prompt: input.question,
+      ...(input.context ? { context: input.context } : {}),
+    });
+
+    this.recordEvent({
+      taskId: task.taskId,
+      kind: "question",
+      recipient: task.caller,
+      summary: input.question.slice(0, 180),
+      body: input.context ? `${input.question}\n\n${input.context}` : input.question,
+      refId: qid,
+      wakesWait: true,
+    });
+
+    return { qid, taskId: task.taskId, recipient: task.caller };
+  }
+
+  /** Replies to a subagent question, resolving Needs You idempotently and steering/resuming the subagent. */
+  async reply(
+    qid: string,
+    answer: string,
+    callerInput = "user",
+  ): Promise<{ ok: true; qid: string; taskId: string; delivery: string }> {
+    const interaction = this.daemon.interactions.get(qid);
+    if (!interaction) {
+      throw new BridgeError(404, `Question "${qid}" not found`);
+    }
+    const taskId = interaction.scope.startsWith("bridge:")
+      ? interaction.scope.slice("bridge:".length)
+      : "";
+    if (!taskId) {
+      throw new BridgeError(400, `Interaction "${qid}" does not belong to a bridge task`);
+    }
+    if (interaction.status === "pending" || interaction.status === "escalated") {
+      this.daemon.interactions.respond(
+        qid,
+        { outcome: "answered", value: answer.slice(0, 256), text: answer, reason: answer.slice(0, 4_096) },
+        callerInput,
+      );
+    }
+    const sent = await this.send(taskId, {
+      prompt: `[Answer to ${qid}]\n${answer}`,
+      caller: callerInput,
+    });
+    return { ok: true, qid, taskId, delivery: sent.delivery };
+  }
+
+  /** Peer-to-peer note between sibling subagents with quiet (non-waking) CC to their parent. */
+  async tell(rawInput: unknown): Promise<{ ok: true; targetTaskId: string; ccRecipient: string; delivery: string }> {
+    const input = BridgeTellRequestSchema.parse(rawInput);
+    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+    const fromTaskId = input.fromTaskId ?? parsedCaller.taskId;
+    const senderTask = fromTaskId ? this.resolveTask(fromTaskId) : undefined;
+    const target = this.resolveTask(input.targetTask, senderTask?.caller ?? parsedCaller.raw);
+    if (!target) {
+      throw new BridgeError(404, `Target sibling task "${input.targetTask}" not found`);
+    }
+
+    const fromLabel = senderTask?.name ?? senderTask?.taskId ?? parsedCaller.raw;
+    const sent = await this.send(target.taskId, {
+      prompt: `[Note from ${fromLabel}]\n${input.message}`,
+      caller: target.caller,
+    });
+
+    // Quiet CC to parent: wakesWait=false so parent gets it on next inbox without spurious wait wakeup.
+    this.recordEvent({
+      taskId: target.taskId,
+      kind: "note",
+      recipient: target.caller,
+      summary: `Note from ${fromLabel} -> ${target.name ?? target.taskId}: ${input.message.slice(0, 140)}`,
+      body: input.message,
+      fromTaskId: senderTask?.taskId,
+      wakesWait: false,
+    });
+
+    return {
+      ok: true,
+      targetTaskId: target.taskId,
+      ccRecipient: target.caller,
+      delivery: sent.delivery,
+    };
+  }
+
+  /**
+   * Routes a runtime permission request from a bridged session to BOTH the nearest `full`-tier
+   * ancestor / lead caller (`plexus approve/deny`) AND Plexus `Needs You`, settling once.
+   */
+  routePermissionRequest(
+    taskId: string,
+    req: RuntimePermissionRequest,
+    signal: AbortSignal,
+  ): Promise<RuntimePermissionDecision> {
+    const row = this.getTaskRow(taskId);
+    if (!row) {
+      return Promise.resolve({ outcome: "cancelled" });
+    }
+    const task = decodeTaskRow(row);
+    const approver = this.resolveApprover(task);
+    const reqId = `bap_${randomBytes(4).toString("hex")}`;
+
+    const raised = this.daemon.interactions.raise({
+      interactionId: reqId,
+      scope: `bridge:${task.taskId}`,
+      sourceKind: "acp_permission",
+      sessionId: req.sessionId,
+      parentSessionId: req.parentSessionId,
+      actorName: task.name ?? task.taskId,
+      title: req.title,
+      prompt: req.title,
+      context: req.toolCall ? JSON.stringify(req.toolCall, null, 2) : undefined,
+      options: req.options.map((opt) => ({
+        value: opt.optionId,
+        label: opt.name,
+        optionId: opt.optionId,
+        kind:
+          opt.kind === "allow_once" ||
+          opt.kind === "allow_always" ||
+          opt.kind === "reject_once" ||
+          opt.kind === "reject_always"
+            ? opt.kind
+            : undefined,
+      })),
+    });
+
+    this.recordEvent({
+      taskId: task.taskId,
+      kind: "approval_request",
+      recipient: approver,
+      summary: req.title,
+      body: req.toolCall ? `${req.title}\n${JSON.stringify(req.toolCall, null, 2)}` : req.title,
+      refId: reqId,
+      wakesWait: true,
+    });
+
+    return new Promise<RuntimePermissionDecision>((resolveDecision) => {
+      const waitAc = new AbortController();
+      const timeoutTimer = setTimeout(() => waitAc.abort(), 120_000);
+      timeoutTimer.unref?.();
+
+      const entry: PendingBridgeApproval = {
+        reqId,
+        interactionId: raised.record.interactionId,
+        taskId: task.taskId,
+        approver,
+        resolve: resolveDecision,
+        resolved: false,
+      };
+      this.pendingApprovals.set(reqId, entry);
+
+      const finish = (decision: RuntimePermissionDecision) => {
+        if (entry.resolved) return;
+        entry.resolved = true;
+        clearTimeout(timeoutTimer);
+        this.pendingApprovals.delete(reqId);
+        resolveDecision(decision);
+      };
+
+      if (signal.aborted) {
+        this.daemon.interactions.cancel(raised.record.interactionId, "upstream_withdrawn");
+        finish({ outcome: "cancelled" });
+        return;
+      }
+      signal.addEventListener(
+        "abort",
+        () => {
+          waitAc.abort();
+          this.daemon.interactions.cancel(raised.record.interactionId, "upstream_withdrawn");
+          finish({ outcome: "cancelled" });
+        },
+        { once: true },
+      );
+
+      // Also listen to Needs You resolution so human UI approval settles immediately.
+      void raised
+        .waitForDecision(waitAc.signal)
+        .then((decision) => {
+          if (decision.outcome === "selected" || decision.outcome === "answered") {
+            const optionId = decision.optionId ?? decision.value ?? req.options[0]?.optionId;
+            if (optionId) {
+              finish({ outcome: "selected", optionId });
+              return;
+            }
+          }
+          finish({ outcome: "cancelled" });
+        })
+        .catch(() => {
+          finish({ outcome: "cancelled" });
+        });
+    });
+  }
+
+  /** Approves or denies a pending bridge approval request from CLI/MCP. */
+  resolveApproval(
+    reqId: string,
+    allow: boolean,
+    opts: { caller?: string; reason?: string } = {},
+  ): { ok: true; reqId: string; decision: "approved" | "denied" } {
+    const parsedCaller = parseCallerIdentity(opts.caller ?? "user");
+    const entry = this.pendingApprovals.get(reqId);
+    const interaction = this.daemon.interactions.get(reqId);
+    if (!entry && !interaction) {
+      throw new BridgeError(404, `Approval request "${reqId}" not found`);
+    }
+    if (entry && !parsedCaller.isUser && parsedCaller.raw !== entry.approver && parsedCaller.taskId) {
+      throw new BridgeError(403, `Caller "${parsedCaller.raw}" is not authorized to decide "${reqId}"`);
+    }
+
+    const optionId = allow ? "allow_once" : "reject_once";
+    if (interaction && (interaction.status === "pending" || interaction.status === "escalated")) {
+      this.daemon.interactions.respond(
+        reqId,
+        {
+          outcome: "selected",
+          value: optionId,
+          optionId,
+          ...(opts.reason ? { reason: opts.reason } : {}),
+        },
+        parsedCaller.raw,
+      );
+    }
+    if (entry && !entry.resolved) {
+      entry.resolved = true;
+      this.pendingApprovals.delete(reqId);
+      entry.resolve({ outcome: "selected", optionId });
+    }
+    return { ok: true, reqId, decision: allow ? "approved" : "denied" };
+  }
+
+  /** Recursively cancels a task and all of its active descendants. */
+  async cancel(taskRef: string, callerInput = "user"): Promise<{ cancelled: string[] }> {
+    const caller = parseCallerIdentity(callerInput).raw;
+    const root = this.resolveTask(taskRef, caller);
+    if (!root) {
+      throw new BridgeError(404, `Bridge task "${taskRef}" not found`);
+    }
+
+    // BFS collect full descendant subtree.
+    const subtree: BridgeTaskRecord[] = [root];
+    const queue = [root.taskId];
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      const children = this.daemon.db
+        .prepare(`SELECT * FROM plexus_bridge_tasks WHERE parent_task_id = ?`)
+        .all(parentId) as unknown as RawBridgeTaskRow[];
+      for (const childRow of children) {
+        const child = decodeTaskRow(childRow);
+        subtree.push(child);
+        queue.push(child.taskId);
+      }
+    }
+
+    const cancelledIds: string[] = [];
+    const now = Date.now();
+    // Cancel leaves first up to root so descendants stop cleanly before parent returns.
+    for (const node of [...subtree].reverse()) {
+      const active = this.activeRuns.get(node.taskId);
+      if (active) {
+        active.abortController.abort();
+      }
+      const adapter = this.daemon.getAdapter(node.harnessId);
+      if (adapter) {
+        await adapter.runtime.cancelSession(node.sessionId).catch(() => {});
+      }
+      this.daemon.db.run(
+        `UPDATE plexus_bridge_tasks SET status = 'cancelled', stalled = 0, queued_json = '[]', updated_at = ? WHERE task_id = ?`,
+        now,
+        node.taskId,
+      );
+      this.daemon.sessions.updateStatus(node.sessionId, "cancelled", now);
+      // Caller-initiated cancel is quiet; third-party cancel wakes owner.
+      const wakes = node.caller !== caller;
+      this.recordEvent({
+        taskId: node.taskId,
+        kind: "cancelled",
+        recipient: node.caller,
+        summary: `Task ${node.name ?? node.taskId} cancelled by ${caller}`,
+        wakesWait: wakes,
+      });
+      cancelledIds.push(node.taskId);
+    }
+
+    return { cancelled: cancelledIds };
+  }
+
+  /** Garbage-collects settled tasks with no active descendants and no pending approvals. */
+  gc(opts: { caller?: string; olderThanMs?: number } = {}): { removed: string[] } {
+    const parsedCaller = parseCallerIdentity(opts.caller ?? "user");
+    if (parsedCaller.taskId) {
+      throw new BridgeError(403, `Bridge subagent "${parsedCaller.taskId}" is not allowed to run gc`);
+    }
+    const cutoff = opts.olderThanMs !== undefined ? Date.now() - opts.olderThanMs : Number.MAX_SAFE_INTEGER;
+    const candidates = this.daemon.db
+      .prepare(
+        `SELECT * FROM plexus_bridge_tasks
+         WHERE status IN ('idle', 'failed', 'interrupted', 'cancelled')
+           AND updated_at <= ?`,
+      )
+      .all(cutoff) as unknown as RawBridgeTaskRow[];
+
+    const removed: string[] = [];
+    for (const row of candidates) {
+      const activeChildren = this.daemon.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM plexus_bridge_tasks
+           WHERE parent_task_id = ? AND status IN ('queued', 'running', 'waiting')`,
+        )
+        .get(row.task_id) as { cnt: number };
+      if (Number(activeChildren.cnt) > 0) continue;
+      const pendingInts = this.daemon.interactions.list({
+        scope: `bridge:${row.task_id}`,
+        status: "pending",
+      });
+      if (pendingInts.length > 0) continue;
+
+      const sessionMeta = this.daemon.sessions.getWithMetadata(row.session_id);
+      if (sessionMeta) {
+        cleanupPlexusOwnedNativeSessionArtifacts({
+          harnessId: sessionMeta.session.harnessId,
+          nativeSessionId: sessionMeta.session.nativeSessionId,
+          plexusOwnedNativeSession: sessionMeta.metadata.plexusOwnedNativeSession === true,
+          harnessStateDir: this.daemon.paths.harnessStateDir,
+        });
+        this.daemon.sessions.clearNativeSession(row.session_id);
+      }
+
+      this.daemon.db.run(`DELETE FROM plexus_bridge_tasks WHERE task_id = ?`, row.task_id);
+      this.daemon.db.run(`DELETE FROM plexus_bridge_cursors WHERE task_id = ?`, row.task_id);
+      removed.push(row.task_id);
+    }
+    return { removed };
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    for (const run of this.activeRuns.values()) {
+      if (run.turnTimer) clearTimeout(run.turnTimer);
+      if (run.stallTimer) clearTimeout(run.stallTimer);
+      run.abortController.abort();
+    }
+    this.activeRuns.clear();
+    for (const entry of this.pendingApprovals.values()) {
+      if (!entry.resolved) {
+        entry.resolved = true;
+        entry.resolve({ outcome: "cancelled" });
+      }
+    }
+    this.pendingApprovals.clear();
+    for (const set of this.waiters.values()) {
+      for (const fn of [...set]) fn();
+    }
+    this.waiters.clear();
+    if (this.activeLoops.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.activeLoops]),
+        new Promise<void>((resolveWait) => setTimeout(resolveWait, 1_500)),
+      ]);
+    }
+  }
+}

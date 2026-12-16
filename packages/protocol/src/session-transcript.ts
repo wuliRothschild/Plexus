@@ -18,9 +18,33 @@ export const SessionAttachmentFileSchema = z
     size: z.number().int().nonnegative().optional(),
     path: z.string().max(1_024).optional(),
     textContent: z.string().max(500_000).optional(),
+    base64Data: z.string().min(1).max(12_000_000).optional(),
   })
   .strict();
 export type SessionAttachmentFile = z.infer<typeof SessionAttachmentFileSchema>;
+
+export const PersistedAttachmentImageSchema = z
+  .object({
+    name: z.string().optional(),
+    mimeType: z.string(),
+    size: z.number().int().nonnegative().optional(),
+    dataUrl: z.string().optional(),
+    path: z.string().max(1_024).optional(),
+    attachmentUrl: z.string().max(1_024).optional(),
+  })
+  .strict();
+export type PersistedAttachmentImage = z.infer<typeof PersistedAttachmentImageSchema>;
+
+export const PersistedAttachmentFileSchema = z
+  .object({
+    name: z.string(),
+    mimeType: z.string().optional(),
+    size: z.number().int().nonnegative().optional(),
+    path: z.string().max(1_024).optional(),
+    attachmentUrl: z.string().max(1_024).optional(),
+  })
+  .strict();
+export type PersistedAttachmentFile = z.infer<typeof PersistedAttachmentFileSchema>;
 
 export const SkillCatalogItemSchema = z
   .object({
@@ -63,30 +87,8 @@ export const SessionTranscriptUserMessageSchema = SessionTranscriptBaseSchema.ex
   text: z.string(),
   retryCount: z.number().int().positive().optional(),
   skills: z.array(z.string()).optional(),
-  images: z
-    .array(
-      z
-        .object({
-          name: z.string().optional(),
-          mimeType: z.string(),
-          size: z.number().int().nonnegative().optional(),
-          dataUrl: z.string().optional(),
-        })
-        .strict(),
-    )
-    .optional(),
-  files: z
-    .array(
-      z
-        .object({
-          name: z.string(),
-          mimeType: z.string().optional(),
-          size: z.number().int().nonnegative().optional(),
-          path: z.string().optional(),
-        })
-        .strict(),
-    )
-    .optional(),
+  images: z.array(PersistedAttachmentImageSchema).optional(),
+  files: z.array(PersistedAttachmentFileSchema).optional(),
 }).strict();
 
 export const SessionTranscriptTextSchema = SessionTranscriptBaseSchema.extend({

@@ -6,6 +6,7 @@ import type {
   HarnessProfile,
   RuntimeModelCatalogEntry,
   SkillCatalogItem,
+  SubagentRoutingPolicy,
 } from "@plexus/protocol";
 import {
   WORKFLOW_RUNS_LIMITS,
@@ -17,6 +18,7 @@ import {
   Cpu,
   Inbox,
   Kanban,
+  MessagesSquare,
   PanelLeft,
   PanelRight,
   RefreshCw,
@@ -30,8 +32,10 @@ import {
 } from "lucide-react";
 import {
   GlobalOverlayScrollbars,
+  GroupView,
   KanbanBoardView,
   ModelSwitchModal,
+  NativeSessionPickerModal,
   NeedsYouView,
   PlexusLogo,
   ProvidersView,
@@ -43,6 +47,7 @@ import {
   WorkflowConfirmModal,
   WorkflowRunSidePane,
   getMessages,
+  type HostIntegrationStatusItem,
   persistLocale,
   usePlexusStore,
   type HostMcpImportPreview,
@@ -175,11 +180,17 @@ function detectInitialConnection(): { baseUrl: string; token: string } {
     const params = new URLSearchParams(window.location.search);
     const paramUrl = params.get("url");
     const paramToken = params.get("token");
+    if (getTauriInvoke() && !paramUrl && !paramToken) {
+      // Desktop Tauri shell resolves the live loopback port & token via `ensure_daemon`.
+      return { baseUrl: "", token: "" };
+    }
     const storedToken = window.localStorage.getItem("plexus.token") ?? "";
-    const origin =
-      window.location.origin && !window.location.origin.startsWith("tauri://")
-        ? window.location.origin
-        : "http://127.0.0.1:4242";
+    const rawOrigin = window.location.origin ?? "";
+    const isTauriOrigin =
+      !rawOrigin ||
+      rawOrigin.startsWith("tauri://") ||
+      /^https?:\/\/tauri\.localhost(?::\d+)?$/i.test(rawOrigin);
+    const origin = !isTauriOrigin ? rawOrigin : "http://127.0.0.1:4242";
     return {
       baseUrl: paramUrl || origin,
       token: paramToken || storedToken,
@@ -227,18 +238,35 @@ export function TopbarConnectionPill({
   working,
   connectedLabel,
   connectingLabel,
+  onReconnect,
 }: {
   connected: boolean;
   working: boolean;
   connectedLabel: string;
   connectingLabel: string;
+  onReconnect?: () => void;
 }) {
+  const clickable = !connected && Boolean(onReconnect);
   return (
     <span
       className="plexus-telemetry-pill"
       data-connected={connected ? "true" : "false"}
       data-working={working ? "true" : "false"}
       data-testid="topbar-connection-pill"
+      role={clickable ? "button" : undefined}
+      tabIndex={clickable ? 0 : undefined}
+      style={clickable ? { cursor: "pointer" } : undefined}
+      onClick={clickable ? onReconnect : undefined}
+      onKeyDown={
+        clickable
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onReconnect?.();
+              }
+            }
+          : undefined
+      }
     >
       <span
         className="plexus-status-dot"
@@ -390,14 +418,20 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     { runId: string; phaseId: string; openedAt: number } | undefined
   >();
   const [selectedBoardId, setSelectedBoardId] = useState<string | undefined>();
+  const [selectedGroupId, setSelectedGroupId] = useState<string | undefined>();
   const [selectedTeamId, setSelectedTeamId] = useState<string | undefined>();
   const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>();
+  const [groupPickerModal, setGroupPickerModal] = useState<
+    { mode: "create" } | { mode: "add"; groupId: string } | null
+  >(null);
   const [adapters, setAdapters] = useState<AdapterCapabilities[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessProfile[]>([]);
   const [runtimeCatalog, setRuntimeCatalog] = useState<RuntimeModelCatalogEntry[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [gatewayBaseUrl, setGatewayBaseUrl] = useState<string>("");
   const [handoffPolicy, setHandoffPolicy] = useState<HandoffPolicy | undefined>();
+  const [subagentRouting, setSubagentRouting] = useState<SubagentRoutingPolicy | undefined>();
+  const [hostIntegrations, setHostIntegrations] = useState<HostIntegrationStatusItem[]>([]);
   const [mcpPreview, setMcpPreview] = useState<HostMcpImportPreview | undefined>();
   const [mcpLoading, setMcpLoading] = useState(false);
   const [skills, setSkills] = useState<SkillCatalogItem[]>([]);
@@ -512,6 +546,10 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       const boardRes = await client.getKanbanCards(boardId).catch(() => ({ cards: [] }));
       currentStore.setKanbanCards(boardId, boardRes.cards ?? []);
     }
+    currentStore.setGroups(snap.groups.groups ?? []);
+    if (snap.groups.groups[0]?.id) {
+      setSelectedGroupId((prev) => prev ?? snap.groups.groups[0]!.id);
+    }
     currentStore.setTeamRuns(snap.teamwork.runs ?? []);
     if (snap.teamwork.runs[0]?.id) {
       setSelectedTeamId((prev) => prev ?? snap.teamwork.runs[0]!.id);
@@ -526,6 +564,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     setHarnesses(snap.harnesses.harnesses ?? []);
     if (snap.harnesses.gatewayBaseUrl) setGatewayBaseUrl(snap.harnesses.gatewayBaseUrl);
     setHandoffPolicy(snap.handoff.handoff);
+    setSubagentRouting(snap.subagentRouting.subagentRouting);
+    setHostIntegrations(snap.hostIntegrations.hosts ?? []);
     setMcpPreview(snap.mcp);
     setSkills(snap.skills.skills ?? []);
 
@@ -549,6 +589,50 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     [client],
   );
 
+  const rediscoverDaemonInFlightRef = useRef<Promise<boolean> | null>(null);
+  const rediscoverDaemon = useCallback(async (): Promise<boolean> => {
+    const tauriInvoke = getTauriInvoke();
+    if (!tauriInvoke || initialBaseUrl || initialToken) return false;
+    if (rediscoverDaemonInFlightRef.current) {
+      return rediscoverDaemonInFlightRef.current;
+    }
+    const task = tauriInvoke<{ url: string; token: string }>("ensure_daemon")
+      .then((info) => {
+        if (!info?.url || !info?.token) return false;
+        const cleanUrl = info.url.replace(/\/+$/, "");
+        const changed = cleanUrl !== baseUrlRef.current || info.token !== tokenRef.current;
+        baseUrlRef.current = cleanUrl;
+        tokenRef.current = info.token;
+        setBaseUrl(cleanUrl);
+        setToken(info.token);
+        setManualToken(info.token);
+        if (changed) {
+          usePlexusStore.getState().setConnection(cleanUrl, info.token);
+        }
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        rediscoverDaemonInFlightRef.current = null;
+      });
+    rediscoverDaemonInFlightRef.current = task;
+    return task;
+  }, [initialBaseUrl, initialToken]);
+
+  const handleRefreshWorkspace = useCallback(async () => {
+    if (!usePlexusStore.getState().connected && getTauriInvoke() && !initialBaseUrl && !initialToken) {
+      await rediscoverDaemon();
+    }
+    try {
+      await hydrateAll();
+    } catch {
+      const recovered = await rediscoverDaemon();
+      if (recovered) {
+        await hydrateAll().catch(() => {});
+      }
+    }
+  }, [hydrateAll, initialBaseUrl, initialToken, rediscoverDaemon]);
+
   useEffect(() => {
     const tauriInvoke = getTauriInvoke();
     if (!tauriInvoke) return;
@@ -556,20 +640,54 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       .then((m) => setIsMaximized(Boolean(m)))
       .catch(() => {});
     if (!initialBaseUrl && !initialToken) {
-      void tauriInvoke<{ url: string; token: string }>("ensure_daemon")
-        .then((info) => {
-          if (info?.url) setBaseUrl(info.url);
-          if (info?.token) {
-            setToken(info.token);
-            setManualToken(info.token);
-          }
-        })
-        .catch(() => {});
+      void rediscoverDaemon();
     }
-  }, [initialBaseUrl, initialToken]);
+  }, [initialBaseUrl, initialToken, rediscoverDaemon]);
+
+  // Self-healing desktop daemon re-discovery when the daemon restarts on a new ephemeral port.
+  useEffect(() => {
+    if (!getTauriInvoke() || initialBaseUrl || initialToken || store.connected) return;
+    let cancelled = false;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const scheduleProbe = () => {
+      if (cancelled) return;
+      const delayMs = Math.min(4_000, 1_200 * Math.pow(1.5, Math.min(attempt, 3)));
+      attempt += 1;
+      timer = setTimeout(async () => {
+        if (cancelled || usePlexusStore.getState().connected) return;
+        const ok = await rediscoverDaemon();
+        if (cancelled) return;
+        if (ok && baseUrlRef.current && tokenRef.current) {
+          void hydrateAll().catch(() => {});
+        }
+        if (!usePlexusStore.getState().connected) {
+          scheduleProbe();
+        }
+      }, delayMs);
+    };
+
+    const onWake = () => {
+      if (cancelled || usePlexusStore.getState().connected) return;
+      void rediscoverDaemon().then((ok) => {
+        if (ok && !cancelled) void hydrateAll().catch(() => {});
+      });
+    };
+
+    scheduleProbe();
+    window.addEventListener("focus", onWake);
+    window.addEventListener("online", onWake);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("online", onWake);
+    };
+  }, [store.connected, initialBaseUrl, initialToken, rediscoverDaemon, hydrateAll]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!baseUrl || !token) return;
     const disconnect = store.connectStream({ baseUrl, token });
     void hydrateAll().catch(() => {});
     void refreshModelCatalog(false);
@@ -589,6 +707,26 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       .then((res) => usePlexusStore.getState().setSavedWorkflows(res.workflows))
       .catch(() => {});
   }, [client, token, store.selectedProjectCwd]);
+
+  // Auto-fetch workspace skills whenever the user enters Groups view
+  const activeGroupCwd = useMemo(() => {
+    if (!selectedGroupId) return store.groups[0]?.cwd;
+    return store.groups.find((g) => g.id === selectedGroupId)?.cwd ?? store.groups[0]?.cwd;
+  }, [selectedGroupId, store.groups]);
+
+  useEffect(() => {
+    if (activeTab !== "groups" || !token) return;
+    let active = true;
+    void client
+      .listSkills(activeGroupCwd ?? store.selectedProjectCwd ?? undefined)
+      .then((res) => {
+        if (active) setSkills(res.skills);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeTab, activeGroupCwd, token, client, store.selectedProjectCwd]);
 
   // Auto-fetch session list, transcript & workspace skills whenever user inspects a session
   const effectiveSessionId = selectedSessionId ?? store.sessions[0]?.sessionId;
@@ -667,7 +805,34 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const activeMeta = activeRunId ? store.workflowMeta[activeRunId] : undefined;
 
   const activeBoardId = selectedBoardId ?? store.kanbanBoards[0]?.id;
+  const activeGroupId =
+    selectedGroupId && store.groups.some((g) => g.id === selectedGroupId)
+      ? selectedGroupId
+      : store.groups[0]?.id;
+  const activeGroup = activeGroupId
+    ? store.groups.find((g) => g.id === activeGroupId)
+    : undefined;
   const activeTeamId = selectedTeamId ?? store.teamRuns[0]?.id;
+
+  useEffect(() => {
+    if (activeTab !== "groups" || !token || !activeGroupId) return;
+    let active = true;
+    void client
+      .getGroup(activeGroupId)
+      .then((res) => {
+        if (!active) return;
+        const st = usePlexusStore.getState();
+        st.upsertGroup(res.group);
+        st.setGroupMessages(res.group.id, res.messages ?? []);
+        return client.getKanbanCards(res.group.boardId).then((cardsRes) => {
+          if (active) usePlexusStore.getState().setKanbanCards(res.group.boardId, cardsRes.cards ?? []);
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeTab, activeGroupId, token, client]);
 
   const pendingInboxCount =
     store.interactions.filter((i) => i.status === "pending" || i.status === "escalated").length +
@@ -677,6 +842,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     { id: "workflow", label: msg.app.tabs.workflow, icon: <Workflow size={14} /> },
     { id: "inbox", label: msg.app.tabs.inbox, icon: <Inbox size={14} /> },
     { id: "kanban", label: msg.app.tabs.kanban, icon: <Kanban size={14} /> },
+    { id: "groups", label: msg.app.tabs.groups, icon: <MessagesSquare size={14} /> },
     { id: "teamwork", label: msg.app.tabs.teamwork, icon: <Users size={14} /> },
     { id: "sessions", label: msg.app.tabs.sessions, icon: <Terminal size={14} /> },
     { id: "providers", label: msg.app.tabs.providers, icon: <Cpu size={14} /> },
@@ -874,6 +1040,14 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     () => workflowRuns.filter((r) => r.status === "running").length,
     [workflowRuns],
   );
+  const workingGroupMembersCount = useMemo(
+    () =>
+      store.groups.reduce(
+        (sum, g) => sum + g.members.filter((m) => m.state === "working").length,
+        0,
+      ),
+    [store.groups],
+  );
 
   const modalApproval = activeModalApprovalId
     ? store.pendingApprovals.find((a) => (a.approvalId ?? a.scriptHash) === activeModalApprovalId)
@@ -955,9 +1129,10 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         <div className="plexus-agy-topbar-right">
           <TopbarConnectionPill
             connected={store.connected}
-            working={runningWorkflowsCount > 0}
+            working={runningWorkflowsCount > 0 || workingGroupMembersCount > 0}
             connectedLabel={msg.app.liveBus}
             connectingLabel={msg.app.connecting}
+            onReconnect={isTauri ? () => void handleRefreshWorkspace() : undefined}
           />
           {runningWorkflowsCount > 0 ? (
             <span className="plexus-badge">
@@ -973,7 +1148,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
             {msg.app.statusProviders}
           </span>
 
-          {!store.connected ? (
+          {!store.connected && !isTauri ? (
             <div className="plexus-row-gap" style={{ gap: 4 }}>
               <input
                 type="password"
@@ -1002,7 +1177,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
             type="button"
             className="plexus-btn-xs"
             aria-label={msg.app.refreshBtn}
-            onClick={() => void hydrateAll()}
+            onClick={() => void handleRefreshWorkspace()}
           >
             <RefreshCw size={12} />
           </button>
@@ -1060,6 +1235,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               navItems={navItems}
               selectedRunId={activeRunId}
               selectedBoardId={activeBoardId}
+              selectedGroupId={activeGroupId}
               selectedTeamId={activeTeamId}
               selectedSessionId={effectiveSessionId}
               selectedProjectCwd={store.selectedProjectCwd}
@@ -1068,15 +1244,21 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               workflowRuns={workflowRuns}
               workflowMeta={store.workflowMeta}
               kanbanBoards={store.kanbanBoards}
+              groups={store.groups}
               teamRuns={store.teamRuns}
               sessions={store.sessions}
               busyRunActions={busyRunActions}
               confirmDeleteSidebarRunId={confirmDeleteSidebarRunId}
               onNavigateTab={navigateTab}
               onNewWorkflow={() => {
+                if (activeTab === "groups") {
+                  setGroupPickerModal({ mode: "create" });
+                  return;
+                }
                 navigateTab("workflow");
                 setComposerOpen(true);
               }}
+              onNewGroup={() => setGroupPickerModal({ mode: "create" })}
               onSelectRun={(runId) => {
                 setSelectedRunId(runId);
                 store.setWorkflowSubView("canvas");
@@ -1089,6 +1271,31 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   .then((res) => usePlexusStore.getState().setKanbanCards(boardId, res.cards))
                   .catch(() => {});
               }}
+              onSelectGroup={(groupId) => setSelectedGroupId(groupId)}
+              onRenameGroup={(groupId, name) =>
+                void client
+                  .renameGroup(groupId, name)
+                  .then((r) => usePlexusStore.getState().upsertGroup(r.group))
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+              }
+              onPauseGroup={(groupId) =>
+                void client
+                  .pauseGroup(groupId)
+                  .then((r) => usePlexusStore.getState().upsertGroup(r.group))
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+              }
+              onResumeGroup={(groupId) =>
+                void client
+                  .resumeGroup(groupId)
+                  .then((r) => usePlexusStore.getState().upsertGroup(r.group))
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+              }
+              onDeleteGroup={(groupId) =>
+                void client
+                  .deleteGroup(groupId)
+                  .then(() => usePlexusStore.getState().removeGroup(groupId))
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+              }
               onSelectTeam={(teamId) => setSelectedTeamId(teamId)}
               onSelectSession={(sessionId) => setSelectedSessionId(sessionId)}
               onSelectProjectCwd={(cwd) => store.setSelectedProjectCwd(cwd)}
@@ -1137,7 +1344,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
           <div className="plexus-agy-pane-body">
             <main
               className={
-                activeTab === "sessions"
+                activeTab === "sessions" || activeTab === "groups"
                   ? "plexus-agy-main-scroll is-viewport-locked"
                   : "plexus-agy-main-scroll"
               }
@@ -1374,6 +1581,190 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     }}
                   />
                 </div>
+              ) : activeTab === "groups" ? (
+                <GroupView
+                  group={activeGroup}
+                  messages={activeGroup ? (store.groupMessages[activeGroup.id] ?? []) : []}
+                  liveStreams={activeGroup ? (store.groupStreams[activeGroup.id] ?? {}) : {}}
+                  skills={skills}
+                  board={
+                    activeGroup
+                      ? store.kanbanBoards.find((b) => b.id === activeGroup.boardId)
+                      : undefined
+                  }
+                  boardCards={
+                    activeGroup ? (store.kanbanCards[activeGroup.boardId] ?? []) : []
+                  }
+                  kanbanLeases={store.kanbanLeases}
+                  onCreateGroupClick={() => setGroupPickerModal({ mode: "create" })}
+                  onAddMembersClick={() => {
+                    if (activeGroup) {
+                      setGroupPickerModal({ mode: "add", groupId: activeGroup.id });
+                    }
+                  }}
+                  onRenameMember={async (groupId, oldAlias, input) => {
+                    const exec = async () => {
+                      const res = await client.renameGroupMember(groupId, oldAlias, input);
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    };
+                    try {
+                      await exec();
+                    } catch (err) {
+                      if (err instanceof TypeError && (await rediscoverDaemon())) {
+                        await exec();
+                        return;
+                      }
+                      const message = err instanceof Error ? err.message : String(err);
+                      setStatusNote(message);
+                      throw err;
+                    }
+                  }}
+                  onRemoveMember={async (groupId, alias) => {
+                    const exec = async () => {
+                      const res = await client.removeGroupMember(groupId, alias);
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    };
+                    try {
+                      await exec();
+                    } catch (err) {
+                      if (err instanceof TypeError && (await rediscoverDaemon())) {
+                        await exec();
+                        return;
+                      }
+                      const message = err instanceof Error ? err.message : String(err);
+                      setStatusNote(message);
+                      throw err;
+                    }
+                  }}
+                  onPostMessage={async (groupId, input) => {
+                    const exec = async () => {
+                      const res = await client.postGroupMessage(groupId, {
+                        channel: input.channel,
+                        body: input.body,
+                        fromKind: "user",
+                        ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+                        ...(input.files && input.files.length > 0 ? { files: input.files } : {}),
+                        ...(input.skills && input.skills.length > 0 ? { skills: input.skills } : {}),
+                      });
+                      usePlexusStore.getState().appendGroupMessage(groupId, res.message);
+                    };
+                    try {
+                      await exec();
+                    } catch (err) {
+                      if (err instanceof TypeError && (await rediscoverDaemon())) {
+                        await exec();
+                        return;
+                      }
+                      const message = err instanceof Error ? err.message : String(err);
+                      setStatusNote(message);
+                      throw err;
+                    }
+                  }}
+                  onPauseGroup={async (groupId) => {
+                    try {
+                      const res = await client.pauseGroup(groupId);
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    } catch (err) {
+                      if (err instanceof TypeError && (await rediscoverDaemon())) {
+                        const res = await client.pauseGroup(groupId);
+                        usePlexusStore.getState().upsertGroup(res.group);
+                        return;
+                      }
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onResumeGroup={async (groupId) => {
+                    try {
+                      const res = await client.resumeGroup(groupId);
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    } catch (err) {
+                      if (err instanceof TypeError && (await rediscoverDaemon())) {
+                        const res = await client.resumeGroup(groupId);
+                        usePlexusStore.getState().upsertGroup(res.group);
+                        return;
+                      }
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onCreateChannel={async (groupId, channel, topic) => {
+                    try {
+                      const res = await client.manageGroupChannel(groupId, {
+                        op: "create",
+                        channel,
+                        ...(topic ? { topic } : {}),
+                      });
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    } catch (err) {
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onArchiveChannel={async (groupId, channel) => {
+                    try {
+                      const res = await client.manageGroupChannel(groupId, {
+                        op: "archive",
+                        channel,
+                      });
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    } catch (err) {
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onToggleMemberChannel={async (groupId, alias, channel, subscribed) => {
+                    try {
+                      const res = await client.manageGroupChannel(groupId, {
+                        op: subscribed ? "subscribe" : "unsubscribe",
+                        channel,
+                        alias,
+                      });
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    } catch (err) {
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onUpdateLoopGuard={async (groupId, patch) => {
+                    try {
+                      const res = await client.updateGroupLoopGuard(groupId, patch);
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    } catch (err) {
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onResetLoopGuard={async (groupId) => {
+                    try {
+                      const res = await client.resetGroupLoopGuard(groupId);
+                      usePlexusStore.getState().upsertGroup(res.group);
+                    } catch (err) {
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  onDispatchCard={async (groupId, cardId, memberAlias) => {
+                    const res = await client.dispatchGroupCard(groupId, { cardId, memberAlias });
+                    usePlexusStore.getState().appendGroupMessage(groupId, res.message);
+                    setStatusNote(msg.group.dispatchCardSuccess.replace("{alias}", memberAlias));
+                    if (activeGroup) {
+                      const cardsRes = await client.getKanbanCards(activeGroup.boardId).catch(() => null);
+                      if (cardsRes) {
+                        usePlexusStore.getState().setKanbanCards(activeGroup.boardId, cardsRes.cards ?? []);
+                      }
+                    }
+                  }}
+                  onCreateCard={async (input) => {
+                    await client.createKanbanCard(input.boardId, input);
+                    const r = await client.getKanbanCards(input.boardId);
+                    usePlexusStore.getState().setKanbanCards(input.boardId, r.cards ?? []);
+                  }}
+                  onMoveCard={async (cardId, col) => {
+                    await client.moveKanbanCard(cardId, col);
+                    if (activeGroup) {
+                      const r = await client.getKanbanCards(activeGroup.boardId);
+                      usePlexusStore.getState().setKanbanCards(activeGroup.boardId, r.cards ?? []);
+                    }
+                  }}
+                  onOpenSession={(sid) => {
+                    setSelectedSessionId(sid);
+                    navigateTab("sessions");
+                  }}
+                />
               ) : activeTab === "teamwork" ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   <form
@@ -1511,6 +1902,24 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   gatewayBaseUrl={gatewayBaseUrl}
                   mcpPreview={mcpPreview}
                   mcpLoading={mcpLoading}
+                  subagentRouting={subagentRouting}
+                  onSaveSubagentRouting={async (policy) => {
+                    const res = await client.saveSubagentRouting(policy);
+                    setSubagentRouting(res.subagentRouting);
+                  }}
+                  runtimeCatalog={runtimeCatalog}
+                  availableModels={availableModels}
+                  catalogLoading={catalogLoading}
+                  onRefreshCatalog={() => refreshModelCatalog(true)}
+                  hostIntegrations={hostIntegrations}
+                  onSyncHostIntegrations={async () => {
+                    const res = await client.syncHostIntegrations("all");
+                    setHostIntegrations(res.hosts ?? []);
+                  }}
+                  onDisableHostIntegrations={async () => {
+                    const res = await client.disableHostIntegrations("all");
+                    setHostIntegrations(res.hosts ?? []);
+                  }}
                   onSaveProvider={(p) =>
                     void client
                       .saveProvider(p)
@@ -1816,6 +2225,44 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
             await hydrateAll();
           }}
           onClose={() => setActorSwitchModal(null)}
+        />
+      ) : null}
+
+      {/* Native Session Picker Modal (Create Group / Add Native Members) */}
+      {groupPickerModal ? (
+        <NativeSessionPickerModal
+          open
+          mode={groupPickerModal.mode}
+          defaultCwd={store.selectedProjectCwd ?? activeGroup?.cwd ?? "."}
+          existingMembers={
+            groupPickerModal.mode === "add"
+              ? (store.groups.find((g) => g.id === groupPickerModal.groupId)?.members ?? [])
+              : []
+          }
+          boards={store.kanbanBoards}
+          onLoadNativeSessions={async (opts) => {
+            const res = await client.discoverNativeSessions(opts);
+            return res.sessions ?? [];
+          }}
+          onCreateGroup={async (input) => {
+            const res = await client.createGroup(input);
+            usePlexusStore.getState().upsertGroup(res.group);
+            setSelectedGroupId(res.group.id);
+            navigateTab("groups");
+            await hydrateAll();
+          }}
+          onAddMembers={async (members) => {
+            if (groupPickerModal.mode !== "add") return;
+            let latestGroup = store.groups.find((g) => g.id === groupPickerModal.groupId);
+            for (const m of members) {
+              const res = await client.addGroupMember(groupPickerModal.groupId, m);
+              latestGroup = res.group;
+            }
+            if (latestGroup) {
+              usePlexusStore.getState().upsertGroup(latestGroup);
+            }
+          }}
+          onClose={() => setGroupPickerModal(null)}
         />
       ) : null}
 

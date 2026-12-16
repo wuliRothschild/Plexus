@@ -1,0 +1,24 @@
+{
+  "plexus-subagent-routing": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/plexus-routing-hook.mjs --host antigravity",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/plexus-routing-hook.mjs --host antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

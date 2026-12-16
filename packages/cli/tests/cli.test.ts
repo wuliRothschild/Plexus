@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  GroupService,
   KanbanService,
   PlexusDaemon,
   TeamworkService,
@@ -30,9 +31,12 @@ describe("@plexus/cli smoke suite", () => {
     const wf = new WorkflowRunService(daemon);
     const kb = new KanbanService(daemon);
     const team = new TeamworkService(daemon);
+    const groups = new GroupService(daemon, kb);
     wf.registerRoutes(daemon);
     kb.registerRoutes(daemon);
     team.registerRoutes(daemon, { workflows: wf, kanban: kb });
+    groups.registerRoutes(daemon);
+    daemon.registerBeforeStop(() => groups.dispose());
     await daemon.start();
 
     const invoke = async (argv: string[]) => {
@@ -109,11 +113,31 @@ describe("@plexus/cli smoke suite", () => {
     const removeRes = await invoke(["providers", "remove", "example-provider"]);
     expect(removeRes.removed).toBe(true);
 
+    const groupRes = await invoke(["group", "create", "--name", "CLI Group", "--cwd", dir]);
+    const groupId = (groupRes.group as { id: string }).id;
+    expect(groupId).toMatch(/^grp_/);
+    const groupAddRes = await invoke([
+      "group",
+      "add",
+      groupId,
+      "--harness",
+      "codex",
+      "--session",
+      "cli-native-1",
+      "--alias",
+      "codex-1",
+    ]);
+    expect((groupAddRes.member as { alias: string }).alias).toBe("codex-1");
+    const groupListRes = await invoke(["group", "list"]);
+    expect((groupListRes.groups as Array<{ id: string }>).some((g) => g.id === groupId)).toBe(true);
+
     const pluginTarget = join(dir, "installed-plugin");
     const plugRes = await invoke(["plugin", "install", "antigravity", "--target", pluginTarget]);
     expect(plugRes.ok).toBe(true);
     expect(plugRes.copiedSkills).toEqual([
+      "plexus-bridge",
       "plexus-dynamic-workflow",
+      "plexus-group",
       "plexus-kanban-swarm",
       "plexus-teamwork",
     ]);

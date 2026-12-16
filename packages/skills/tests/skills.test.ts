@@ -16,10 +16,12 @@ function walkMdFiles(dir: string): string[] {
 }
 
 describe("@plexus/skills bundle & FACADE_DTS sync", () => {
-  it("bundles all three Plexus skills cleanly with ZCode parity, zero stale ZCode tools, zero path corruption, and synced plugin mirror", () => {
+  it("bundles all four Plexus skills cleanly with ZCode parity, zero stale ZCode tools, zero path corruption, and synced plugin mirror", () => {
     const skills = listBundledSkills();
     expect(skills.map((s) => s.name)).toEqual([
+      "plexus-bridge",
       "plexus-dynamic-workflow",
+      "plexus-group",
       "plexus-kanban-swarm",
       "plexus-teamwork",
     ]);
@@ -84,6 +86,19 @@ describe("@plexus/skills bundle & FACADE_DTS sync", () => {
       "## 16. Tool reference",
     ]) {
       expect(wfSkill).toContain(sectionHeading);
+    }
+
+    const bridgeSkill = loadSkillMarkdown("plexus-bridge");
+    expect(bridgeSkill.split(/\r?\n/).length).toBeLessThanOrEqual(15);
+    expect(bridgeSkill).toContain("plexus guide --host");
+    expect(bridgeSkill).not.toMatch(/\b(Claude|Codex|DSH|ZCode|Kimi|Antigravity)\b/);
+
+    for (const skillName of ["plexus-group", "plexus-kanban-swarm", "plexus-teamwork"]) {
+      const content = loadSkillMarkdown(skillName);
+      expect(content).not.toMatch(/^##\s+\d+\./m);
+      expect(content).not.toContain("—");
+      expect(content).not.toMatch(/\b(Antigravity|Kimi Code|DeepSeek Harness|ZCode|Codex|Claude|DSH|kimi-code)\b/i);
+      expect(content).not.toMatch(/\b(nativeUnrestricted|InteractionStore|packages\/core)\b/);
     }
   });
 });

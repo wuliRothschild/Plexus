@@ -8,7 +8,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![版本](https://img.shields.io/badge/version-v0.1.2-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.2)
+[![版本](https://img.shields.io/badge/version-v0.1.4-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.4)
 [![许可证](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![技术栈](https://img.shields.io/badge/Node%2024%20%2B%20React%2019-Tauri%202-5BC67A?style=flat-square)](https://tauri.app)
 
@@ -20,11 +20,23 @@
 
 ## 简介
 
-Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复杂编程与多步工程任务。工作流节点、看板工作代理与团队角色都直接在目标 Harness 原生环境里运行，保留各自原生的系统提示词和工具链，原有的 Skills、MCP 配置、上下文压缩与沙箱边界也照常生效。
+Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复杂编程与多步工程任务。工作流节点、看板工作代理、群聊原生成员、团队角色与桥接子代理都直接在目标 Harness 原生环境里运行，保留各自原生的系统提示词和工具链，原有的 Skills、MCP 配置、上下文压缩与沙箱边界也照常生效。
 
-本地守护进程（`PlexusDaemon`）负责调度执行，通过内置多协议模型网关向子进程注入外部模型，用 WAL 模式 SQLite 持久化全部事件与会话记录。对外提供 Tauri 2 桌面工作台和 Web 控制台，同时暴露轻量 stdio MCP 服务器与 SEP-1865 交互式卡片。
+本地守护进程（`PlexusDaemon`）负责调度执行，通过内置多协议模型网关向子进程注入外部模型，将 Plexus 拉起的子代理会话存储与原生客户端界面完全隔离，用 WAL 模式 SQLite 持久化全部事件与会话记录，对外提供 Tauri 2 桌面工作台、Web 控制台、轻量 stdio MCP 服务器与 SEP-1865 交互式卡片。
 
 ## 编排模式
+
+### 多运行时群聊（`plexus-group`）
+
+群组模式可将多个已有的原生 Agent Harness 会话（Codex、DeepSeek Harness、Antigravity、ZCode、Kimi Code、Claude Code、Hermes Agent、OpenCode）拉入同一协作群聊，支持 `@成员`、`@前缀`、`@全体` / `@all` 与 `@#频道` 实时唤醒、成员原地重命名与移出、滑动窗口防循环护栏（`BotLoopGuard`）以及 1:1 绑定的共享看板。
+
+所有群成员严格限定为原生会话，Plexus 不对其施加任何权限或能力限制（`nativeUnrestricted: true`）。群组与独立会话完全共用同一套多模态输入器与消息原语：支持 `/skill` 补全与目录选择、`Ctrl+V` 贴图、图片与文本/二进制文件上传（托管暂存于 `<PLEXUS_HOME>/group-attachments/`，随群删除自动级联清理）、点击大图灯箱预览，以及流式折叠思考过程与工具调用卡片。
+
+### 通用子代理桥（`plexus-bridge`）
+
+`BridgeService` 允许任意宿主代理或终端用户无需编写工作流脚本，直接跨任意已配置 Harness 派生、引导、续跑、查看、通讯、审批与取消子代理。任务支持层级树结构、单调递减权限分级（`read` < `work` < `full`）、不消耗游标的 `wait` 与精确一次 `inbox` 投递、同级 `tell` 通信，以及主代理工作区 `cwd` 自动对齐。
+
+默认子代理路由（`native` / `plexus_default` / `plexus_only`）完全通过宿主原生生命周期 Hooks（`SessionStart` / `PreToolUse` / DSH Cordis）实现，内置 `PLEXUS_BRIDGE_TASK_ID` 防递归保护，绝不修改用户任何 `AGENTS.md` 或 `CLAUDE.md`。
 
 ### 动态工作流（`.dwf.ts`）
 
@@ -42,11 +54,13 @@ Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复�
 
 ## 运行时与界面设计
 
-### 原生 Harness 驱动与本地模型网关
+### 原生 Harness 驱动、会话隔离与本地模型网关
 
-Plexus 提供三条运行时接入路径：通用 ACP（Agent Client Protocol）stdio 驱动（`AcpHarnessAdapter`）可对接 Kimi Code、Hermes Agent 与 Claude Code，也兼容 Codex、OpenCode 和 Gemini CLI；原生适配器内置了 ZCode（`app-server` stdio）和 Antigravity（L1 Connect 驱动与 L2 Sidecar 插件）；通用 MCP Worker-Pull 桥（`plexus_session`）则允许任意 MCP 宿主用自身子代理认领并交付任务。
+Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`，覆盖 DeepSeek Harness、Kimi Code、Hermes Agent、OpenCode、Gemini CLI）、`codex-app-server`（`CodexAppServerHarnessAdapter`）、`claude-stream-json`（`ClaudeStreamJsonHarnessAdapter`）、`zcode-app-server`、Antigravity（L1 Connect 驱动与 L2 Sidecar 插件），以及通用 MCP Worker-Pull 桥（`plexus_session`）。
 
-用户配置的外部模型提供方经由 `PlexusDaemon` 内部 `/gateway/:providerId/*` 路由。子进程只拿到按会话签发的一次性本地临时令牌，真实上游 API Key 不会写入子进程环境。网关支持同协议透传，也能在 OpenAI、OpenAI Responses、Anthropic 和 Gemini 协议之间做转换。
+所有由 Plexus 派生托管的子代理会话均通过各 Harness 官方隔离接口（`--patch`、`ZCODE_SESSION_DB_PATH`、`CODEX_HOME`、`KIMI_CODE_HOME`、`CLAUDE_CONFIG_DIR`、`HERMES_HOME`、`XDG_DATA_HOME`）独立存放于 `<PLEXUS_HOME>/harness-state/<harnessId>/`，不会污染原生客户端会话列表，同时可在 Plexus 内完整查看与续跑。
+
+用户配置的外部模型提供方经由 `PlexusDaemon` 内部 `/gateway/:providerId/*` 路由。子进程只拿到按会话签发的一次性本地临时令牌，真实上游 API Key 不会写入子进程环境。每个模型条目支持单独配置上下文窗口、最大输出 Token、输入模态（`text`、`image`、`video`、`pdf`）、协议能力开关、有序自定义推理等级以及声明式 JSON 推理参数映射，覆盖 OpenAI、OpenAI Responses、Anthropic 与 Gemini 协议。
 
 ### 跨运行时切模
 
@@ -54,9 +68,9 @@ Plexus 提供三条运行时接入路径：通用 ACP（Agent Client Protocol）
 
 ### 统一工作台与桌面壳
 
-全部七个视图（工作流、待我处理、看板、团队、会话、模型与运行时、设置）共用一套界面组件，包含磨砂顶栏与可折叠面板，并统一接入带右上角条纹三角拖拽角标的展示视口和靠近浮现的覆盖式滚动条。三栏布局支持 20% 到 80% 手动拖拽调宽，工作流卡片支持右键菜单与原地重命名，提供石板钛灰、深邃曜石与明净浅色三套主题和三档动效（`full`、`subtle`、`reduced`），同时支持通过系统协议直达原生客户端会话窗口。
+全部八个视图（工作流、待我处理、看板、群组、团队、会话、模型与运行时、设置）共用一套界面组件与多模态对话原语，包含磨砂顶栏、可折叠面板、带右上角条纹三角拖拽角标的展示视口以及靠近浮现的覆盖式滚动条。三栏布局支持 20% 到 80% 手动拖拽调宽，工作流卡片支持右键菜单与原地重命名，提供石板钛灰、深邃曜石与明净浅色三套主题和三档动效（`full`、`subtle`、`reduced`），同时支持通过系统协议直达原生客户端会话窗口。
 
-Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行，重复点击快捷方式只会唤起并聚焦已有窗口，不会出现多窗口或多个托盘图标。从托盘菜单点击退出时，窗口与托盘图标立即隐藏移除，守护进程清理在后台线程幂等执行，避免界面卡顿。
+Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行；守护进程端口变更或重启时自动探测重连并保持界面状态不丢失；从托盘菜单退出时立即隐藏窗口与托盘图标，并在后台线程幂等清理守护进程，避免界面卡顿。
 
 ## 架构概览
 
@@ -69,6 +83,8 @@ Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行，�
 +-------------------------------------------------------------------------+
 |                       PlexusDaemon (@plexus/core)                       |
 |  - 动态工作流引擎（.dwf.ts 编译器、隔离沙箱、SQLite 事件日志）             |
+|  - 多运行时群聊（原生无限制成员、防循环护栏、统一多模态附件管线）          |
+|  - 通用子代理桥（层级任务树、wait/inbox 游标、单调权限控制）               |
 |  - 看板集群（原子租约、Git worktree）与团队协作（N 阶段流水线）            |
 |  - EventBus、待我处理收件箱（InteractionStore）、会话转录存储              |
 |  - 内嵌多协议模型网关（/gateway/:providerId/*，会话级临时令牌）            |
@@ -76,10 +92,10 @@ Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行，�
                       |                                   |
                       v                                   v
 +-------------------------------+     +-----------------------------------+
-|     通用 ACP / App-Server     |     |             宿主原生桥              |
-|  - Kimi Code / Hermes Agent   |     |  - Antigravity 适配器与 Sidecar    |
-|  - ZCode / Claude Code        |     |  - MCP Worker-Pull（任意 MCP 宿主） |
-|  - Codex / OpenCode 等        |     |                                   |
+|      原生驱动与状态隔离        |     |             宿主原生桥              |
+|  - Codex / Claude / ZCode     |     |  - Antigravity 适配器与 Sidecar    |
+|  - DSH / Kimi Code / Hermes   |     |  - 原生 Hooks 与 Cordis 路由       |
+|  - OpenCode / 通用 ACP        |     |  - MCP Worker-Pull（任意 MCP 宿主） |
 +-------------------------------+     +-----------------------------------+
 ```
 
@@ -87,15 +103,16 @@ Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行，�
 
 | 路径 | 包 / 应用 | 说明 |
 | --- | --- | --- |
-| `packages/protocol` | `@plexus/protocol` | 浏览器安全的 Zod 契约、模型标识解析与运行时错误分类器 |
+| `packages/protocol` | `@plexus/protocol` | 浏览器安全的 Zod 契约、模型标识解析、群组/桥接契约与错误分类器 |
 | `packages/workflow-engine` | `@plexus/workflow-engine` | `.dwf.ts` 编译器、因果图构建器、确定性 DAG 引擎与 UI 纯投影 |
 | `packages/workflow-sandbox` | `@plexus/workflow-sandbox` | 编译后工作流脚本的隔离执行运行时 |
-| `packages/core` | `@plexus/core` | `PlexusDaemon`、SQLite 存储、EventBus、`ModelGateway`、ACP/ZCode 驱动与编排服务 |
-| `packages/mcp` | `@plexus/mcp` | 轻量 stdio MCP 服务器（300 行以内，7 个工具，SEP-1865 UI 资源） |
-| `packages/cli` | `@plexus/cli` | 命令行入口（`daemon`、`workflow`、`kanban`、`team`、`message`、`plugin install`） |
-| `packages/ui` | `@plexus/ui` | 共享 React 19 组件库（工作流画布、会话检视器、看板、团队、待我处理、设置） |
-| `packages/skills` | `@plexus/skills` | 内置编排技能（`plexus-dynamic-workflow`、`plexus-kanban-swarm`、`plexus-teamwork`） |
+| `packages/core` | `@plexus/core` | `PlexusDaemon`、SQLite 存储、EventBus、`ModelGateway`、原生驱动、会话隔离与编排服务 |
+| `packages/mcp` | `@plexus/mcp` | 轻量 stdio MCP 服务器（300 行以内，9 个工具，SEP-1865 UI 资源） |
+| `packages/cli` | `@plexus/cli` | 命令行入口（`daemon`、`spawn`/`wait`/`inbox`、`group`、`workflow`、`kanban`、`team`、`routing`、`plugin`） |
+| `packages/ui` | `@plexus/ui` | 共享 React 19 组件库（工作流画布、群组、统一多模态会话输入器与消息原语、看板、团队、待我处理、设置） |
+| `packages/skills` | `@plexus/skills` | 内置编排技能（`plexus-bridge`、`plexus-group`、`plexus-dynamic-workflow`、`plexus-kanban-swarm`、`plexus-teamwork`） |
 | `adapters/antigravity` | `@plexus/adapter-antigravity` | Antigravity L1 运行时驱动与 L2 插件 / Sidecar 桥 |
+| `adapters/hosts` | 原生宿主插件 | 面向 Codex、ZCode、Kimi Code 与 DeepSeek Harness 的原生插件与路由接入清单 |
 | `apps/web` | `@plexus/web` | Vite + React 19 独立 Web 控制台与单文件 SEP-1865 卡片 |
 | `apps/desktop` | `plexus-desktop` | Tauri 2 原生桌面壳（`src-tauri`） |
 | `docs/` | 文档与素材 | 架构决策记录（`docs/decisions-harness-architecture.md`）、图标与界面预览图 |
@@ -104,7 +121,7 @@ Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行，�
 
 ### 下载预编译程序（Windows x64）
 
-1. 前往 [v0.1.2 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.2) 下载 `Plexus-v0.1.2-windows-x64.exe`。
+1. 前往 [v0.1.4 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.4) 下载 `Plexus-v0.1.4-windows-x64.exe`。
 2. 搭配本地守护进程运行需要本机装有 Node.js 24 或更高版本（如需完整 CLI、MCP 和插件安装，建议按下方步骤从源码构建）。
 3. 打开软件后在「模型与运行时」页面添加自己的模型提供方与 Agent Harness，默认配置为空，不含任何预置密钥或本机路径。
 
@@ -137,17 +154,41 @@ node packages/cli/dist/index.js plugin install antigravity
 pnpm build:desktop
 ```
 
+### 接入本机宿主
+
+完成构建后，在仓库根目录运行以下命令。安装器会解析本机 Node 和服务入口的绝对路径，使用期间请保留构建目录。
+
+```sh
+node packages/cli/dist/index.js plugin status
+node packages/cli/dist/index.js plugin install all
+node packages/cli/dist/index.js plugin status
+```
+
+`all` 处理已有用户目录的 Codex、ZCode、Kimi Code 和 DeepSeek Harness。单独安装时，将 `all` 换成 `codex`、`zcode`、`kimi-code` 或 `dsh`。Antigravity 继续使用独立安装器。四端共用 `~/.agents/skills` 下的编排技能，每端只注册一份 MCP。安装器会保留已有服务参数。遇到同名冲突或已停用的服务时，先在宿主中核对设置。
+
+| 宿主 | 接入位置 | 安装后检查 |
+| --- | --- | --- |
+| Codex | 本地市场插件、用户级 MCP 和 Hooks | 运行 `codex mcp get plexus`，在 `/hooks` 或设置中的 Hooks 页面审核 SessionStart 和 PreToolUse。 |
+| ZCode | 本地市场插件与 `~/.zcode/cli/config.json` | 运行 `zcode plugins list`、`zcode skills list` 并检查 MCP 设置。安装器也支持从已配置的 ZCode 运行时读取 CLI 入口。 |
+| Kimi Code | 通过本机回环服务安装插件，使用 `mcp.json` 和 `config.toml` | 运行 `kimi doctor config`，在会话中检查 `/plugins` 和 `/mcp`。 |
+| DeepSeek Harness | 用户级 Cordis 补丁中的路由插件和 MCP 客户端 | 在本机检查 `dsh --profile acp --dump-config`，确认 `plexus-routing` 和 `plexus-mcp` 各出现一次。请勿公开完整配置。 |
+
+如客户端缓存了工具列表，请重启客户端。三个市场插件均提供 `plexus-status` 接入指南。dsh 插件通过 Cordis 工具调用机制处理委派。路由完全通过运行时 Hooks 生效，不修改 `AGENTS.md` 或 `CLAUDE.md`；安装保留原有路由模式和宿主权限。`plugin status` 检查本地文件，实际连通性可通过调用 `plexus_providers` 的 `{"action":"harnesses"}` 验证。
+
+运行 `node packages/cli/dist/index.js routing disable <宿主>` 可停用路由，用 `routing sync <宿主>` 恢复。完全移除时，在宿主插件管理器中卸载插件，并单独移除 Plexus MCP 服务。dsh 可从 `cordis.patch.yml` 移除 `plexus-mcp` 插入项。其他宿主仍在使用时请保留共享技能。
+
 ## 安全与隐私
 
 默认的 `harnesses.json` 和 `providers.json` 为空。模型 API Key 保存在用户本机配置或环境变量中，经过 `ModelGateway` 路由时会换发会话级临时令牌，不会把真实密钥暴露给子进程。
 
-守护进程 HTTP、SSE 与 WebSocket 接口仅绑定本机回环地址（`127.0.0.1`），并使用 `PLEXUS_HOME` 目录下的独立 Bearer Token 鉴权。上游运行时的权限边界与数据流说明见 [NOTICE.md](NOTICE.md)。
+守护进程 HTTP、SSE 与 WebSocket 接口仅绑定本机回环地址（`127.0.0.1`），并使用 `PLEXUS_HOME` 目录下的独立 Bearer Token 鉴权。多模态上传附件仅暂存于 `PLEXUS_HOME` 托管目录内（绝不写入用户项目仓库），删除群组时同步清理。上游运行时的权限边界与数据流说明见 [NOTICE.md](NOTICE.md)。
 
 ## 致谢
 
-Plexus 的核心实现与交互思路参考了三个上游项目。
+Plexus 的核心实现与交互思路参考了四个上游项目。
 
 - [ZCode](https://github.com/zai-org/ZCode)（Apache-2.0，`v4.0.0`）：Dynamic Workflow 编译器、确定性重放引擎与隔离沙箱运行时来自上游 ZCode，地铁图时间线投影也源自该项目，分别集成在 `packages/workflow-engine`、`packages/workflow-sandbox` 和 `packages/ui` 中（完整声明见 [NOTICE.md](NOTICE.md)）。
+- [Axiopera](https://github.com/Victor-Quqi/Axiopera)：轻量跨代理桥接范式、解耦式 `wait`/`inbox` 游标投递与单调权限控制思路的参考来源。
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent)（MIT）：代理式 Harness 协作范式与多代理分工体验的参考来源。
 - Antigravity（`agy`）：看板（Kanban）、集群（Swarm）与团队协作（Teamwork）多代理编排模式以及多栏工作台交互的灵感来源。
 

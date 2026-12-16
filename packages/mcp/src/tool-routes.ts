@@ -1,3 +1,5 @@
+import { resolveCallerFromEnv } from "@plexus/protocol";
+
 export type DaemonHttpRoute = [method: string, path: string, payload?: unknown];
 
 const enc = (val?: string): string => (val ? encodeURIComponent(val) : "");
@@ -361,5 +363,386 @@ export function routeProvidersAction(input: {
       return ["GET", "/api/mcp/import-preview"];
     default:
       return ["GET", "/api/providers"];
+  }
+}
+
+export function routeBridgeAction(
+  input: {
+    action:
+      | "spawn"
+      | "send"
+      | "wait"
+      | "inbox"
+      | "status"
+      | "result"
+      | "cancel"
+      | "ask"
+      | "reply"
+      | "tell"
+      | "approve"
+      | "deny"
+      | "pending"
+      | "models"
+      | "gc";
+    harnessId?: string;
+    taskId?: string;
+    taskIds?: string[];
+    targetTask?: string;
+    name?: string;
+    role?: string;
+    prompt?: string;
+    message?: string;
+    question?: string;
+    answer?: string;
+    context?: string;
+    qid?: string;
+    reqId?: string;
+    reason?: string;
+    tier?: "read" | "work" | "full";
+    model?: string;
+    effort?: string;
+    cwd?: string;
+    systemPrompt?: string;
+    caller?: string;
+    status?: string;
+    timeoutMs?: number;
+    maxTokens?: number;
+    maxLines?: number;
+    olderThanMs?: number;
+    refresh?: boolean;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonHttpRoute {
+  const caller = resolveCallerFromEnv(env, input.caller).raw;
+  const taskRef = enc(input.taskId ?? input.name);
+
+  switch (input.action) {
+    case "spawn":
+      return [
+        "POST",
+        "/api/bridge/spawn",
+        {
+          ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+          prompt: input.prompt ?? input.message ?? "",
+          ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          caller,
+          ...(input.name ? { name: input.name } : {}),
+          ...(input.role ? { role: input.role } : {}),
+          ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
+          ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "send":
+      return [
+        "POST",
+        `/api/bridge/tasks/${taskRef}/send`,
+        {
+          caller,
+          ...(input.prompt ?? input.message ? { prompt: input.prompt ?? input.message } : {}),
+          ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "wait":
+      return [
+        "POST",
+        "/api/bridge/wait",
+        {
+          caller,
+          ...(input.taskIds ? { taskIds: input.taskIds } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "inbox":
+      return [
+        "POST",
+        "/api/bridge/inbox",
+        {
+          caller,
+          ...(input.taskIds ? { taskIds: input.taskIds } : {}),
+          ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+        },
+      ];
+    case "status":
+      if (input.taskId || input.name) {
+        return ["GET", `/api/bridge/tasks/${taskRef}${buildQuery({ caller })}`];
+      }
+      return ["GET", `/api/bridge/tasks${buildQuery({ caller, status: input.status })}`];
+    case "result":
+      return ["GET", `/api/bridge/tasks/${taskRef}/result${buildQuery({ caller })}`];
+    case "cancel":
+      return ["POST", `/api/bridge/tasks/${taskRef}/cancel`, { caller }];
+    case "ask":
+      return [
+        "POST",
+        "/api/bridge/ask",
+        {
+          caller,
+          question: input.question ?? input.prompt ?? input.message ?? "",
+          ...(input.context ? { context: input.context } : {}),
+        },
+      ];
+    case "reply":
+      return [
+        "POST",
+        `/api/bridge/questions/${enc(input.qid)}/reply`,
+        { caller, answer: input.answer ?? input.prompt ?? input.message ?? "" },
+      ];
+    case "tell":
+      return [
+        "POST",
+        "/api/bridge/tell",
+        {
+          caller,
+          targetTask: input.targetTask ?? input.taskId ?? input.name ?? "",
+          message: input.message ?? input.prompt ?? "",
+        },
+      ];
+    case "approve":
+      return [
+        "POST",
+        `/api/bridge/approvals/${enc(input.reqId)}/approve`,
+        { caller, ...(input.reason ? { reason: input.reason } : {}) },
+      ];
+    case "deny":
+      return [
+        "POST",
+        `/api/bridge/approvals/${enc(input.reqId)}/deny`,
+        { caller, ...(input.reason ? { reason: input.reason } : {}) },
+      ];
+    case "pending":
+      return [
+        "GET",
+        `/api/bridge/pending${buildQuery({ caller, maxLines: input.maxLines })}`,
+      ];
+    case "models":
+      return ["GET", `/api/models/catalog?refresh=${input.refresh ? "1" : "0"}`];
+    case "gc":
+      return [
+        "POST",
+        "/api/bridge/gc",
+        { caller, ...(input.olderThanMs !== undefined ? { olderThanMs: input.olderThanMs } : {}) },
+      ];
+  }
+}
+
+export function routeGroupAction(
+  input: {
+    action:
+      | "discover_native"
+      | "create"
+      | "list"
+      | "get"
+      | "rename"
+      | "delete"
+      | "add_member"
+      | "rename_member"
+      | "remove_member"
+      | "join"
+      | "leave"
+      | "post"
+      | "read"
+      | "wait"
+      | "pause"
+      | "resume"
+      | "channel"
+      | "dispatch_card"
+      | "update_guard"
+      | "reset_guard";
+    groupId?: string;
+    name?: string;
+    cwd?: string;
+    boardId?: string;
+    harnessId?: string;
+    nativeSessionId?: string;
+    alias?: string;
+    newAlias?: string;
+    title?: string;
+    role?: string;
+    projectId?: string;
+    channels?: string[];
+    members?: Array<{
+      harnessId: string;
+      nativeSessionId: string;
+      alias?: string;
+      title?: string;
+      cwd?: string;
+      role?: string;
+      projectId?: string;
+      channels?: string[];
+    }>;
+    channel?: string;
+    fromKind?: "user" | "member" | "system" | "kanban";
+    fromId?: string;
+    fromAlias?: string;
+    body?: string;
+    skills?: string[];
+    images?: Array<{ mimeType: string; base64Data: string; name?: string; size?: number }>;
+    files?: Array<{
+      name: string;
+      mimeType?: string;
+      size?: number;
+      path?: string;
+      textContent?: string;
+      base64Data?: string;
+    }>;
+    replyToSeq?: number;
+    afterSeq?: number;
+    sinceSeq?: number;
+    limit?: number;
+    mentionsOnly?: boolean;
+    timeoutMs?: number;
+    channelOp?: "create" | "archive" | "subscribe" | "unsubscribe";
+    topic?: string;
+    cardId?: string;
+    memberAlias?: string;
+    note?: string;
+    query?: string;
+    loopGuard?: {
+      enabled?: boolean;
+      maxEvents?: number;
+      windowSeconds?: number;
+      cooldownSeconds?: number;
+    };
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonHttpRoute {
+  const g = enc(input.groupId);
+  switch (input.action) {
+    case "discover_native":
+      return [
+        "GET",
+        `/api/groups/native-sessions${buildQuery({
+          harnessId: input.harnessId,
+          q: input.query,
+          limit: input.limit,
+        })}`,
+      ];
+    case "list":
+      return ["GET", "/api/groups"];
+    case "create":
+      return [
+        "POST",
+        "/api/groups",
+        {
+          name: input.name ?? "新群聊",
+          cwd: input.cwd ?? process.cwd(),
+          ...(input.boardId ? { boardId: input.boardId } : {}),
+          ...(input.members ? { members: input.members } : {}),
+          ...(input.loopGuard ? { loopGuard: input.loopGuard } : {}),
+        },
+      ];
+    case "get":
+      return [
+        "GET",
+        `/api/groups/${g}${buildQuery({
+          afterSeq: input.afterSeq,
+          channel: input.channel,
+          limit: input.limit,
+        })}`,
+      ];
+    case "rename":
+      return ["PATCH", `/api/groups/${g}`, { name: input.name ?? "" }];
+    case "delete":
+      return ["DELETE", `/api/groups/${g}`];
+    case "add_member":
+    case "join":
+      return [
+        "POST",
+        `/api/groups/${g}/members`,
+        {
+          harnessId: input.harnessId ?? "",
+          nativeSessionId: input.nativeSessionId ?? env.ANTIGRAVITY_CONVERSATION_ID ?? "",
+          ...(input.alias ? { alias: input.alias } : {}),
+          ...(input.title ? { title: input.title } : {}),
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          ...(input.role ? { role: input.role } : {}),
+          ...(input.projectId ? { projectId: input.projectId } : {}),
+          ...(input.channels ? { channels: input.channels } : {}),
+        },
+      ];
+    case "rename_member":
+      return [
+        "PATCH",
+        `/api/groups/${g}/members/${enc(input.alias ?? input.memberAlias)}`,
+        {
+          alias: input.newAlias ?? input.name ?? "",
+          ...(input.role !== undefined ? { role: input.role } : {}),
+        },
+      ];
+    case "remove_member":
+    case "leave":
+      return ["DELETE", `/api/groups/${g}/members/${enc(input.alias ?? input.memberAlias)}`];
+    case "post":
+      return [
+        "POST",
+        `/api/groups/${g}/messages`,
+        {
+          ...(input.channel ? { channel: input.channel } : {}),
+          fromKind: input.fromKind ?? (input.fromAlias || input.alias ? "member" : "user"),
+          ...(input.fromId ? { fromId: input.fromId } : {}),
+          ...(input.fromAlias ?? input.alias ? { fromAlias: input.fromAlias ?? input.alias } : {}),
+          body: input.body ?? "",
+          ...(input.skills && input.skills.length > 0 ? { skills: input.skills } : {}),
+          ...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+          ...(input.files && input.files.length > 0 ? { files: input.files } : {}),
+          ...(input.replyToSeq !== undefined ? { replyToSeq: input.replyToSeq } : {}),
+        },
+      ];
+    case "read":
+      return [
+        "GET",
+        `/api/groups/${g}/messages${buildQuery({
+          afterSeq: input.afterSeq ?? input.sinceSeq,
+          channel: input.channel,
+          limit: input.limit,
+        })}`,
+      ];
+    case "wait":
+      return [
+        "POST",
+        `/api/groups/${g}/wait`,
+        {
+          ...(input.alias ? { alias: input.alias } : {}),
+          ...(input.channel ? { channel: input.channel } : {}),
+          ...(input.sinceSeq ?? input.afterSeq !== undefined
+            ? { sinceSeq: input.sinceSeq ?? input.afterSeq }
+            : {}),
+          ...(input.mentionsOnly !== undefined ? { mentionsOnly: input.mentionsOnly } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "pause":
+      return ["POST", `/api/groups/${g}/pause`, {}];
+    case "resume":
+      return ["POST", `/api/groups/${g}/resume`, {}];
+    case "channel":
+      return [
+        "POST",
+        `/api/groups/${g}/channels`,
+        {
+          op: input.channelOp ?? "create",
+          channel: input.channel ?? "",
+          ...(input.topic ? { topic: input.topic } : {}),
+          ...(input.alias ? { alias: input.alias } : {}),
+        },
+      ];
+    case "dispatch_card":
+      return [
+        "POST",
+        `/api/groups/${g}/dispatch-card`,
+        {
+          cardId: input.cardId ?? "",
+          memberAlias: input.memberAlias ?? input.alias ?? "",
+          ...(input.note ? { note: input.note } : {}),
+        },
+      ];
+    case "update_guard":
+      return ["PATCH", `/api/groups/${g}/loop-guard`, input.loopGuard ?? {}];
+    case "reset_guard":
+      return ["POST", `/api/groups/${g}/loop-guard/reset`, {}];
   }
 }

@@ -1,14 +1,31 @@
-import React, { useCallback, useMemo, useState } from "react";
-import { Activity, Cpu, GripVertical, Pencil, Plus, RefreshCw, Server, ShieldCheck, Trash2, X } from "lucide-react";
-import type {
-  AdapterCapabilities,
-  DirectApiProtocol,
-  HarnessModelInjection,
-  HarnessProbeResult,
-  HarnessProfile,
-  HarnessTransport,
-  PermissionPolicy,
-  ProviderProfile,
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  Bot,
+  Cpu,
+  GripVertical,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  normalizeModelInputModalities,
+  type AdapterCapabilities,
+  type DirectApiProtocol,
+  type HarnessModelInjection,
+  type HarnessProbeResult,
+  type HarnessProfile,
+  type HarnessTransport,
+  type PermissionPolicy,
+  type ProviderModelEntry,
+  type ProviderProfile,
+  type RuntimeModelCatalogEntry,
+  type SubagentRoutingPolicy,
 } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
@@ -16,6 +33,20 @@ import { CollapsiblePanel } from "../layout/CollapsiblePanel.js";
 import { ResizableViewport } from "../layout/ResizableViewport.js";
 import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
+import { RuntimeModelSelector } from "../sessions/RuntimeModelSelector.js";
+import {
+  ModelConfigModal,
+  formatTokenCountCompact,
+  type ModelConfigModalSavePayload,
+} from "./ModelConfigModal.js";
+
+export interface HostIntegrationStatusItem {
+  id: string;
+  displayName: string;
+  detected: boolean;
+  hooksPath: string;
+  hooksSynced: boolean;
+}
 
 export interface HostMcpServerPreview {
   name: string;
@@ -44,6 +75,15 @@ export interface ProvidersViewProps {
   mcpPreview?: HostMcpImportPreview;
   mcpLoading?: boolean;
   onScanHostMcp?: () => void;
+  subagentRouting?: SubagentRoutingPolicy;
+  onSaveSubagentRouting?: (policy: SubagentRoutingPolicy) => Promise<void> | void;
+  runtimeCatalog?: RuntimeModelCatalogEntry[];
+  availableModels?: string[];
+  catalogLoading?: boolean;
+  onRefreshCatalog?: () => Promise<void> | void;
+  hostIntegrations?: HostIntegrationStatusItem[];
+  onSyncHostIntegrations?: () => Promise<void> | void;
+  onDisableHostIntegrations?: () => Promise<void> | void;
 }
 
 export function ProvidersView({
@@ -59,9 +99,136 @@ export function ProvidersView({
   mcpPreview,
   mcpLoading = false,
   onScanHostMcp,
+  subagentRouting,
+  onSaveSubagentRouting,
+  runtimeCatalog,
+  availableModels = [],
+  catalogLoading = false,
+  onRefreshCatalog,
+  hostIntegrations,
+  onSyncHostIntegrations,
+  onDisableHostIntegrations,
 }: ProvidersViewProps) {
   const locale = usePlexusStore((s) => s.locale);
   const msg = getMessages(locale).providers;
+
+  // Default subagent routing state
+  const [routingMode, setRoutingMode] = useState<SubagentRoutingPolicy["mode"]>(
+    subagentRouting?.mode ?? "native",
+  );
+  const [routingTarget, setRoutingTarget] = useState<string>(
+    subagentRouting?.defaultTarget ?? "",
+  );
+  const [routingTier, setRoutingTier] = useState<SubagentRoutingPolicy["defaultTier"]>(
+    subagentRouting?.defaultTier ?? "work",
+  );
+  const [routingStrict, setRoutingStrict] = useState<boolean>(
+    subagentRouting?.strictIntercept ?? true,
+  );
+  const [routingExemptText, setRoutingExemptText] = useState<string>(() =>
+    (subagentRouting?.exemptBuiltins ?? ["browser", "image-generator"]).join(", "),
+  );
+  const [routingError, setRoutingError] = useState<string | null>(null);
+  const [routingSaved, setRoutingSaved] = useState(false);
+  const [routingBusy, setRoutingBusy] = useState(false);
+  const [hostSyncBusy, setHostSyncBusy] = useState(false);
+  const [hostSyncError, setHostSyncError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!subagentRouting) return;
+    setRoutingMode(subagentRouting.mode);
+    setRoutingTarget(subagentRouting.defaultTarget ?? "");
+    setRoutingTier(subagentRouting.defaultTier);
+    setRoutingStrict(subagentRouting.strictIntercept);
+    setRoutingExemptText(subagentRouting.exemptBuiltins.join(", "));
+  }, [subagentRouting]);
+
+  const mergedRuntimeCatalog = useMemo<RuntimeModelCatalogEntry[]>(() => {
+    const base = runtimeCatalog ? [...runtimeCatalog] : [];
+    const seen = new Set(base.map((entry) => entry.harnessId));
+    for (const h of harnesses) {
+      if (seen.has(h.id)) continue;
+      seen.add(h.id);
+      base.push({
+        harnessId: h.id,
+        displayName: h.displayName,
+        available: h.enabled,
+        isDefaultExternal: h.defaultForExternalModels,
+        models: [],
+        updatedAt: 0,
+      });
+    }
+    return base;
+  }, [runtimeCatalog, harnesses]);
+
+  const handleSaveRouting = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveSubagentRouting) return;
+    setRoutingError(null);
+    setRoutingSaved(false);
+
+    const trimmedTarget = routingTarget.trim();
+    if (routingMode !== "native" && !trimmedTarget) {
+      setRoutingError(msg.routingInvalidError);
+      return;
+    }
+
+    const exemptBuiltins = Array.from(
+      new Set(
+        routingExemptText
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean),
+      ),
+    );
+
+    setRoutingBusy(true);
+    try {
+      await onSaveSubagentRouting({
+        mode: routingMode,
+        ...(trimmedTarget ? { defaultTarget: trimmedTarget } : {}),
+        defaultTier: routingTier,
+        strictIntercept: routingStrict,
+        exemptBuiltins,
+      });
+      setRoutingSaved(true);
+    } catch (err) {
+      setRoutingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRoutingBusy(false);
+    }
+  };
+
+  const handleHostSyncAction = async (fn?: () => Promise<void> | void) => {
+    if (!fn) return;
+    setHostSyncError(null);
+    setHostSyncBusy(true);
+    try {
+      await fn();
+    } catch (err) {
+      setHostSyncError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHostSyncBusy(false);
+    }
+  };
+
+  const routingModeLabel =
+    routingMode === "plexus_only"
+      ? msg.routingModeOnly
+      : routingMode === "plexus_default"
+        ? msg.routingModeDefault
+        : msg.routingModeNative;
+
+  const routingModeDesc =
+    routingMode === "plexus_only"
+      ? msg.routingModeOnlyDesc
+      : routingMode === "plexus_default"
+        ? msg.routingModeDefaultDesc
+        : msg.routingModeNativeDesc;
+
+  const showRoutingPanel = Boolean(
+    subagentRouting || onSaveSubagentRouting || hostIntegrations || onSyncHostIntegrations,
+  );
 
   // Provider CRUD state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -72,6 +239,12 @@ export function ProvidersView({
   const [defaultModel, setDefaultModel] = useState("");
   const [apiKeyEnvVar, setApiKeyEnvVar] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [modelsDraft, setModelsDraft] = useState<ProviderModelEntry[]>([]);
+  const [modelModal, setModelModal] = useState<
+    | { mode: "direct"; provider: ProviderProfile; entry?: ProviderModelEntry }
+    | { mode: "draft"; entry?: ProviderModelEntry; seedDefault?: boolean }
+    | null
+  >(null);
 
   // Harness CRUD & probe state
   const [editingHarnessId, setEditingHarnessId] = useState<string | null>(null);
@@ -94,6 +267,91 @@ export function ProvidersView({
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, HarnessProbeResult>>({});
 
+  const effectiveModelsForProvider = (profile: ProviderProfile): ProviderModelEntry[] => {
+    if (profile.models && profile.models.length > 0) {
+      return profile.models;
+    }
+    if (profile.defaultModel.trim()) {
+      return [
+        {
+          id: profile.defaultModel.trim(),
+          enabled: true,
+          ...(profile.contextWindow !== undefined ? { contextWindow: profile.contextWindow } : {}),
+          ...(profile.maxOutputTokens !== undefined
+            ? { maxOutputTokens: profile.maxOutputTokens }
+            : {}),
+          vision: profile.vision,
+          inputModalities: normalizeModelInputModalities({ vision: profile.vision }),
+        },
+      ];
+    }
+    return [];
+  };
+
+  const applyModelConfigToList = (
+    list: readonly ProviderModelEntry[],
+    currentDefault: string,
+    payload: ModelConfigModalSavePayload,
+  ): { models: ProviderModelEntry[]; defaultModel: string; vision: boolean } => {
+    const nextList: ProviderModelEntry[] = [];
+    let replaced = false;
+    for (const item of list) {
+      if (payload.previousId && item.id === payload.previousId) {
+        nextList.push(payload.entry);
+        replaced = true;
+      } else if (item.id === payload.entry.id) {
+        if (!replaced) {
+          nextList.push(payload.entry);
+          replaced = true;
+        }
+      } else {
+        nextList.push(item);
+      }
+    }
+    if (!replaced) {
+      nextList.push(payload.entry);
+    }
+    let nextDefault = currentDefault.trim();
+    if (payload.setAsDefault || !nextDefault) {
+      nextDefault = payload.entry.id;
+    } else if (payload.previousId && nextDefault === payload.previousId) {
+      nextDefault = payload.entry.id;
+    }
+    const nextVision = nextList.some(
+      (m) => m.enabled !== false && (m.vision || m.inputModalities?.includes("image")),
+    );
+    return { models: nextList, defaultModel: nextDefault, vision: nextVision };
+  };
+
+  const handleModelModalSave = (payload: ModelConfigModalSavePayload) => {
+    if (!modelModal) return;
+    if (modelModal.mode === "direct") {
+      if (!onSaveProvider) {
+        setModelModal(null);
+        return;
+      }
+      const baseList = effectiveModelsForProvider(modelModal.provider);
+      const updated = applyModelConfigToList(baseList, modelModal.provider.defaultModel, payload);
+      onSaveProvider({
+        ...modelModal.provider,
+        defaultModel: updated.defaultModel,
+        models: updated.models,
+        vision: updated.vision,
+      });
+      if (editingId === modelModal.provider.id) {
+        setModelsDraft(updated.models);
+        setDefaultModel(updated.defaultModel);
+      }
+      setModelModal(null);
+      return;
+    }
+
+    const updated = applyModelConfigToList(modelsDraft, defaultModel, payload);
+    setModelsDraft(updated.models);
+    setDefaultModel(updated.defaultModel);
+    setModelModal(null);
+  };
+
   const resetProviderForm = () => {
     setEditingId(null);
     setId("");
@@ -103,6 +361,7 @@ export function ProvidersView({
     setDefaultModel("");
     setApiKeyEnvVar("");
     setApiKey("");
+    setModelsDraft([]);
   };
 
   const startEditProvider = (profile: ProviderProfile) => {
@@ -114,6 +373,7 @@ export function ProvidersView({
     setDefaultModel(profile.defaultModel);
     setApiKeyEnvVar(profile.apiKeyEnvVar ?? "");
     setApiKey("");
+    setModelsDraft(profile.models ? profile.models.map((m) => ({ ...m })) : []);
   };
 
   const handleSubmitProvider = (e: React.FormEvent) => {
@@ -121,6 +381,12 @@ export function ProvidersView({
     const targetId = (editingId ?? id).trim();
     if (!onSaveProvider || !targetId || !baseUrl.trim() || !defaultModel.trim()) return;
     const existing = providers.find((p) => p.id === targetId);
+    const hasModels = modelsDraft.length > 0;
+    const derivedVision = hasModels
+      ? modelsDraft.some(
+          (m) => m.enabled !== false && (m.vision || m.inputModalities?.includes("image")),
+        )
+      : (existing?.vision ?? false);
     onSaveProvider({
       ...(existing ?? {}),
       id: targetId,
@@ -128,6 +394,7 @@ export function ProvidersView({
       protocol,
       baseUrl: baseUrl.trim(),
       defaultModel: defaultModel.trim(),
+      ...(hasModels ? { models: modelsDraft } : { models: undefined }),
       ...(apiKeyEnvVar.trim()
         ? { apiKeyEnvVar: apiKeyEnvVar.trim() }
         : { apiKeyEnvVar: undefined }),
@@ -136,7 +403,7 @@ export function ProvidersView({
         : existing?.apiKey
           ? { apiKey: existing.apiKey }
           : {}),
-      vision: existing?.vision ?? false,
+      vision: derivedVision,
     });
     resetProviderForm();
   };
@@ -181,7 +448,7 @@ export function ProvidersView({
     e.preventDefault();
     const targetId = (editingHarnessId ?? harnessId).trim();
     if (!onSaveHarness || !targetId) return;
-    if ((transport === "acp-stdio" || transport === "zcode-app-server") && !command.trim()) return;
+    if (transport !== "host-mcp-pull" && !command.trim()) return;
     const existing = harnesses.find((h) => h.id === targetId);
     const args = argsText
       .split(/\s+/)
@@ -299,6 +566,233 @@ export function ProvidersView({
           <span className="wf-kpi-value plexus-num">{mcpCount}</span>
         </div>
       </div>
+
+      {/* 0. Default Subagent Routing */}
+      {showRoutingPanel ? (
+        <CollapsiblePanel
+          title={msg.routingTitle}
+          icon={<Bot size={14} style={{ color: "var(--plexus-accent)" }} />}
+          badge={routingModeLabel}
+          ariaLabel={msg.routingTitle}
+        >
+          <div className="plexus-confirm-section" style={{ gap: 12 }}>
+            {subagentRouting || onSaveSubagentRouting ? (
+              <form
+                onSubmit={(e) => void handleSaveRouting(e)}
+                className="plexus-subcard plexus-form-grid-wide"
+              >
+                <div className="plexus-field plexus-field-full">
+                  <span className="plexus-field-label">{msg.routingModeLabel}</span>
+                  <div
+                    className="plexus-segmented-group"
+                    role="group"
+                    aria-label={msg.routingModeLabel}
+                  >
+                    {(
+                      [
+                        ["native", msg.routingModeNative],
+                        ["plexus_default", msg.routingModeDefault],
+                        ["plexus_only", msg.routingModeOnly],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className="plexus-segmented-btn"
+                        aria-pressed={routingMode === val}
+                        onClick={() => {
+                          setRoutingMode(val);
+                          setRoutingSaved(false);
+                          setRoutingError(null);
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+                    {routingModeDesc}
+                  </span>
+                </div>
+
+                <div className="plexus-field plexus-field-full">
+                  <RuntimeModelSelector
+                    value={routingTarget}
+                    onChange={(next) => {
+                      setRoutingTarget(next);
+                      setRoutingSaved(false);
+                      setRoutingError(null);
+                    }}
+                    runtimeCatalog={mergedRuntimeCatalog}
+                    availableModels={availableModels}
+                    catalogLoading={catalogLoading}
+                    onRefreshCatalog={onRefreshCatalog}
+                    allowUnset
+                    unsetLabel={msg.routingTargetUnset}
+                  />
+                </div>
+
+                <div className="plexus-field">
+                  <span className="plexus-field-label">{msg.routingTierLabel}</span>
+                  <div
+                    className="plexus-segmented-group"
+                    role="group"
+                    aria-label={msg.routingTierLabel}
+                  >
+                    {(
+                      [
+                        ["read", msg.routingTierRead],
+                        ["work", msg.routingTierWork],
+                        ["full", msg.routingTierFull],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        className="plexus-segmented-btn"
+                        aria-pressed={routingTier === val}
+                        onClick={() => {
+                          setRoutingTier(val);
+                          setRoutingSaved(false);
+                          setRoutingError(null);
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="plexus-field">
+                  <span className="plexus-field-label">{msg.routingExemptLabel}</span>
+                  <input
+                    aria-label={msg.routingExemptLabel}
+                    className="plexus-input"
+                    placeholder="browser, image-generator"
+                    value={routingExemptText}
+                    onChange={(e) => {
+                      setRoutingExemptText(e.target.value);
+                      setRoutingSaved(false);
+                      setRoutingError(null);
+                    }}
+                  />
+                </label>
+
+                <div className="plexus-field-full">
+                  <label className="plexus-check-row">
+                    <input
+                      type="checkbox"
+                      checked={routingStrict}
+                      onChange={(e) => {
+                        setRoutingStrict(e.target.checked);
+                        setRoutingSaved(false);
+                        setRoutingError(null);
+                      }}
+                    />
+                    <span>{msg.routingStrictLabel}</span>
+                  </label>
+                </div>
+
+                {routingError ? (
+                  <div
+                    className="plexus-field-full"
+                    role="alert"
+                    style={{ color: "var(--plexus-red)", fontSize: 12 }}
+                  >
+                    {routingError}
+                  </div>
+                ) : null}
+
+                {onSaveSubagentRouting ? (
+                  <div className="plexus-field-full plexus-row-gap" style={{ gap: 10 }}>
+                    <button
+                      type="submit"
+                      className="plexus-btn-primary"
+                      disabled={routingBusy}
+                    >
+                      {msg.routingSaveBtn}
+                    </button>
+                    {routingSaved ? (
+                      <span style={{ color: "var(--plexus-green)", fontSize: 12 }}>
+                        {msg.routingSavedNote}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </form>
+            ) : null}
+
+            {hostIntegrations || onSyncHostIntegrations || onDisableHostIntegrations ? (
+              <div className="plexus-subcard plexus-confirm-section" style={{ gap: 10 }}>
+                <div className="plexus-row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: 12.5 }}>{msg.routingSyncTitle}</strong>
+                  <div className="plexus-row-gap" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {onSyncHostIntegrations ? (
+                      <button
+                        type="button"
+                        className="plexus-btn-xs"
+                        disabled={hostSyncBusy}
+                        onClick={() => void handleHostSyncAction(onSyncHostIntegrations)}
+                      >
+                        <RefreshCw size={11} className={hostSyncBusy ? "plexus-spin" : undefined} />
+                        <span>{msg.routingSyncBtn}</span>
+                      </button>
+                    ) : null}
+                    {onDisableHostIntegrations ? (
+                      <button
+                        type="button"
+                        className="plexus-btn-xs"
+                        disabled={hostSyncBusy}
+                        onClick={() => void handleHostSyncAction(onDisableHostIntegrations)}
+                      >
+                        <X size={11} />
+                        <span>{msg.routingDisableBtn}</span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {hostSyncError ? (
+                  <div role="alert" style={{ color: "var(--plexus-red)", fontSize: 12 }}>
+                    {hostSyncError}
+                  </div>
+                ) : null}
+
+                {hostIntegrations && hostIntegrations.length > 0 ? (
+                  <div className="plexus-row-gap" style={{ gap: 8, flexWrap: "wrap" }}>
+                    {hostIntegrations.map((host) => {
+                      const synced = host.detected && host.hooksSynced;
+                      const status = !host.detected
+                        ? "stopped"
+                        : synced
+                          ? "completed"
+                          : "pending";
+                      const badgeLabel = !host.detected
+                        ? msg.routingNotDetectedBadge
+                        : synced
+                          ? msg.routingSyncedBadge
+                          : msg.routingUnsyncedBadge;
+                      return (
+                        <span
+                          key={host.id}
+                          className="plexus-chip plexus-row-gap"
+                          style={{ gap: 6 }}
+                          title={host.hooksPath}
+                        >
+                          <span>{host.displayName}</span>
+                          <span className="plexus-badge" data-status={status}>
+                            {badgeLabel}
+                          </span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </CollapsiblePanel>
+      ) : null}
 
       {/* 1. Unified Agent Harnesses & Runtimes */}
       <CollapsiblePanel
@@ -534,6 +1028,8 @@ export function ProvidersView({
                     onChange={(e) => setTransport(e.target.value as HarnessTransport)}
                   >
                     <option value="acp-stdio">{msg.transportAcp}</option>
+                    <option value="claude-stream-json">{msg.transportClaudeStreamJson}</option>
+                    <option value="codex-app-server">{msg.transportCodexAppServer}</option>
                     <option value="zcode-app-server">{msg.transportZcodeAppServer}</option>
                     <option value="host-mcp-pull">{msg.transportHostPull}</option>
                   </select>
@@ -556,14 +1052,22 @@ export function ProvidersView({
                   </select>
                 </label>
 
-                {transport === "acp-stdio" || transport === "zcode-app-server" ? (
+                {transport !== "host-mcp-pull" ? (
                   <>
                     <label className="plexus-field">
                       <span className="plexus-field-label">{msg.fieldCommand}</span>
                       <input
                         aria-label={msg.fieldCommand}
                         className="plexus-input"
-                        placeholder={transport === "zcode-app-server" ? "ZCode.exe" : "kimi"}
+                        placeholder={
+                          transport === "zcode-app-server"
+                            ? "ZCode.exe"
+                            : transport === "claude-stream-json"
+                              ? "claude"
+                              : transport === "codex-app-server"
+                                ? "codex"
+                                : "kimi"
+                        }
                         value={command}
                         onChange={(e) => setCommand(e.target.value)}
                       />
@@ -575,7 +1079,13 @@ export function ProvidersView({
                         aria-label={msg.fieldArgs}
                         className="plexus-input"
                         placeholder={
-                          transport === "zcode-app-server" ? "app-server --stdio" : "acp"
+                          transport === "zcode-app-server"
+                            ? "app-server --stdio"
+                            : transport === "claude-stream-json"
+                              ? ""
+                              : transport === "codex-app-server"
+                                ? "app-server"
+                                : "acp"
                         }
                         value={argsText}
                         onChange={(e) => setArgsText(e.target.value)}
@@ -747,9 +1257,68 @@ export function ProvidersView({
                         <span className="plexus-chip">{p.protocol}</span>
                       </td>
                       <td className="plexus-num">
-                        {p.models && p.models.length > 0
-                          ? `${p.models.length} ${msg.modelsCountSuffix} · ${p.defaultModel}`
-                          : p.defaultModel}
+                        {(() => {
+                          const modelList = effectiveModelsForProvider(p);
+                          const visible = modelList.slice(0, 4);
+                          const overflow = modelList.length - visible.length;
+                          return (
+                            <div className="plexus-provider-models-cell">
+                              {visible.map((m) => {
+                                const ctxHint = formatTokenCountCompact(m.contextWindow);
+                                const outHint = formatTokenCountCompact(m.maxOutputTokens);
+                                const specParts = [
+                                  ctxHint,
+                                  outHint ? `/${outHint}` : undefined,
+                                  m.reasoningLevels && m.reasoningLevels.length > 0
+                                    ? `${m.reasoningLevels.length}${msg.modelReasoningCountSuffix}`
+                                    : undefined,
+                                ].filter(Boolean);
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    className="plexus-provider-model-chip"
+                                    data-default={m.id === p.defaultModel ? "true" : "false"}
+                                    data-disabled={m.enabled === false ? "true" : "false"}
+                                    aria-label={`Configure model ${p.id}/${m.id}`}
+                                    disabled={!onSaveProvider}
+                                    onClick={() =>
+                                      setModelModal({ mode: "direct", provider: p, entry: m })
+                                    }
+                                    title={msg.configureModelBtn}
+                                  >
+                                    <span>{m.id}</span>
+                                    {specParts.length > 0 ? (
+                                      <span className="plexus-mono-muted" style={{ fontSize: 10 }}>
+                                        {specParts.join(" · ")}
+                                      </span>
+                                    ) : null}
+                                  </button>
+                                );
+                              })}
+                              {overflow > 0 ? (
+                                <button
+                                  type="button"
+                                  className="plexus-provider-model-chip"
+                                  onClick={() => startEditProvider(p)}
+                                >
+                                  +{overflow}
+                                </button>
+                              ) : null}
+                              {onSaveProvider ? (
+                                <button
+                                  type="button"
+                                  className="plexus-provider-model-chip"
+                                  aria-label={`Add model to ${p.id}`}
+                                  title={msg.addModelBtn}
+                                  onClick={() => setModelModal({ mode: "direct", provider: p })}
+                                >
+                                  <Plus size={11} />
+                                </button>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td>
                         <span className="plexus-path-trunc" title={p.baseUrl}>
@@ -889,6 +1458,139 @@ export function ProvidersView({
                 onChange={(e) => setApiKey(e.target.value)}
               />
             </label>
+
+            {/* Per-Provider Model Configurations */}
+            <div className="plexus-field plexus-field-full" style={{ gap: 8 }}>
+              <div className="plexus-row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                <div className="plexus-row-gap" style={{ gap: 6 }}>
+                  <span className="plexus-field-label">{msg.modelsSectionTitle}</span>
+                  <span className="plexus-badge plexus-num">{modelsDraft.length}</span>
+                </div>
+                <div className="plexus-row-gap" style={{ gap: 6 }}>
+                  {modelsDraft.length === 0 && defaultModel.trim() ? (
+                    <button
+                      type="button"
+                      className="plexus-btn-xs"
+                      onClick={() =>
+                        setModelModal({
+                          mode: "draft",
+                          entry: {
+                            id: defaultModel.trim(),
+                            enabled: true,
+                            vision: false,
+                            inputModalities: ["text"],
+                          },
+                          seedDefault: true,
+                        })
+                      }
+                    >
+                      <SlidersHorizontal size={11} />
+                      <span>{msg.configureDefaultModelBtn}</span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="plexus-btn-xs"
+                    onClick={() => setModelModal({ mode: "draft" })}
+                  >
+                    <Plus size={11} />
+                    <span>{msg.addModelBtn}</span>
+                  </button>
+                </div>
+              </div>
+
+              {modelsDraft.length > 0 ? (
+                <div className="plexus-provider-model-list" data-testid="provider-models-draft-list">
+                  {modelsDraft.map((m) => {
+                    const mods = normalizeModelInputModalities({
+                      inputModalities: m.inputModalities,
+                      vision: m.vision,
+                    });
+                    const ctxText = formatTokenCountCompact(m.contextWindow);
+                    const outText = formatTokenCountCompact(m.maxOutputTokens);
+                    const isDef = m.id === defaultModel.trim();
+                    return (
+                      <div key={m.id} className="plexus-provider-model-row">
+                        <div className="plexus-provider-model-meta">
+                          <strong style={{ fontFamily: "var(--plexus-mono)", fontSize: 12 }}>
+                            {m.id}
+                          </strong>
+                          {isDef ? (
+                            <span className="plexus-badge" data-status="completed">
+                              {msg.defaultModelBadge}
+                            </span>
+                          ) : null}
+                          {m.enabled === false ? (
+                            <span className="plexus-badge" data-status="stopped">
+                              {msg.disabledBadge}
+                            </span>
+                          ) : null}
+                          {ctxText ? (
+                            <span className="plexus-chip plexus-num">
+                              {msg.modelCtxShort} {ctxText}
+                            </span>
+                          ) : null}
+                          {outText ? (
+                            <span className="plexus-chip plexus-num">
+                              {msg.modelOutShort} {outText}
+                            </span>
+                          ) : null}
+                          {mods.includes("image") ? (
+                            <span className="plexus-chip">{msg.modelInputImage}</span>
+                          ) : null}
+                          {mods.includes("video") ? (
+                            <span className="plexus-chip">{msg.modelInputVideo}</span>
+                          ) : null}
+                          {mods.includes("pdf") ? (
+                            <span className="plexus-chip">{msg.modelInputPdf}</span>
+                          ) : null}
+                          {m.reasoningLevels && m.reasoningLevels.length > 0 ? (
+                            <span className="plexus-chip">
+                              {m.reasoningLevels.join(" · ")}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="plexus-row-gap" style={{ gap: 6 }}>
+                          {!isDef ? (
+                            <button
+                              type="button"
+                              className="plexus-btn-xs"
+                              onClick={() => setDefaultModel(m.id)}
+                            >
+                              {msg.setDefaultModelBtn}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="plexus-btn-xs"
+                            aria-label={`Edit draft model ${m.id}`}
+                            onClick={() => setModelModal({ mode: "draft", entry: m })}
+                          >
+                            <SlidersHorizontal size={11} />
+                            <span>{msg.configureModelBtn}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="plexus-btn-xs"
+                            aria-label={`Remove draft model ${m.id}`}
+                            onClick={() => {
+                              const next = modelsDraft.filter((item) => item.id !== m.id);
+                              setModelsDraft(next);
+                              if (isDef && next[0]) {
+                                setDefaultModel(next[0].id);
+                              }
+                            }}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+
             <div className="plexus-field-full plexus-row-gap" style={{ marginTop: 4, gap: 8 }}>
               <button type="submit" className="plexus-btn-primary" style={{ flex: 1 }}>
                 {msg.saveBtn}
@@ -982,6 +1684,42 @@ export function ProvidersView({
           </div>
         </CollapsiblePanel>
       ) : null}
+
+      <ModelConfigModal
+        open={modelModal !== null}
+        providerDisplayName={
+          modelModal?.mode === "direct"
+            ? modelModal.provider.displayName || modelModal.provider.id
+            : displayName.trim() || editingId || id.trim() || msg.providersTitle
+        }
+        providerProtocol={
+          modelModal?.mode === "direct" ? modelModal.provider.protocol : protocol
+        }
+        existingModelIds={
+          modelModal?.mode === "direct"
+            ? effectiveModelsForProvider(modelModal.provider).map((m) => m.id)
+            : modelsDraft.map((m) => m.id)
+        }
+        initialEntry={modelModal?.entry}
+        initialIsDefault={
+          modelModal?.mode === "direct"
+            ? Boolean(
+                modelModal.entry && modelModal.entry.id === modelModal.provider.defaultModel,
+              )
+            : Boolean(
+                modelModal?.seedDefault ||
+                  (modelModal?.entry && modelModal.entry.id === defaultModel.trim()),
+              )
+        }
+        providerDefaultContextWindow={
+          modelModal?.mode === "direct" ? modelModal.provider.contextWindow : undefined
+        }
+        providerDefaultMaxOutputTokens={
+          modelModal?.mode === "direct" ? modelModal.provider.maxOutputTokens : undefined
+        }
+        onSave={handleModelModalSave}
+        onClose={() => setModelModal(null)}
+      />
     </div>
   );
 }

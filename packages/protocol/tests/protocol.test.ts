@@ -14,10 +14,14 @@ import {
   TeamRunSchema,
   WorkflowNotificationSchema,
   classifyRuntimeError,
+  deepMergePlainObjects,
   detectProviderErrorBannerInText,
   formatModelRef,
   isPausableProviderErrorKind,
+  normalizeModelInputModalities,
   parseModelRef,
+  resolveProviderModelConfig,
+  resolveReasoningRequestParams,
 } from "../src/index.js";
 
 describe("@plexus/protocol contracts", () => {
@@ -340,5 +344,99 @@ describe("@plexus/protocol contracts", () => {
     expect(
       detectProviderErrorBannerInText(`⚠ Individual quota reached. ${"x".repeat(900)}`),
     ).toBeUndefined();
+  });
+
+  it("resolves per-model modalities, capabilities, custom ordered reasoning levels, and declarative param mappings safely", () => {
+    const profile = ProviderProfileSchema.parse({
+      id: "kimi",
+      displayName: "Kimi",
+      protocol: "anthropic",
+      baseUrl: "https://api.example.com/v1",
+      defaultModel: "k3.1-pro",
+      vision: false,
+      models: [
+        {
+          id: "k3.1-pro",
+          enabled: true,
+          contextWindow: 1_048_576,
+          maxOutputTokens: 131_072,
+          vision: true,
+          inputModalities: ["text", "image", "video"],
+          capabilities: {
+            structuredOutput: true,
+            nativeWebSearch: false,
+            midConversationSystem: true,
+          },
+          reasoningLevels: ["low", "high", "max", "deep"],
+          reasoningParamMapping: {
+            output_config: {
+              effort: "{{reasoningLevel}}",
+            },
+          },
+        },
+      ],
+    });
+
+    const resolved = resolveProviderModelConfig(profile, "k3.1-pro");
+    expect(resolved).toMatchObject({
+      id: "k3.1-pro",
+      contextWindow: 1_048_576,
+      maxOutputTokens: 131_072,
+      inputModalities: ["text", "image", "video"],
+      vision: true,
+      capabilities: {
+        structuredOutput: true,
+        nativeWebSearch: false,
+        midConversationSystem: true,
+      },
+      reasoningLevels: ["low", "high", "max", "deep"],
+    });
+
+    // Legacy vision-only config normalizes cleanly to ["text", "image"]
+    expect(normalizeModelInputModalities({ vision: true })).toEqual(["text", "image"]);
+    expect(normalizeModelInputModalities({ inputModalities: ["pdf", "image"] })).toEqual([
+      "text",
+      "image",
+      "pdf",
+    ]);
+
+    // Custom reasoning suffix parses cleanly
+    const parsedCustom = parseModelRef("dsh:kimi/k3.1-pro$deep");
+    expect(parsedCustom.effort).toBe("deep");
+    expect(parsedCustom.baseValue).toBe("dsh:kimi/k3.1-pro");
+
+    // Template mapping substitutes active level and skips when off
+    expect(
+      resolveReasoningRequestParams(resolved?.reasoningParamMapping, "max", resolved?.reasoningLevels),
+    ).toEqual({
+      output_config: { effort: "max" },
+    });
+    expect(
+      resolveReasoningRequestParams(resolved?.reasoningParamMapping, "off", resolved?.reasoningLevels),
+    ).toBeUndefined();
+
+    // Level-keyed mapping matches exact level, supports wildcard, and never leaks unmatched keys
+    const keyed = {
+      low: { reasoning_effort: "low" },
+      deep: { thinking: { type: "enabled", budget_tokens: 32_768 } },
+    };
+    expect(resolveReasoningRequestParams(keyed, "deep", ["low", "deep"])).toEqual({
+      thinking: { type: "enabled", budget_tokens: 32_768 },
+    });
+    expect(resolveReasoningRequestParams(keyed, "medium", ["low", "deep"])).toBeUndefined();
+
+    // Prototype-safe deep merge
+    const merged = deepMergePlainObjects(
+      { model: "k3.1-pro", output_config: { format: "json" } },
+      JSON.parse('{"output_config":{"effort":"max"},"__proto__":{"polluted":true}}') as Record<
+        string,
+        unknown
+      >,
+    );
+    expect(merged).toEqual({
+      model: "k3.1-pro",
+      output_config: { format: "json", effort: "max" },
+    });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

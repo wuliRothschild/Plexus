@@ -5,7 +5,9 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import {
   formatModelRef,
+  normalizeOrderedReasoningLevels,
   parseModelRef,
+  resolveProviderModelConfig,
   type HarnessAdapter,
   type HarnessProfile,
   type ProviderProfile,
@@ -74,7 +76,9 @@ function mergeCatalogModels(
       const key = `${providerId.toLowerCase()}/${modelId}`;
       const normalizedEfforts = SUFFIX_EFFORT_RE.test(modelId)
         ? undefined
-        : normalizeEffortList(item.reasoningLevels);
+        : item.source === "provider"
+          ? normalizeOrderedReasoningLevels(item.reasoningLevels)
+          : normalizeEffortList(item.reasoningLevels);
       const canonicalValue = formatModelRef({ harnessId, providerId, modelId });
 
       const existing = merged.get(key);
@@ -95,10 +99,16 @@ function mergeCatalogModels(
 
       const combinedEfforts = SUFFIX_EFFORT_RE.test(modelId)
         ? undefined
-        : normalizeEffortList([
-            ...(existing.model.reasoningLevels ?? []),
-            ...(normalizedEfforts ?? []),
-          ]);
+        : item.source === "provider" && normalizedEfforts && normalizedEfforts.length > 0
+          ? normalizedEfforts
+          : existing.model.source === "provider" &&
+              existing.model.reasoningLevels &&
+              existing.model.reasoningLevels.length > 0
+            ? existing.model.reasoningLevels
+            : normalizeOrderedReasoningLevels([
+                ...(existing.model.reasoningLevels ?? []),
+                ...(normalizedEfforts ?? []),
+              ]);
       const preferIncoming = group.sourcePriority < existing.priority;
       const best = preferIncoming ? item : existing.model;
       const other = preferIncoming ? existing.model : item;
@@ -106,6 +116,10 @@ function mergeCatalogModels(
         best.label && best.label !== best.modelId
           ? best.label
           : other.label || best.modelId;
+      const contextWindow = best.contextWindow ?? other.contextWindow;
+      const maxOutputTokens = best.maxOutputTokens ?? other.maxOutputTokens;
+      const inputModalities = best.inputModalities ?? other.inputModalities;
+      const capabilities = best.capabilities ?? other.capabilities;
 
       merged.set(key, {
         priority: Math.min(existing.priority, group.sourcePriority),
@@ -117,6 +131,10 @@ function mergeCatalogModels(
             : {}),
           modelId,
           label: bestLabel,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+          ...(inputModalities ? { inputModalities } : {}),
+          ...(capabilities ? { capabilities } : {}),
           ...(combinedEfforts ? { reasoningLevels: combinedEfforts } : {}),
           source: best.source,
         },
@@ -645,25 +663,41 @@ function modelsFromProviders(
     const enabledEntries = p.models?.filter((m) => m.enabled !== false) ?? [];
     if (enabledEntries.length === 0 && p.defaultModel?.trim()) {
       const modelId = p.defaultModel.trim();
+      const resolved = resolveProviderModelConfig(p, modelId);
       out.push({
         value: formatModelRef({ harnessId, providerId: p.id, modelId }),
         providerId: p.id,
         providerLabel: p.displayName || p.id,
         modelId,
         label: modelId,
+        ...(resolved?.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
+        ...(resolved?.maxOutputTokens !== undefined
+          ? { maxOutputTokens: resolved.maxOutputTokens }
+          : {}),
+        ...(resolved?.inputModalities ? { inputModalities: resolved.inputModalities } : {}),
+        ...(resolved?.capabilities ? { capabilities: resolved.capabilities } : {}),
         source: "provider",
       });
     } else {
       for (const m of enabledEntries) {
         const modelId = m.id.trim();
         if (!modelId) continue;
-        const efforts = normalizeEffortList(m.reasoningLevels);
+        const resolved = resolveProviderModelConfig(p, modelId);
+        const efforts = normalizeOrderedReasoningLevels(resolved?.reasoningLevels);
         out.push({
           value: formatModelRef({ harnessId, providerId: p.id, modelId }),
           providerId: p.id,
           providerLabel: p.displayName || p.id,
           modelId,
           label: modelId,
+          ...(resolved?.contextWindow !== undefined
+            ? { contextWindow: resolved.contextWindow }
+            : {}),
+          ...(resolved?.maxOutputTokens !== undefined
+            ? { maxOutputTokens: resolved.maxOutputTokens }
+            : {}),
+          ...(resolved?.inputModalities ? { inputModalities: resolved.inputModalities } : {}),
+          ...(resolved?.capabilities ? { capabilities: resolved.capabilities } : {}),
           ...(efforts ? { reasoningLevels: efforts } : {}),
           source: "provider",
         });

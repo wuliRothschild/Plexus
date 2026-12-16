@@ -1,6 +1,13 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { ProviderProfile } from "@plexus/protocol";
+import {
+  deepMergePlainObjects,
+  parseModelRef,
+  resolveProviderModelConfig,
+  resolveReasoningRequestParams,
+  type ProviderProfile,
+  type ResolvedProviderModelConfig,
+} from "@plexus/protocol";
 import { resolveProviderApiKey, type ProviderRegistryStore } from "../config/providers.js";
 import { normalizeTokenUsage } from "../runtime/usage.js";
 
@@ -8,6 +15,7 @@ export interface GatewayTokenMeta {
   sessionId: string;
   providerId: string;
   modelId?: string;
+  reasoningEffort?: string;
   createdAt: number;
 }
 
@@ -590,12 +598,18 @@ export class ModelGateway {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
   }
 
-  issueSessionToken(input: { sessionId: string; providerId: string; modelId?: string }): string {
+  issueSessionToken(input: {
+    sessionId: string;
+    providerId: string;
+    modelId?: string;
+    reasoningEffort?: string;
+  }): string {
     const token = `pgw_${randomBytes(24).toString("hex")}`;
     this.sessionTokens.set(token, {
       sessionId: input.sessionId,
       providerId: input.providerId,
       modelId: input.modelId,
+      ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
       createdAt: Date.now(),
     });
     return token;
@@ -683,11 +697,22 @@ export class ModelGateway {
           : [profile.defaultModel];
       sendJson(res, 200, {
         object: "list",
-        data: ids.map((id) => ({
-          id,
-          object: "model",
-          owned_by: profile.id,
-        })),
+        data: ids.map((id) => {
+          const resolved = resolveProviderModelConfig(profile, id);
+          return {
+            id,
+            object: "model",
+            owned_by: profile.id,
+            ...(resolved?.contextWindow !== undefined
+              ? { context_window: resolved.contextWindow }
+              : {}),
+            ...(resolved?.maxOutputTokens !== undefined
+              ? { max_output_tokens: resolved.maxOutputTokens }
+              : {}),
+            ...(resolved?.inputModalities ? { input_modalities: resolved.inputModalities } : {}),
+            ...(resolved?.reasoningLevels ? { reasoning_levels: resolved.reasoningLevels } : {}),
+          };
+        }),
       });
       return true;
     }
@@ -696,23 +721,15 @@ export class ModelGateway {
 
     if ((subpath === "/v1/chat/completions" || subpath === "/chat/completions") && method === "POST") {
       const body = await readJsonBody(req);
-      const requestedModel =
-        typeof body.model === "string" && body.model.trim()
-          ? body.model.trim()
-          : auth.meta?.modelId || profile.defaultModel;
-      const modelId = auth.meta?.modelId && requestedModel === "default" ? auth.meta.modelId : requestedModel;
-      await this.handleOpenAiChatRequest(profile, upstreamKey, modelId, body, res);
+      const reqCtx = this.resolveRequestModelContext(profile, body, auth.meta);
+      await this.handleOpenAiChatRequest(profile, upstreamKey, reqCtx, body, res);
       return true;
     }
 
     if ((subpath === "/v1/messages" || subpath === "/messages") && method === "POST") {
       const body = await readJsonBody(req);
-      const requestedModel =
-        typeof body.model === "string" && body.model.trim()
-          ? body.model.trim()
-          : auth.meta?.modelId || profile.defaultModel;
-      const modelId = auth.meta?.modelId && requestedModel === "default" ? auth.meta.modelId : requestedModel;
-      await this.handleAnthropicMessagesRequest(profile, upstreamKey, modelId, body, res);
+      const reqCtx = this.resolveRequestModelContext(profile, body, auth.meta);
+      await this.handleAnthropicMessagesRequest(profile, upstreamKey, reqCtx, body, res);
       return true;
     }
 
@@ -720,19 +737,74 @@ export class ModelGateway {
     return true;
   }
 
+  private resolveRequestModelContext(
+    profile: ProviderProfile,
+    body: Record<string, unknown>,
+    authMeta?: GatewayTokenMeta,
+  ): {
+    modelId: string;
+    resolvedModel?: ResolvedProviderModelConfig;
+    reasoningPatch?: Record<string, unknown>;
+  } {
+    const rawRequested =
+      typeof body.model === "string" && body.model.trim()
+        ? body.model.trim()
+        : authMeta?.modelId || profile.defaultModel;
+    const effectiveRaw =
+      authMeta?.modelId && rawRequested.toLowerCase() === "default"
+        ? authMeta.modelId
+        : rawRequested;
+    const parsed = parseModelRef(effectiveRaw, { knownProviderIds: [profile.id] });
+    const cleanModelId =
+      parsed.providerId === profile.id || parsed.providerId === "default"
+        ? parsed.modelId || profile.defaultModel
+        : effectiveRaw.replace(/\$[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/, "");
+    const activeEffort =
+      parsed.effort ??
+      (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()
+        ? body.reasoning_effort.trim()
+        : authMeta?.reasoningEffort);
+    const resolvedModel = resolveProviderModelConfig(profile, cleanModelId);
+    const reasoningPatch = resolveReasoningRequestParams(
+      resolvedModel?.reasoningParamMapping,
+      activeEffort,
+      resolvedModel?.reasoningLevels,
+    );
+    return {
+      modelId: cleanModelId,
+      resolvedModel,
+      reasoningPatch,
+    };
+  }
+
   private async handleOpenAiChatRequest(
     profile: ProviderProfile,
     upstreamKey: string | undefined,
-    modelId: string,
+    reqCtx: {
+      modelId: string;
+      resolvedModel?: ResolvedProviderModelConfig;
+      reasoningPatch?: Record<string, unknown>;
+    },
     body: Record<string, unknown>,
     res: ServerResponse,
   ): Promise<void> {
+    const { modelId, resolvedModel, reasoningPatch } = reqCtx;
     if (profile.protocol === "openai") {
       const endpoint = resolveOpenAiChatEndpoint(profile.baseUrl);
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (upstreamKey) headers.Authorization = `Bearer ${upstreamKey}`;
 
-      const outbound = { ...body, model: modelId };
+      let outbound: Record<string, unknown> = { ...body, model: modelId };
+      if (
+        typeof outbound.max_tokens !== "number" &&
+        typeof outbound.max_completion_tokens !== "number" &&
+        resolvedModel?.maxOutputTokens !== undefined
+      ) {
+        outbound.max_tokens = resolvedModel.maxOutputTokens;
+      }
+      if (reasoningPatch) {
+        outbound = deepMergePlainObjects(outbound, reasoningPatch);
+      }
       const upstreamRes = await this.fetchImpl(endpoint, {
         method: "POST",
         headers,
@@ -762,12 +834,13 @@ export class ModelGateway {
         ? body.max_tokens
         : typeof body.max_completion_tokens === "number"
           ? body.max_completion_tokens
-          : profile.maxOutputTokens;
+          : resolvedModel?.maxOutputTokens;
 
     const result = await this.invokeTranslatedUpstream(profile, upstreamKey, modelId, {
       messages,
       tools,
       maxTokens,
+      reasoningPatch,
     });
     if ("errorStatus" in result) {
       sendJson(res, result.errorStatus, { error: redactSecret(result.errorMessage, upstreamKey) });
@@ -779,10 +852,15 @@ export class ModelGateway {
   private async handleAnthropicMessagesRequest(
     profile: ProviderProfile,
     upstreamKey: string | undefined,
-    modelId: string,
+    reqCtx: {
+      modelId: string;
+      resolvedModel?: ResolvedProviderModelConfig;
+      reasoningPatch?: Record<string, unknown>;
+    },
     body: Record<string, unknown>,
     res: ServerResponse,
   ): Promise<void> {
+    const { modelId, resolvedModel, reasoningPatch } = reqCtx;
     if (profile.protocol === "anthropic") {
       const endpoint = resolveAnthropicEndpoint(profile.baseUrl);
       const headers: Record<string, string> = {
@@ -791,7 +869,13 @@ export class ModelGateway {
       };
       if (upstreamKey) headers["x-api-key"] = upstreamKey;
 
-      const outbound = { ...body, model: modelId };
+      let outbound: Record<string, unknown> = { ...body, model: modelId };
+      if (typeof outbound.max_tokens !== "number" && resolvedModel?.maxOutputTokens !== undefined) {
+        outbound.max_tokens = resolvedModel.maxOutputTokens;
+      }
+      if (reasoningPatch) {
+        outbound = deepMergePlainObjects(outbound, reasoningPatch);
+      }
       const upstreamRes = await this.fetchImpl(endpoint, {
         method: "POST",
         headers,
@@ -816,12 +900,14 @@ export class ModelGateway {
     const stream = body.stream === true;
     const messages = normalizeAnthropicMessages(body.system, body.messages);
     const tools = normalizeToolsFromAnthropic(body.tools);
-    const maxTokens = typeof body.max_tokens === "number" ? body.max_tokens : profile.maxOutputTokens;
+    const maxTokens =
+      typeof body.max_tokens === "number" ? body.max_tokens : resolvedModel?.maxOutputTokens;
 
     const result = await this.invokeTranslatedUpstream(profile, upstreamKey, modelId, {
       messages,
       tools,
       maxTokens,
+      reasoningPatch,
     });
     if ("errorStatus" in result) {
       sendJson(res, result.errorStatus, { error: redactSecret(result.errorMessage, upstreamKey) });
@@ -838,6 +924,7 @@ export class ModelGateway {
       messages: NormalizedChatMessage[];
       tools: NormalizedToolSpec[];
       maxTokens?: number;
+      reasoningPatch?: Record<string, unknown>;
     },
   ): Promise<UnifiedModelResult | { errorStatus: number; errorMessage: string }> {
     switch (profile.protocol) {
@@ -856,13 +943,18 @@ export class ModelGateway {
     profile: ProviderProfile,
     upstreamKey: string | undefined,
     modelId: string,
-    reqData: { messages: NormalizedChatMessage[]; tools: NormalizedToolSpec[]; maxTokens?: number },
+    reqData: {
+      messages: NormalizedChatMessage[];
+      tools: NormalizedToolSpec[];
+      maxTokens?: number;
+      reasoningPatch?: Record<string, unknown>;
+    },
   ): Promise<UnifiedModelResult | { errorStatus: number; errorMessage: string }> {
     const endpoint = resolveOpenAiChatEndpoint(profile.baseUrl);
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (upstreamKey) headers.Authorization = `Bearer ${upstreamKey}`;
 
-    const outbound: Record<string, unknown> = {
+    let outbound: Record<string, unknown> = {
       model: modelId,
       stream: true,
       stream_options: { include_usage: true },
@@ -883,6 +975,9 @@ export class ModelGateway {
       }));
     }
     if (reqData.maxTokens !== undefined) outbound.max_tokens = reqData.maxTokens;
+    if (reqData.reasoningPatch) {
+      outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
+    }
 
     const upstreamRes = await this.fetchImpl(endpoint, {
       method: "POST",
@@ -974,7 +1069,12 @@ export class ModelGateway {
     profile: ProviderProfile,
     upstreamKey: string | undefined,
     modelId: string,
-    reqData: { messages: NormalizedChatMessage[]; tools: NormalizedToolSpec[]; maxTokens?: number },
+    reqData: {
+      messages: NormalizedChatMessage[];
+      tools: NormalizedToolSpec[];
+      maxTokens?: number;
+      reasoningPatch?: Record<string, unknown>;
+    },
   ): Promise<UnifiedModelResult | { errorStatus: number; errorMessage: string }> {
     const endpoint = resolveAnthropicEndpoint(profile.baseUrl);
     const headers: Record<string, string> = {
@@ -1012,7 +1112,7 @@ export class ModelGateway {
         return { role: m.role, content: m.content };
       });
 
-    const outbound: Record<string, unknown> = {
+    let outbound: Record<string, unknown> = {
       model: modelId,
       stream: true,
       max_tokens: reqData.maxTokens ?? 4096,
@@ -1025,6 +1125,9 @@ export class ModelGateway {
         description: t.description,
         input_schema: t.parameters,
       }));
+    }
+    if (reqData.reasoningPatch) {
+      outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
     }
 
     const upstreamRes = await this.fetchImpl(endpoint, {
@@ -1148,7 +1251,12 @@ export class ModelGateway {
     profile: ProviderProfile,
     upstreamKey: string | undefined,
     modelId: string,
-    reqData: { messages: NormalizedChatMessage[]; tools: NormalizedToolSpec[]; maxTokens?: number },
+    reqData: {
+      messages: NormalizedChatMessage[];
+      tools: NormalizedToolSpec[];
+      maxTokens?: number;
+      reasoningPatch?: Record<string, unknown>;
+    },
   ): Promise<UnifiedModelResult | { errorStatus: number; errorMessage: string }> {
     const endpoint = resolveOpenAiResponsesEndpoint(profile.baseUrl);
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -1161,7 +1269,7 @@ export class ModelGateway {
       return { role: m.role, content: m.content };
     });
 
-    const outbound: Record<string, unknown> = { model: modelId, stream: true, input };
+    let outbound: Record<string, unknown> = { model: modelId, stream: true, input };
     if (reqData.tools.length > 0) {
       outbound.tools = reqData.tools.map((t) => ({
         type: "function",
@@ -1171,6 +1279,9 @@ export class ModelGateway {
       }));
     }
     if (reqData.maxTokens !== undefined) outbound.max_output_tokens = reqData.maxTokens;
+    if (reqData.reasoningPatch) {
+      outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
+    }
 
     const upstreamRes = await this.fetchImpl(endpoint, {
       method: "POST",
@@ -1243,7 +1354,12 @@ export class ModelGateway {
     profile: ProviderProfile,
     upstreamKey: string | undefined,
     modelId: string,
-    reqData: { messages: NormalizedChatMessage[]; tools: NormalizedToolSpec[]; maxTokens?: number },
+    reqData: {
+      messages: NormalizedChatMessage[];
+      tools: NormalizedToolSpec[];
+      maxTokens?: number;
+      reasoningPatch?: Record<string, unknown>;
+    },
   ): Promise<UnifiedModelResult | { errorStatus: number; errorMessage: string }> {
     const endpoint = resolveGeminiEndpoint(profile.baseUrl, modelId, true);
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -1284,7 +1400,7 @@ export class ModelGateway {
         return { role: m.role === "assistant" ? "model" : "user", parts };
       });
 
-    const outbound: Record<string, unknown> = {
+    let outbound: Record<string, unknown> = {
       contents,
       ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
       ...(reqData.maxTokens !== undefined
@@ -1304,6 +1420,9 @@ export class ModelGateway {
           }
         : {}),
     };
+    if (reqData.reasoningPatch) {
+      outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
+    }
 
     const upstreamRes = await this.fetchImpl(endpoint, {
       method: "POST",

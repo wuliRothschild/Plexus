@@ -1,4 +1,12 @@
-import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { HarnessAdapter, ModelTarget, SessionRecord } from "@plexus/protocol";
@@ -23,14 +31,65 @@ function isConfinedPath(rootDir: string, candidatePath: string): boolean {
   return Boolean(rel && !rel.startsWith("..") && !isAbsolute(rel));
 }
 
+function pruneProjCacheArtifacts(storagesDir: string, nativeId: string): void {
+  const perSessionDir = join(storagesDir, "session_projcache", "sessions");
+  if (existsSync(perSessionDir)) {
+    for (const fileName of [`${nativeId}.json`, `session-${nativeId}.json`]) {
+      const candidate = join(perSessionDir, fileName);
+      if (isConfinedPath(perSessionDir, candidate) && existsSync(candidate)) {
+        try {
+          unlinkSync(candidate);
+        } catch {
+          // Ignore already removed cache file.
+        }
+      }
+    }
+  }
+
+  const cachePath = join(storagesDir, "session_projcache.json");
+  if (!existsSync(cachePath)) return;
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const obj = parsed as Record<string, unknown>;
+    let changed = false;
+    const tables = obj.tables;
+    if (tables && typeof tables === "object" && !Array.isArray(tables)) {
+      const sessions = (tables as Record<string, unknown>).sessions;
+      if (sessions && typeof sessions === "object" && !Array.isArray(sessions)) {
+        const sessMap = sessions as Record<string, unknown>;
+        for (const key of [nativeId, `session-${nativeId}`]) {
+          if (Object.prototype.hasOwnProperty.call(sessMap, key)) {
+            delete sessMap[key];
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const key of [nativeId, `session-${nativeId}`]) {
+      if (Object.prototype.hasOwnProperty.call(obj, key)) {
+        delete obj[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      writeFileSync(cachePath, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
+    }
+  } catch {
+    // Never corrupt project cache on transient read/parse failure.
+  }
+}
+
 /**
- * Deletes Plexus-owned native harness session files strictly inside validated harness
- * directories when `plexusOwnedNativeSession === true`. Never removes user-owned sessions.
+ * Deletes Plexus-owned native harness session files and `<nativeId>/` session directories
+ * strictly inside validated harness directories when `plexusOwnedNativeSession === true`.
+ * Never removes user-owned sessions.
  */
 export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
   harnessId: string;
   nativeSessionId?: string;
   plexusOwnedNativeSession?: boolean;
+  harnessStateDir?: string;
   userHomeDir?: string;
 }): string[] {
   const removed: string[] = [];
@@ -43,12 +102,27 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
     process.env.USERPROFILE?.trim() ||
     process.env.HOME?.trim() ||
     homedir();
-  const candidateRoots = [
+  const safeHarnessId = opts.harnessId.trim().replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const candidateRoots: string[] = [];
+  if (opts.harnessStateDir?.trim()) {
+    const stateRoot = resolve(opts.harnessStateDir);
+    candidateRoots.push(
+      join(stateRoot, safeHarnessId, "sessions"),
+      join(stateRoot, safeHarnessId, "projects"),
+      join(stateRoot, safeHarnessId),
+    );
+  }
+  candidateRoots.push(
     join(userHome, `.${opts.harnessId}`, "sessions"),
     join(userHome, ".dsh", "sessions"),
-  ];
+  );
 
-  const expectedNames = new Set([nativeId, `${nativeId}.json`, `${nativeId}.jsonl`]);
+  const expectedFileNames = new Set([
+    nativeId,
+    `${nativeId}.json`,
+    `${nativeId}.jsonl`,
+    `${nativeId}.jsonl.zstd`,
+  ]);
   const visitedRoots = new Set<string>();
 
   for (const rootDir of candidateRoots) {
@@ -68,7 +142,16 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
       for (const entry of entries) {
         const fullPath = join(current.dir, entry.name);
         if (!isConfinedPath(normRoot, fullPath)) continue;
-        if (entry.isFile() && expectedNames.has(entry.name)) {
+        if (entry.isDirectory() && entry.name === nativeId) {
+          try {
+            rmSync(fullPath, { recursive: true, force: true });
+            removed.push(fullPath);
+          } catch {
+            // Ignore already removed directory cleanly.
+          }
+          continue;
+        }
+        if (entry.isFile() && expectedFileNames.has(entry.name)) {
           try {
             if (statSync(fullPath).isFile()) {
               unlinkSync(fullPath);
@@ -77,12 +160,23 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
           } catch {
             // Ignore already removed file cleanly.
           }
-        } else if (entry.isDirectory() && current.depth < 2) {
+        } else if (entry.isDirectory() && current.depth < 3) {
           queue.push({ dir: fullPath, depth: current.depth + 1 });
         }
       }
     }
   }
+
+  if (opts.harnessStateDir?.trim()) {
+    pruneProjCacheArtifacts(
+      join(resolve(opts.harnessStateDir), safeHarnessId, "storages"),
+      nativeId,
+    );
+  }
+  if (opts.harnessId.trim().toLowerCase() === "dsh") {
+    pruneProjCacheArtifacts(join(userHome, ".dsh", "storages"), nativeId);
+  }
+
   return removed;
 }
 
@@ -95,6 +189,7 @@ export interface ModelSwitchServiceDeps {
   turnRollback: TurnRollbackManager;
   interactions: InteractionStore;
   bus: EventBus;
+  harnessStateDir?: string;
 }
 
 export interface SwitchSessionModelInput {
@@ -249,6 +344,7 @@ export class ModelSwitchService {
       harnessId: prevSession.harnessId,
       nativeSessionId: prevSession.nativeSessionId,
       plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
+      harnessStateDir: this.deps.harnessStateDir,
       userHomeDir: input.userHomeDir,
     });
     this.deps.sessions.clearNativeSession(prevSession.sessionId);
@@ -357,6 +453,7 @@ export class ModelSwitchService {
               harnessId,
               nativeSessionId,
               plexusOwnedNativeSession: owned,
+              harnessStateDir: this.deps.harnessStateDir,
               userHomeDir: input.userHomeDir,
             }),
         },

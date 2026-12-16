@@ -84,14 +84,14 @@ export function installAntigravityPlugin(
 
   mkdirSync(installedDir, { recursive: true });
 
-  for (const fileName of ["plugin.json", "README.md", "mcp_config.json"]) {
+  for (const fileName of ["plugin.json", "README.md", "mcp_config.json", "hooks.json"]) {
     const src = join(pluginSourceDir, fileName);
     if (existsSync(src)) {
       cpSync(src, join(installedDir, fileName), { force: true });
     }
   }
 
-  for (const dirName of ["assets", "rules", "scripts", "sidecars"]) {
+  for (const dirName of ["assets", "hooks", "rules", "scripts", "sidecars"]) {
     const srcDir = join(pluginSourceDir, dirName);
     const dstDir = join(installedDir, dirName);
     if (existsSync(srcDir)) {

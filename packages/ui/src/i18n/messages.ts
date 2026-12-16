@@ -96,6 +96,7 @@ export interface PlexusMessages {
       workflow: string;
       inbox: string;
       kanban: string;
+      groups: string;
       teamwork: string;
       sessions: string;
       providers: string;
@@ -296,6 +297,83 @@ export interface PlexusMessages {
     sendToReviewBtn: string;
     approveDoneBtn: string;
     sessionBtn: string;
+    dispatchToMemberLabel: string;
+    dispatchBtn: string;
+  };
+  group: {
+    title: string;
+    newGroupBtn: string;
+    emptyTitle: string;
+    emptyHint: string;
+    createModalTitle: string;
+    addMembersModalTitle: string;
+    nativeOnlyBanner: string;
+    unrestrictedBadge: string;
+    groupNameLabel: string;
+    groupNamePlaceholder: string;
+    cwdLabel: string;
+    boardBindLabel: string;
+    boardAutoCreate: string;
+    discoverSearchPlaceholder: string;
+    discoverRefreshBtn: string;
+    discoverLoading: string;
+    discoverEmpty: string;
+    harnessFilterAll: string;
+    selectedCountLabel: string;
+    aliasPlaceholder: string;
+    rolePlaceholder: string;
+    alreadyJoinedBadge: string;
+    createConfirmBtn: string;
+    addConfirmBtn: string;
+    membersUnit: string;
+    addMemberBtn: string;
+    pauseBtn: string;
+    resumeBtn: string;
+    pausedBadge: string;
+    cooldownBadge: string;
+    resetCooldownBtn: string;
+    renameAction: string;
+    deleteAction: string;
+    confirmDeleteHint: string;
+    channelsTitle: string;
+    addChannelBtn: string;
+    channelNamePlaceholder: string;
+    channelTopicPlaceholder: string;
+    archiveChannelBtn: string;
+    archivedBadge: string;
+    composerPlaceholder: string;
+    composerPausedHint: string;
+    sendBtn: string;
+    mentionAllLabel: string;
+    mentionAllDesc: string;
+    mentionChannelDesc: string;
+    emptyMessagesHint: string;
+    streamingLabel: string;
+    dockKanbanTab: string;
+    dockMembersTab: string;
+    dockGuardTab: string;
+    toggleDockTooltip: string;
+    openSessionBtn: string;
+    renameMemberBtn: string;
+    renameMemberPlaceholder: string;
+    renameMemberRolePlaceholder: string;
+    renameMemberSaveBtn: string;
+    renameMemberCancelBtn: string;
+    renameMemberInvalidError: string;
+    renameMemberDuplicateError: string;
+    removeMemberBtn: string;
+    removeMemberHint: string;
+    nativeSessionIdLabel: string;
+    memberStates: Record<"waiting" | "working" | "stopped" | "paused" | "removed", string>;
+    loopGuardTitle: string;
+    loopGuardDesc: string;
+    loopGuardEnabled: string;
+    loopGuardMaxEvents: string;
+    loopGuardWindowSec: string;
+    loopGuardCooldownSec: string;
+    loopGuardSaveBtn: string;
+    loopGuardSaved: string;
+    dispatchCardSuccess: string;
   };
   teamwork: {
     title: string;
@@ -397,6 +475,8 @@ export interface PlexusMessages {
     disabledBadge: string;
     transportAcp: string;
     transportZcodeAppServer: string;
+    transportClaudeStreamJson: string;
+    transportCodexAppServer: string;
     transportHostPull: string;
     fieldTransport: string;
     fieldCommand: string;
@@ -432,7 +512,6 @@ export interface PlexusMessages {
     mcpRedactedSuffix: string;
     providersTitle: string;
     noProviders: string;
-    modelsCountSuffix: string;
     deleteBtn: string;
     editBtn: string;
     cancelEditBtn: string;
@@ -458,6 +537,76 @@ export interface PlexusMessages {
     keyEnvPlaceholder: string;
     apiKeyPlaceholder: string;
     saveBtn: string;
+    routingTitle: string;
+    routingModeLabel: string;
+    routingModeNative: string;
+    routingModeDefault: string;
+    routingModeOnly: string;
+    routingModeNativeDesc: string;
+    routingModeDefaultDesc: string;
+    routingModeOnlyDesc: string;
+    routingTargetUnset: string;
+    routingTierLabel: string;
+    routingTierRead: string;
+    routingTierWork: string;
+    routingTierFull: string;
+    routingStrictLabel: string;
+    routingExemptLabel: string;
+    routingSaveBtn: string;
+    routingSavedNote: string;
+    routingInvalidError: string;
+    routingSyncTitle: string;
+    routingSyncBtn: string;
+    routingDisableBtn: string;
+    routingSyncedBadge: string;
+    routingUnsyncedBadge: string;
+    routingNotDetectedBadge: string;
+    modelsSectionTitle: string;
+    addModelBtn: string;
+    configureModelBtn: string;
+    configureDefaultModelBtn: string;
+    setDefaultModelBtn: string;
+    defaultModelBadge: string;
+    modelConfigEditTitle: string;
+    modelConfigAddTitle: string;
+    modelEnabledLabel: string;
+    modelSetDefaultLabel: string;
+    modelIdLabel: string;
+    modelIdPlaceholder: string;
+    modelContextWindowLabel: string;
+    modelContextWindowHint: string;
+    modelMaxOutputLabel: string;
+    modelMaxOutputHint: string;
+    modelAdvancedTitle: string;
+    modelInputTypesLabel: string;
+    modelInputTypesHint: string;
+    modelInputText: string;
+    modelInputImage: string;
+    modelInputVideo: string;
+    modelInputPdf: string;
+    modelCapabilitiesLabel: string;
+    modelCapabilitiesHint: string;
+    modelCapStructuredOutput: string;
+    modelCapNativeWebSearch: string;
+    modelCapMidSystem: string;
+    modelReasoningLevelsLabel: string;
+    modelReasoningLevelsHint: string;
+    modelAddReasoningBtn: string;
+    modelReasoningPlaceholder: string;
+    modelReasoningEmptyHint: string;
+    modelReasoningMappingLabel: string;
+    modelReasoningMappingHint: string;
+    modelFormatJsonBtn: string;
+    modelInsertTemplateBtn: string;
+    modelResetFormBtn: string;
+    modelIdRequiredError: string;
+    modelIdDuplicateError: string;
+    modelPositiveIntError: string;
+    modelReasoningTokenError: string;
+    modelMappingJsonError: string;
+    modelCtxShort: string;
+    modelOutShort: string;
+    modelReasoningCountSuffix: string;
   };
   settings: {
     title: string;
@@ -613,6 +762,7 @@ const ZH_CN: PlexusMessages = {
       workflow: "工作流",
       inbox: "待我处理",
       kanban: "看板",
+      groups: "群组",
       teamwork: "团队",
       sessions: "会话",
       providers: "模型与运行时",
@@ -820,6 +970,89 @@ const ZH_CN: PlexusMessages = {
     sendToReviewBtn: "提交审核",
     approveDoneBtn: "完成",
     sessionBtn: "会话",
+    dispatchToMemberLabel: "派发给群成员",
+    dispatchBtn: "派发",
+  },
+  group: {
+    title: "群组",
+    newGroupBtn: "新建群组",
+    emptyTitle: "尚未创建群组",
+    emptyHint: "将不同 Agent Harness 的原生会话拉入同一群组，使用 @成员 或 @全体 实时协同，并共享任务看板派发子代理。",
+    createModalTitle: "新建群组（选择原生会话）",
+    addMembersModalTitle: "拉入原生会话成员",
+    nativeOnlyBanner: "仅接入已有 Agent Harness 原生会话，保留其 100% 原生权限与能力；Plexus 创建的会话仅作为隔离子代理存在。",
+    unrestrictedBadge: "原生权限 · 无限制",
+    groupNameLabel: "群组名称",
+    groupNamePlaceholder: "例如：核心架构协作组",
+    cwdLabel: "工作区目录",
+    boardBindLabel: "关联共享看板",
+    boardAutoCreate: "自动创建专属共享看板（1:1 绑定）",
+    discoverSearchPlaceholder: "搜索原生会话标题、路径、模型或 ID...",
+    discoverRefreshBtn: "刷新扫描",
+    discoverLoading: "正在扫描本机原生会话...",
+    discoverEmpty: "未扫描到匹配的原生会话，请先在对应客户端创建会话或切换筛选条件。",
+    harnessFilterAll: "全部",
+    selectedCountLabel: "已选 {count} 个原生会话",
+    aliasPlaceholder: "@成员别名",
+    rolePlaceholder: "角色备注（可选）",
+    alreadyJoinedBadge: "已在群中",
+    createConfirmBtn: "创建群组",
+    addConfirmBtn: "加入群聊",
+    membersUnit: "名原生成员",
+    addMemberBtn: "拉入原生成员",
+    pauseBtn: "暂停群聊",
+    resumeBtn: "恢复群聊",
+    pausedBadge: "已暂停",
+    cooldownBadge: "护栏冷却中",
+    resetCooldownBtn: "解除冷却",
+    renameAction: "重命名",
+    deleteAction: "删除群组",
+    confirmDeleteHint: "仅解散群组，不影响任何原生会话本体",
+    channelsTitle: "频道",
+    addChannelBtn: "新建频道",
+    channelNamePlaceholder: "频道名（如 review）",
+    channelTopicPlaceholder: "主题说明（可选）",
+    archiveChannelBtn: "归档",
+    archivedBadge: "已归档",
+    composerPlaceholder: "输入群消息，输入 @ 选择成员/@全体/@#频道，/ 调用 Skill，支持 Ctrl+V 粘贴图片与上传文件",
+    composerPausedHint: "群聊已暂停，恢复后即可继续唤醒成员。",
+    sendBtn: "发送",
+    mentionAllLabel: "@全体",
+    mentionAllDesc: "唤醒群内全部原生会话成员",
+    mentionChannelDesc: "唤醒订阅该频道的成员",
+    emptyMessagesHint: "在下方输入 @成员 或 @全体 发起协作，或在右侧共享看板创建卡片并直接派发。",
+    streamingLabel: "正在协作回复",
+    dockKanbanTab: "共享看板",
+    dockMembersTab: "原生成员",
+    dockGuardTab: "护栏与频道",
+    toggleDockTooltip: "切换右侧协同分栏",
+    openSessionBtn: "查看会话",
+    renameMemberBtn: "重命名成员",
+    renameMemberPlaceholder: "新 @成员别名",
+    renameMemberRolePlaceholder: "角色备注（可选，留空清除）",
+    renameMemberSaveBtn: "保存",
+    renameMemberCancelBtn: "取消",
+    renameMemberInvalidError: "成员别名不能为空，且不可包含空格、@、# 或系统保留词（all/全体/system/user）。",
+    renameMemberDuplicateError: "群内已存在同名成员别名。",
+    removeMemberBtn: "移出群聊",
+    removeMemberHint: "移出后不会修改或删除原生会话文件",
+    nativeSessionIdLabel: "原生会话 ID",
+    memberStates: {
+      waiting: "待命",
+      working: "执行中",
+      stopped: "中断",
+      paused: "已暂停",
+      removed: "已移出",
+    },
+    loopGuardTitle: "防循环护栏",
+    loopGuardDesc: "限制代理间自主互 @ 频率，防止无限对话消耗额度；你发送任意消息会自动重置冷却。",
+    loopGuardEnabled: "启用防循环护栏",
+    loopGuardMaxEvents: "窗口内最大自主唤醒数",
+    loopGuardWindowSec: "统计时间窗口（秒）",
+    loopGuardCooldownSec: "触发后冷却时长（秒）",
+    loopGuardSaveBtn: "保存护栏配置",
+    loopGuardSaved: "护栏配置已保存",
+    dispatchCardSuccess: "已将卡片派发给 @{alias}",
   },
   teamwork: {
     title: "团队",
@@ -925,6 +1158,8 @@ const ZH_CN: PlexusMessages = {
     disabledBadge: "停用",
     transportAcp: "ACP (stdio JSON-RPC)",
     transportZcodeAppServer: "ZCode App Server (stdio)",
+    transportClaudeStreamJson: "Claude Code (stream-json)",
+    transportCodexAppServer: "Codex App Server (JSON-RPC)",
     transportHostPull: "宿主 MCP 拉取桥",
     fieldTransport: "接入协议",
     fieldCommand: "可执行命令",
@@ -960,7 +1195,6 @@ const ZH_CN: PlexusMessages = {
     mcpRedactedSuffix: "项密钥已脱敏",
     providersTitle: "模型提供方",
     noProviders: "暂无模型提供方。",
-    modelsCountSuffix: "个模型",
     deleteBtn: "删除",
     editBtn: "编辑",
     cancelEditBtn: "取消编辑",
@@ -986,6 +1220,76 @@ const ZH_CN: PlexusMessages = {
     keyEnvPlaceholder: "环境变量名（可选）",
     apiKeyPlaceholder: "直接填写密钥（可选）",
     saveBtn: "保存",
+    routingTitle: "默认子代理路由",
+    routingModeLabel: "路由模式",
+    routingModeNative: "宿主原生",
+    routingModeDefault: "默认走 Plexus",
+    routingModeOnly: "仅走 Plexus",
+    routingModeNativeDesc: "所有宿主保持原生子代理默认行为，不注入会话提示且不拦截原生子代理工具；显式调用 Plexus Bridge 时必须指定目标运行时或模型（不会静默回退默认目标），下方预设将继续保留供切换。",
+    routingModeDefaultDesc: "通过运行时钩子生效（不修改任何 AGENTS.md）：未点名具体模型时默认派往下方子代理；点名当前宿主原生模型时放行原生，点名其他运行时或 Plexus 时走 Plexus；豁免内置工具始终走原生。",
+    routingModeOnlyDesc: "通过运行时钩子生效（不修改任何 AGENTS.md）：除豁免的宿主独占内置工具外，所有子代理调用均拦截并统一经 Plexus 派发。",
+    routingTargetUnset: "未选择默认子代理",
+    routingTierLabel: "默认权限档位",
+    routingTierRead: "只读 (read)",
+    routingTierWork: "工作区读写 (work)",
+    routingTierFull: "完全权限 (full)",
+    routingStrictLabel: "在 Plexus 路由模式下通过 PreToolUse 钩子拦截未豁免的宿主内置子代理调用",
+    routingExemptLabel: "豁免的宿主内置子代理（逗号分隔）",
+    routingSaveBtn: "保存默认子代理",
+    routingSavedNote: "已保存",
+    routingInvalidError: "开启 Plexus 路由时请先选择或填写默认运行时与模型。",
+    routingSyncTitle: "跨宿主运行时钩子同步（不修改 AGENTS.md）",
+    routingSyncBtn: "同步运行时钩子",
+    routingDisableBtn: "撤回托管钩子",
+    routingSyncedBadge: "已同步",
+    routingUnsyncedBadge: "未同步",
+    routingNotDetectedBadge: "未检测到",
+    modelsSectionTitle: "模型配置列表",
+    addModelBtn: "添加模型",
+    configureModelBtn: "编辑配置",
+    configureDefaultModelBtn: "配置默认模型",
+    setDefaultModelBtn: "设为默认",
+    defaultModelBadge: "默认",
+    modelConfigEditTitle: "编辑模型配置",
+    modelConfigAddTitle: "添加模型配置",
+    modelEnabledLabel: "启用此模型",
+    modelSetDefaultLabel: "设为提供方默认模型",
+    modelIdLabel: "模型 ID",
+    modelIdPlaceholder: "例如 k3.1-pro",
+    modelContextWindowLabel: "上下文窗口",
+    modelContextWindowHint: "模型单次请求支持的最大上下文 Token 数；留空则沿用提供方默认或未限制。",
+    modelMaxOutputLabel: "最大输出 Token",
+    modelMaxOutputHint: "单次回复允许生成的最大输出 Token 数；留空则由调用方或上游默认决定。",
+    modelAdvancedTitle: "高级配置",
+    modelInputTypesLabel: "输入类型",
+    modelInputTypesHint: "声明该模型支持的多模态输入类型；勾选「图片」会自动同步视觉能力标记。",
+    modelInputText: "文本",
+    modelInputImage: "图片",
+    modelInputVideo: "视频",
+    modelInputPdf: "PDF",
+    modelCapabilitiesLabel: "模型能力",
+    modelCapabilitiesHint: "声明模型支持的高级特性，供工作流与网关精准调度。",
+    modelCapStructuredOutput: "结构化输出",
+    modelCapNativeWebSearch: "原生联网搜索",
+    modelCapMidSystem: "对话中系统消息",
+    modelReasoningLevelsLabel: "推理等级（从低到高）",
+    modelReasoningLevelsHint: "按从低到高排列可用推理档位，支持拖拽调整顺序或自定义档位名。",
+    modelAddReasoningBtn: "添加推理等级",
+    modelReasoningPlaceholder: "输入等级名（回车添加）",
+    modelReasoningEmptyHint: "点击 + 添加自定义推理等级",
+    modelReasoningMappingLabel: "推理参数映射",
+    modelReasoningMappingHint: "声明式 JSON：支持直接模板（含 {{reasoningLevel}} 占位符）或按等级分键映射（如 {\"low\": {...}, \"max\": {...}}），由网关安全合入上游请求。",
+    modelFormatJsonBtn: "格式化 JSON",
+    modelInsertTemplateBtn: "插入协议模板",
+    modelResetFormBtn: "重置表单",
+    modelIdRequiredError: "请输入模型 ID。",
+    modelIdDuplicateError: "该提供方下已存在同名模型 ID。",
+    modelPositiveIntError: "上下文窗口与最大输出 Token 须为大于 0 的整数。",
+    modelReasoningTokenError: "推理等级名称仅支持字母、数字及 ._- 字符。",
+    modelMappingJsonError: "推理参数映射须为合法的 JSON 对象（例如 {\"output_config\": {\"effort\": \"{{reasoningLevel}}\"}}）。",
+    modelCtxShort: "上下文",
+    modelOutShort: "输出",
+    modelReasoningCountSuffix: "档推理",
   },
   settings: {
     title: "设置",
@@ -1141,6 +1445,7 @@ const EN: PlexusMessages = {
       workflow: "Workflows",
       inbox: "Needs you",
       kanban: "Kanban",
+      groups: "Groups",
       teamwork: "Team",
       sessions: "Sessions",
       providers: "Models & Runtimes",
@@ -1348,6 +1653,89 @@ const EN: PlexusMessages = {
     sendToReviewBtn: "Submit",
     approveDoneBtn: "Complete",
     sessionBtn: "Session",
+    dispatchToMemberLabel: "Dispatch to member",
+    dispatchBtn: "Dispatch",
+  },
+  group: {
+    title: "Groups",
+    newGroupBtn: "New Group",
+    emptyTitle: "No groups yet",
+    emptyHint: "Bring existing native sessions from multiple Agent Harnesses into one room, collaborate via @member or @all, and share a Kanban board to dispatch subagents.",
+    createModalTitle: "New Group (Select Native Sessions)",
+    addMembersModalTitle: "Add Native Session Members",
+    nativeOnlyBanner: "Native Agent Harness sessions only — 100% of each session's native permissions and tools remain unrestricted. Plexus-created sessions exist strictly as isolated subagents.",
+    unrestrictedBadge: "Native · Unrestricted",
+    groupNameLabel: "Group Name",
+    groupNamePlaceholder: "e.g. Core Architecture Room",
+    cwdLabel: "Workspace Directory",
+    boardBindLabel: "Shared Kanban Board",
+    boardAutoCreate: "Auto-create dedicated Kanban board (1:1)",
+    discoverSearchPlaceholder: "Filter native sessions by title, path, model, or ID...",
+    discoverRefreshBtn: "Rescan",
+    discoverLoading: "Scanning local native sessions...",
+    discoverEmpty: "No matching native sessions found. Open a session in your harness or clear the filter.",
+    harnessFilterAll: "All",
+    selectedCountLabel: "{count} native session(s) selected",
+    aliasPlaceholder: "@alias",
+    rolePlaceholder: "Role (optional)",
+    alreadyJoinedBadge: "In group",
+    createConfirmBtn: "Create Group",
+    addConfirmBtn: "Add Members",
+    membersUnit: "native member(s)",
+    addMemberBtn: "Add Native Member",
+    pauseBtn: "Pause Room",
+    resumeBtn: "Resume Room",
+    pausedBadge: "Paused",
+    cooldownBadge: "Guard Cooldown",
+    resetCooldownBtn: "Clear Cooldown",
+    renameAction: "Rename",
+    deleteAction: "Delete Group",
+    confirmDeleteHint: "Dissolves the group only; native sessions remain untouched",
+    channelsTitle: "Channels",
+    addChannelBtn: "New Channel",
+    channelNamePlaceholder: "channel name (e.g. review)",
+    channelTopicPlaceholder: "Topic (optional)",
+    archiveChannelBtn: "Archive",
+    archivedBadge: "Archived",
+    composerPlaceholder: "Message the group — type @ for members/@all/@#channel, / for skills, Ctrl+V to paste images",
+    composerPausedHint: "Group is paused. Resume to wake members again.",
+    sendBtn: "Send",
+    mentionAllLabel: "@all",
+    mentionAllDesc: "Wake every native session member in this group",
+    mentionChannelDesc: "Wake members subscribed to this channel",
+    emptyMessagesHint: "Mention @member or @all below to start collaborating, or dispatch a card from the shared Kanban dock.",
+    streamingLabel: "Responding live",
+    dockKanbanTab: "Shared Kanban",
+    dockMembersTab: "Native Members",
+    dockGuardTab: "Guard & Channels",
+    toggleDockTooltip: "Toggle right coordination dock",
+    openSessionBtn: "Inspect",
+    renameMemberBtn: "Rename member",
+    renameMemberPlaceholder: "New @alias",
+    renameMemberRolePlaceholder: "Role (optional, blank to clear)",
+    renameMemberSaveBtn: "Save",
+    renameMemberCancelBtn: "Cancel",
+    renameMemberInvalidError: "Alias cannot be empty or contain whitespace, '@', '#', or reserved names (all/everyone/system/user).",
+    renameMemberDuplicateError: "Another member in this group already uses that alias.",
+    removeMemberBtn: "Remove",
+    removeMemberHint: "Does not modify or delete native session files",
+    nativeSessionIdLabel: "Native Session ID",
+    memberStates: {
+      waiting: "Waiting",
+      working: "Working",
+      stopped: "Stopped",
+      paused: "Paused",
+      removed: "Removed",
+    },
+    loopGuardTitle: "Bot Loop Guard",
+    loopGuardDesc: "Caps autonomous member-to-member @mentions within a sliding window. Posting any human message clears cooldown immediately.",
+    loopGuardEnabled: "Enable loop guard",
+    loopGuardMaxEvents: "Max autonomous wakeups per window",
+    loopGuardWindowSec: "Window duration (seconds)",
+    loopGuardCooldownSec: "Cooldown duration (seconds)",
+    loopGuardSaveBtn: "Save Guard Settings",
+    loopGuardSaved: "Guard settings saved",
+    dispatchCardSuccess: "Dispatched card to @{alias}",
   },
   teamwork: {
     title: "Team",
@@ -1453,6 +1841,8 @@ const EN: PlexusMessages = {
     disabledBadge: "Disabled",
     transportAcp: "ACP (stdio JSON-RPC)",
     transportZcodeAppServer: "ZCode App Server (stdio)",
+    transportClaudeStreamJson: "Claude Code (stream-json)",
+    transportCodexAppServer: "Codex App Server (JSON-RPC)",
     transportHostPull: "Host MCP Pull Bridge",
     fieldTransport: "Transport",
     fieldCommand: "Command",
@@ -1488,7 +1878,6 @@ const EN: PlexusMessages = {
     mcpRedactedSuffix: "env key(s) redacted",
     providersTitle: "Providers",
     noProviders: "No providers configured.",
-    modelsCountSuffix: " model(s)",
     deleteBtn: "Delete",
     editBtn: "Edit",
     cancelEditBtn: "Cancel",
@@ -1514,6 +1903,76 @@ const EN: PlexusMessages = {
     keyEnvPlaceholder: "Env var name (optional)",
     apiKeyPlaceholder: "Direct key (optional)",
     saveBtn: "Save",
+    routingTitle: "Default Subagent Routing",
+    routingModeLabel: "Routing Mode",
+    routingModeNative: "Host Native",
+    routingModeDefault: "Plexus Default",
+    routingModeOnly: "Plexus Only",
+    routingModeNativeDesc: "Keep every host's built-in subagent native with zero SessionStart injection and zero PreToolUse interception; explicit Plexus Bridge calls require an explicit harnessId or model (saved presets below remain preserved).",
+    routingModeDefaultDesc: "Enforced via runtime hooks only (never touches AGENTS.md): route unspecified subagents to the configured default below; allow host-native subagents when explicitly naming a native model/runtime; keep exempt built-ins native.",
+    routingModeOnlyDesc: "Enforced via runtime hooks only (never touches AGENTS.md): intercept and route all non-exempt subagents through Plexus Bridge.",
+    routingTargetUnset: "Not configured",
+    routingTierLabel: "Default Permission Tier",
+    routingTierRead: "Read-only (read)",
+    routingTierWork: "Workspace write (work)",
+    routingTierFull: "Full access (full)",
+    routingStrictLabel: "Intercept non-exempt host built-in subagent calls via PreToolUse hook when Plexus routing is active",
+    routingExemptLabel: "Exempt host built-in subagents (comma-separated)",
+    routingSaveBtn: "Save Subagent Routing",
+    routingSavedNote: "Saved",
+    routingInvalidError: "Select or enter a default runtime and model before enabling Plexus routing.",
+    routingSyncTitle: "Cross-Harness Runtime Hooks Sync (No AGENTS.md Edits)",
+    routingSyncBtn: "Sync Runtime Hooks",
+    routingDisableBtn: "Remove Managed Hooks",
+    routingSyncedBadge: "Synced",
+    routingUnsyncedBadge: "Not synced",
+    routingNotDetectedBadge: "Not detected",
+    modelsSectionTitle: "Configured Models",
+    addModelBtn: "Add Model",
+    configureModelBtn: "Configure",
+    configureDefaultModelBtn: "Configure Default Model",
+    setDefaultModelBtn: "Set Default",
+    defaultModelBadge: "Default",
+    modelConfigEditTitle: "Edit Model Configuration",
+    modelConfigAddTitle: "Add Model Configuration",
+    modelEnabledLabel: "Enabled",
+    modelSetDefaultLabel: "Set as provider default",
+    modelIdLabel: "Model ID",
+    modelIdPlaceholder: "e.g. model-pro",
+    modelContextWindowLabel: "Context Window",
+    modelContextWindowHint: "Maximum input context window in tokens; leave blank to inherit provider default or unset.",
+    modelMaxOutputLabel: "Max Output Tokens",
+    modelMaxOutputHint: "Maximum output tokens per completion; applied as default by ModelGateway when omitted.",
+    modelAdvancedTitle: "Advanced Configuration",
+    modelInputTypesLabel: "Input Modalities",
+    modelInputTypesHint: "Supported input types for this model; enabling Image automatically syncs vision support.",
+    modelInputText: "Text",
+    modelInputImage: "Image",
+    modelInputVideo: "Video",
+    modelInputPdf: "PDF",
+    modelCapabilitiesLabel: "Model Capabilities",
+    modelCapabilitiesHint: "Optional protocol capabilities advertised to orchestration and gateway layers.",
+    modelCapStructuredOutput: "Structured Output",
+    modelCapNativeWebSearch: "Native Web Search",
+    modelCapMidSystem: "Mid-Conversation System",
+    modelReasoningLevelsLabel: "Reasoning Levels (Low to High)",
+    modelReasoningLevelsHint: "Ordered list of supported reasoning levels; drag pills to reorder or add custom level names.",
+    modelAddReasoningBtn: "Add reasoning level",
+    modelReasoningPlaceholder: "Level name (Enter to add)",
+    modelReasoningEmptyHint: "Click + to add reasoning levels",
+    modelReasoningMappingLabel: "Reasoning Parameter Mapping",
+    modelReasoningMappingHint: "Declarative JSON merged into upstream requests: use {{reasoningLevel}} template placeholders or per-level keys (e.g. {\"low\": {...}, \"max\": {...}}).",
+    modelFormatJsonBtn: "Format JSON",
+    modelInsertTemplateBtn: "Insert Protocol Template",
+    modelResetFormBtn: "Reset Form",
+    modelIdRequiredError: "Model ID is required.",
+    modelIdDuplicateError: "A model with this ID already exists under this provider.",
+    modelPositiveIntError: "Context window and max output tokens must be positive integers.",
+    modelReasoningTokenError: "Reasoning levels may only contain letters, digits, and ._- characters.",
+    modelMappingJsonError: "Reasoning parameter mapping must be a valid JSON object.",
+    modelCtxShort: "Ctx",
+    modelOutShort: "Out",
+    modelReasoningCountSuffix: "reasoning",
   },
   settings: {
     title: "Settings",

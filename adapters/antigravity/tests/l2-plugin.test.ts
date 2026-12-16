@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { PlexusDaemon, resolvePlexusPaths } from "@plexus/core";
+import { PLEXUS_VERSION } from "@plexus/protocol";
 import {
   AntigravityUiSurfacePlugin,
   formatWorkflowWakeupMessage,
@@ -53,7 +54,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     };
 
     expect(plugin.name).toBe("plexus");
-    expect(plugin.version).toBe("0.1.2");
+    expect(plugin.version).toBe(PLEXUS_VERSION);
     expect(plugin.displayName).toBe("Plexus");
     expect(plugin.description.length).toBeGreaterThan(20);
     expect(plugin.logo).toBe("assets/logo.svg");
@@ -71,6 +72,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(mcp.mcpServers.plexus?.command).toBe("node");
 
     for (const skillName of [
+      "plexus-bridge",
       "plexus-dynamic-workflow",
       "plexus-kanban-swarm",
       "plexus-teamwork",
@@ -316,7 +318,9 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     const res = installAntigravityPlugin({ targetDir });
     expect(res.installedDir).toBe(targetDir);
     expect(res.copiedSkills).toEqual([
+      "plexus-bridge",
       "plexus-dynamic-workflow",
+      "plexus-group",
       "plexus-kanban-swarm",
       "plexus-teamwork",
     ]);
@@ -674,6 +678,81 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(wakes[0]!.message).toContain("<interaction-decision");
     expect(wakes[0]!.message).toContain("方案 A（主分支验证） (opt_a)");
     expect(wakes[0]!.message).toContain("补充说明：保持核心接口兼容性");
+
+    // Verify group.native_wakeup delivers directly to targetConversationId + projectId
+    const groupWakes: Array<{ conversationId: string; projectId?: string; message: string }> = [];
+    const sidecarGroup = await startPlexusSidecarServer({
+      cursorFilePath: join(root, "group-wake-cursor.json"),
+      dbPath: paths.dbPath,
+      getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
+      onWakeConversation: (target) => {
+        groupWakes.push(target);
+      },
+    });
+    cleanups.push(() => sidecarGroup.stop());
+    const sseReadyDeadline = Date.now() + 3000;
+    while (Date.now() < sseReadyDeadline && daemon.activeSseClientCount < 2) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    daemon.bus.publish({
+      scope: "group:grp_demo",
+      type: "group.native_wakeup",
+      senderId: "codex-1",
+      targetIds: ["conv-agy-member-2"],
+      payload: {
+        groupId: "grp_demo",
+        groupName: "核心协作群",
+        boardId: "board_demo",
+        seq: 7,
+        channel: "main",
+        fromAlias: "codex-1",
+        targetAlias: "agy-2",
+        targetConversationId: "conv-agy-member-2",
+        projectId: "proj-agy-workspace-2",
+        body: "@agy-2 请检查最新看板卡片",
+        roster: ["@codex-1 (codex)", "@agy-2 (antigravity)"],
+      },
+    });
+
+    const gDeadline = Date.now() + 4000;
+    while (Date.now() < gDeadline && groupWakes.length < 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(groupWakes).toHaveLength(1);
+    expect(groupWakes[0]!.conversationId).toBe("conv-agy-member-2");
+    expect(groupWakes[0]!.projectId).toBe("proj-agy-workspace-2");
+    expect(groupWakes[0]!.message).toContain('<plexus-group-message group_id="grp_demo"');
+    expect(groupWakes[0]!.message).toContain("@agy-2 请检查最新看板卡片");
+
+    // Multimodal group.native_wakeup carries staged image/file paths & /skills cleanly (including empty body).
+    const mmWakeMsg = formatWorkflowWakeupMessage({
+      sequence: 88,
+      scope: "group:grp_demo",
+      type: "group.native_wakeup",
+      createdAt: Date.now(),
+      payload: {
+        groupId: "grp_demo",
+        groupName: "核心协作群",
+        boardId: "board_demo",
+        seq: 8,
+        channel: "main",
+        fromAlias: "用户",
+        targetAlias: "agy-2",
+        targetConversationId: "conv-agy-member-2",
+        body: "",
+        skills: ["wish-coding-principles"],
+        images: [{ name: "shot.png", mimeType: "image/png", path: "C:/Plexus/group-attachments/grp_demo/m8/img-01-shot.png" }],
+        files: [{ name: "spec.pdf", mimeType: "application/pdf", path: "C:/Plexus/group-attachments/grp_demo/m8/file-01-spec.pdf" }],
+      },
+    });
+    expect(mmWakeMsg).toBeDefined();
+    expect(mmWakeMsg).toContain("/wish-coding-principles");
+    expect(mmWakeMsg).toContain("img-01-shot.png");
+    expect(mmWakeMsg).toContain("file-01-spec.pdf");
+    expect(mmWakeMsg).toContain("read_file");
+
+    await sidecarGroup.stop();
     await sidecar.stop();
   });
 });

@@ -1,0 +1,964 @@
+import { randomUUID } from "node:crypto";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { createInterface } from "node:readline";
+import type { McpServer } from "@agentclientprotocol/sdk";
+import {
+  classifyRuntimeError,
+  extractStructuredJson,
+  type AdapterCapabilities,
+  type HarnessAdapter,
+  type HarnessProbeResult,
+  type HarnessProfile,
+  type ModelTarget,
+  type PermissionCeiling,
+  type PermissionPolicy,
+  type ResumeSessionInput,
+  type RuntimeCatalogModel,
+  type RuntimeDriver,
+  type RuntimeEvent,
+  type RuntimePermissionDecision,
+  type RuntimePermissionRequest,
+  type SendTurnInput,
+  type SessionRecord,
+  type SpawnSessionInput,
+  type TurnOutcome,
+} from "@plexus/protocol";
+import type { ProviderRegistryStore } from "../config/providers.js";
+import type { ModelGateway } from "../gateway/model-gateway.js";
+import { TYPED_ASK_SCHEMA_EPILOGUE_MARKER, buildTypedAskSchemaEpilogue } from "../modes/workflow/prompts.js";
+import { PLEXUS_CORE_VERSION } from "../version.js";
+import {
+  injectModelGatewayEnv,
+  resolveExecutableCommand as resolveExecutableOnPath,
+  type AcpDriverOptions,
+} from "./acp-driver.js";
+import {
+  buildIsolatedChildEnv,
+  spawnIsolatedProcess,
+  terminateIsolatedProcessTree,
+} from "./process-isolation.js";
+import { resolveHarnessSessionIsolation } from "./harness-session-isolation.js";
+import { buildTurnPromptWithFiles, extractToolOutputPreview, extractToolTarget } from "./turn-utils.js";
+
+export interface CodexAppServerDriverOptions {
+  profile: HarnessProfile;
+  providers: ProviderRegistryStore;
+  gateway: ModelGateway;
+  getGatewayBaseUrl: () => string | undefined;
+  harnessStateDir?: string;
+  getMcpServers?: AcpDriverOptions["getMcpServers"];
+  onPermissionRequest?: (
+    req: RuntimePermissionRequest,
+    signal: AbortSignal,
+  ) => Promise<RuntimePermissionDecision>;
+  onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
+  onSessionClosed?: (sessionId: string) => void;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface PendingRpc {
+  resolve: (result: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+interface ActiveCodexSession {
+  record: SessionRecord;
+  child: ChildProcessWithoutNullStreams;
+  threadId: string;
+  permission: PermissionCeiling;
+  permissionPolicy: PermissionPolicy;
+  nativeUnrestricted?: boolean;
+  gatewayToken?: string;
+  mcpCleanup?: () => void;
+  closed: boolean;
+  nextRpcId: number;
+  pendingRpc: Map<number, PendingRpc>;
+  pendingApprovals: Map<string, AbortController>;
+  stderrTail: string[];
+  activeTurn?: {
+    turnId?: string;
+    text: string;
+    onEvent?: (event: RuntimeEvent) => void;
+    outputSchema?: Record<string, unknown>;
+    resolve: (outcome: TurnOutcome) => void;
+    settled: boolean;
+    inputTokens: number;
+    outputTokens: number;
+    cachedReadTokens: number;
+  };
+}
+
+function asObj(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+function toTomlString(val: string): string {
+  return JSON.stringify(val);
+}
+
+/**
+ * Converts stdio `McpServer` definitions into Codex CLI `-c mcp_servers.<name>.*` TOML
+ * overrides without mutating `~/.codex/config.toml`.
+ */
+export function buildCodexMcpCliArgs(servers: readonly McpServer[]): string[] {
+  const out: string[] = [];
+  for (const srv of servers) {
+    const rec = srv as unknown as {
+      name?: string;
+      command?: string;
+      args?: readonly string[];
+      env?: ReadonlyArray<{ name: string; value: string }>;
+    };
+    const rawName = (rec.name ?? "").trim();
+    const cmd = (rec.command ?? "").trim();
+    if (!rawName || !cmd) continue;
+    const safeKey = rawName.replace(/[^a-zA-Z0-9_-]+/g, "_");
+    out.push("-c", `mcp_servers.${safeKey}.command=${toTomlString(cmd)}`);
+    const argsList = Array.isArray(rec.args) ? rec.args : [];
+    out.push(
+      "-c",
+      `mcp_servers.${safeKey}.args=[${argsList.map((a) => toTomlString(String(a))).join(",")}]`,
+    );
+    if (Array.isArray(rec.env) && rec.env.length > 0) {
+      const pairs = rec.env
+        .filter((e) => Boolean(e?.name?.trim()))
+        .map((e) => `${JSON.stringify(e.name)}=${toTomlString(String(e.value ?? ""))}`);
+      if (pairs.length > 0) {
+        out.push("-c", `mcp_servers.${safeKey}.env={${pairs.join(",")}}`);
+      }
+    }
+  }
+  return out;
+}
+
+function codexSandboxForPolicy(policy: PermissionPolicy): string {
+  if (policy === "read-only") return "read-only";
+  if (policy === "full-auto") return "danger-full-access";
+  return "workspace-write";
+}
+
+function codexApprovalPolicyFor(policy: PermissionPolicy): string {
+  if (policy === "read-only") return "never";
+  return "on-request";
+}
+
+function writeJsonRpc(child: ChildProcessWithoutNullStreams, msg: Record<string, unknown>): void {
+  if (child.stdin.destroyed || !child.stdin.writable) {
+    throw new Error("Codex app-server stdin is closed");
+  }
+  child.stdin.write(`${JSON.stringify(msg)}\n`);
+}
+
+function parseCodexModelsList(raw: unknown, harnessId: string): { models: RuntimeCatalogModel[]; nextCursor?: string } {
+  const obj = asObj(raw);
+  const items = Array.isArray(obj?.data) ? obj.data : Array.isArray(obj?.models) ? obj.models : [];
+  const out: RuntimeCatalogModel[] = [];
+  for (const item of items) {
+    const m = asObj(item);
+    const id = typeof m?.id === "string" ? m.id.trim() : typeof m?.model === "string" ? m.model.trim() : "";
+    if (!id) continue;
+    const label = typeof m?.displayName === "string" ? m.displayName : id;
+    const rawEfforts = Array.isArray(m?.supportedReasoningEfforts)
+      ? m.supportedReasoningEfforts
+      : Array.isArray(m?.reasoningEfforts)
+        ? m.reasoningEfforts
+        : [];
+    const reasoningLevels = rawEfforts
+      .map((e) => (typeof e === "string" ? e : typeof asObj(e)?.reasoningEffort === "string" ? String(asObj(e)?.reasoningEffort) : ""))
+      .filter(Boolean);
+    out.push({
+      value: `${harnessId}:${harnessId}/${id}`,
+      providerId: harnessId,
+      modelId: id,
+      label,
+      ...(reasoningLevels.length > 0 ? { reasoningLevels } : {}),
+      source: "native",
+    });
+  }
+  const nextCursor = typeof obj?.nextCursor === "string" && obj.nextCursor.trim() ? obj.nextCursor.trim() : undefined;
+  return { models: out, nextCursor };
+}
+
+export async function probeCodexAppServerHarness(
+  profile: HarnessProfile,
+  opts: { env?: NodeJS.ProcessEnv } = {},
+): Promise<HarnessProbeResult> {
+  const resolved = resolveExecutableOnPath(profile.command, opts.env ?? process.env);
+  if (!resolved) {
+    return {
+      ok: false,
+      harnessId: profile.id,
+      transport: "codex-app-server",
+      commandFound: false,
+      error: `Command "${profile.command}" not found on PATH`,
+    };
+  }
+  return {
+    ok: true,
+    harnessId: profile.id,
+    transport: "codex-app-server",
+    commandFound: true,
+    protocolVersion: "codex-app-server",
+  };
+}
+
+/**
+ * First-class native Codex `app-server` JSON-RPC 2.0 driver:
+ * - Zero config mutation (passes thread-level sandbox/approvalPolicy only)
+ * - True live mid-turn `steerTurn` via `turn/steer` with `clientUserMessageId`
+ * - Single-use approval forwarding (`accept` / `decline`, never persistent rules) + `serverRequest/resolved` cleanup
+ * - Read-only `listModels()` via paginated `model/list` without creating throwaway threads
+ */
+export class CodexAppServerHarnessAdapter implements HarnessAdapter {
+  private readonly profile: HarnessProfile;
+  private readonly providers: ProviderRegistryStore;
+  private readonly gateway: ModelGateway;
+  private readonly getGatewayBaseUrl: () => string | undefined;
+  private readonly harnessStateDir?: string;
+  private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
+  private readonly onPermissionRequest?: CodexAppServerDriverOptions["onPermissionRequest"];
+  private readonly onBeforeFileWrite?: CodexAppServerDriverOptions["onBeforeFileWrite"];
+  private readonly onSessionClosed?: CodexAppServerDriverOptions["onSessionClosed"];
+  private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly sessions = new Map<string, ActiveCodexSession>();
+  private cachedModels: RuntimeCatalogModel[] = [];
+
+  readonly runtime: RuntimeDriver;
+
+  constructor(opts: CodexAppServerDriverOptions) {
+    this.profile = opts.profile;
+    this.providers = opts.providers;
+    this.gateway = opts.gateway;
+    this.getGatewayBaseUrl = opts.getGatewayBaseUrl;
+    this.harnessStateDir = opts.harnessStateDir;
+    this.getMcpServers = opts.getMcpServers;
+    this.onPermissionRequest = opts.onPermissionRequest;
+    this.onBeforeFileWrite = opts.onBeforeFileWrite;
+    this.onSessionClosed = opts.onSessionClosed;
+    this.baseEnv = opts.env ?? process.env;
+
+    this.runtime = {
+      harnessId: this.profile.id,
+      tier: "L1",
+      isAvailable: async () =>
+        this.profile.enabled && Boolean(resolveExecutableOnPath(this.profile.command, this.baseEnv)),
+      ownsModel: (target: ModelTarget) =>
+        target.harnessId === this.profile.id ||
+        this.profile.defaultForExternalModels ||
+        target.providerId === this.profile.id,
+      listModels: (opts) => this.listModelsImpl(opts),
+      spawnSession: (input) => this.startSession(input),
+      resumeSession: (input) => this.resumeSessionImpl(input),
+      sendTurn: (input, onEvent) => this.sendTurnImpl(input, onEvent),
+      steerTurn: (sessionId, prompt) => this.steerTurnImpl(sessionId, prompt),
+      cancelSession: (sessionId) => this.cancelSessionImpl(sessionId),
+      terminateSession: (sessionId) => this.terminateSession(sessionId),
+      getSessionStatus: async (sessionId) => this.sessions.get(sessionId)?.record,
+      dispose: () => this.dispose(),
+    };
+  }
+
+  async capabilities(): Promise<AdapterCapabilities> {
+    return {
+      harnessId: this.profile.id,
+      displayName: this.profile.displayName,
+      tiers: ["L1"],
+      nativeRuntimeAvailable: await this.runtime.isAvailable(),
+      nativeUiPushAvailable: false,
+      supportsNativeDeepLink: false,
+      ownedModelPrefixes: [`${this.profile.id}/`],
+    };
+  }
+
+  private sendRpc(state: ActiveCodexSession, method: string, params: Record<string, unknown>): Promise<unknown> {
+    const id = state.nextRpcId++;
+    return new Promise<unknown>((resolve, reject) => {
+      state.pendingRpc.set(id, { resolve, reject });
+      try {
+        writeJsonRpc(state.child, { jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        state.pendingRpc.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private async listModelsImpl(opts?: { refresh?: boolean }): Promise<RuntimeCatalogModel[]> {
+    if (!opts?.refresh && this.cachedModels.length > 0) {
+      return [...this.cachedModels];
+    }
+    const resolvedCmd = resolveExecutableOnPath(this.profile.command, this.baseEnv);
+    if (!resolvedCmd) return [];
+
+    const isolation = resolveHarnessSessionIsolation({
+      profile: this.profile,
+      harnessStateDir: this.harnessStateDir,
+      baseEnv: this.baseEnv,
+    });
+    const args = isolation.args.length > 0 ? [...isolation.args] : ["app-server"];
+    const child = spawnIsolatedProcess(resolvedCmd, args, {
+      cwd: this.profile.cwd ?? process.cwd(),
+      env: buildIsolatedChildEnv({
+        baseEnv: this.baseEnv,
+        profileEnv: this.profile.env,
+        overrides: isolation.envOverrides,
+      }),
+    });
+
+    const pending = new Map<number, PendingRpc>();
+    let nextId = 1;
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      try {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (typeof msg.id === "number" && pending.has(msg.id)) {
+          const entry = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(JSON.stringify(msg.error)));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    });
+
+    const rpc = (method: string, params: Record<string, unknown>, timeoutMs = 8_000) =>
+      new Promise<unknown>((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Codex ${method} timed out`));
+        }, timeoutMs);
+        timer.unref?.();
+        pending.set(id, {
+          resolve: (res) => {
+            clearTimeout(timer);
+            resolve(res);
+          },
+          reject: (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        });
+        writeJsonRpc(child, { jsonrpc: "2.0", id, method, params });
+      });
+
+    try {
+      await rpc("initialize", {
+        clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
+        capabilities: { experimentalApi: true },
+      });
+      writeJsonRpc(child, { jsonrpc: "2.0", method: "initialized", params: {} });
+
+      const all: RuntimeCatalogModel[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 8; page += 1) {
+        const res = await rpc("model/list", cursor ? { cursor } : {});
+        const parsed = parseCodexModelsList(res, this.profile.id);
+        all.push(...parsed.models);
+        if (!parsed.nextCursor) break;
+        cursor = parsed.nextCursor;
+      }
+      this.cachedModels = all;
+      return [...all];
+    } catch {
+      return [...this.cachedModels];
+    } finally {
+      rl.close();
+      await terminateIsolatedProcessTree(child, 1_000);
+    }
+  }
+
+  private async startSession(
+    input: SpawnSessionInput,
+    resumeThreadId?: string,
+    nativeUnrestricted = false,
+  ): Promise<SessionRecord> {
+    const resolvedCmd = resolveExecutableOnPath(this.profile.command, this.baseEnv);
+    if (!resolvedCmd) {
+      throw new Error(`Codex executable "${this.profile.command}" not found on PATH`);
+    }
+
+    const permissionPolicy: PermissionPolicy =
+      input.permissionPolicy ??
+      (input.permission === "read-only"
+        ? "read-only"
+        : input.permission === "workspace-exec"
+          ? "full-auto"
+          : this.profile.permissionPolicy);
+    const permission: PermissionCeiling =
+      input.permission ??
+      (permissionPolicy === "read-only"
+        ? "read-only"
+        : permissionPolicy === "full-auto"
+          ? "workspace-exec"
+          : "workspace-write");
+
+    const isolation = nativeUnrestricted
+      ? { args: [...this.profile.args], envOverrides: {} as Record<string, string> }
+      : resolveHarnessSessionIsolation({
+          profile: this.profile,
+          harnessStateDir: this.harnessStateDir,
+          permissionPolicy,
+          baseEnv: this.baseEnv,
+        });
+
+    let mcpCleanup: (() => void) | undefined;
+    let mcpCliArgs: string[] = [];
+    if (this.profile.injectPlexusMcp !== false && this.getMcpServers) {
+      const mcpResolved = await this.getMcpServers({
+        sessionId: input.sessionId,
+        cwd: input.cwd,
+        parentSessionId: input.parentSessionId,
+        role: input.role,
+      });
+      const servers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
+      if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
+        mcpCleanup = mcpResolved.cleanup;
+      }
+      mcpCliArgs = buildCodexMcpCliArgs(servers);
+    }
+
+    const { env, gatewayToken } = injectModelGatewayEnv({
+      baseEnv: this.baseEnv,
+      profile: this.profile,
+      providers: this.providers,
+      gateway: this.gateway,
+      gatewayBaseUrl: this.getGatewayBaseUrl(),
+      sessionId: input.sessionId,
+      target: input.modelTarget,
+      envOverrides: {
+        ...isolation.envOverrides,
+        ...(input.envOverrides ?? {}),
+      },
+    });
+
+    const baseArgs = isolation.args.length > 0 ? [...isolation.args] : ["app-server"];
+    const args = [...mcpCliArgs, ...baseArgs];
+    const child = spawnIsolatedProcess(resolvedCmd, args, {
+      cwd: input.cwd,
+      env,
+    });
+
+    const now = Date.now();
+    const record: SessionRecord = {
+      sessionId: input.sessionId,
+      harnessId: this.profile.id,
+      runtimeTier: "L1",
+      modelTarget: input.modelTarget,
+      ...(resumeThreadId ? { nativeSessionId: resumeThreadId } : {}),
+      cwd: input.cwd,
+      workspaceMode: "inherit",
+      status: "idle",
+      ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+      ...(input.role ? { role: input.role } : {}),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const state: ActiveCodexSession = {
+      record,
+      child,
+      threadId: resumeThreadId ?? "",
+      permission,
+      permissionPolicy,
+      ...(nativeUnrestricted ? { nativeUnrestricted: true } : {}),
+      gatewayToken,
+      mcpCleanup,
+      closed: false,
+      nextRpcId: 1,
+      pendingRpc: new Map(),
+      pendingApprovals: new Map(),
+      stderrTail: [],
+    };
+    this.sessions.set(input.sessionId, state);
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      for (const line of chunk.split(/\r?\n/)) {
+        const t = line.trim();
+        if (t) {
+          state.stderrTail.push(t);
+          if (state.stderrTail.length > 40) state.stderrTail.shift();
+        }
+      }
+    });
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed: Record<string, unknown>;
+      try {
+        const v = JSON.parse(trimmed) as unknown;
+        if (!v || typeof v !== "object" || Array.isArray(v)) return;
+        parsed = v as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      void this.handleIncomingMessage(state, parsed);
+    });
+
+    child.once("close", (code, signal) => {
+      state.closed = true;
+      if (state.mcpCleanup) {
+        try {
+          state.mcpCleanup();
+        } catch {
+          // Ignore MCP token cleanup errors.
+        }
+        state.mcpCleanup = undefined;
+      }
+      for (const entry of state.pendingRpc.values()) {
+        entry.reject(new Error(`Codex app-server closed (code=${code ?? "null"})`));
+      }
+      state.pendingRpc.clear();
+      for (const ac of state.pendingApprovals.values()) ac.abort();
+      state.pendingApprovals.clear();
+      const turn = state.activeTurn;
+      if (turn && !turn.settled) {
+        turn.settled = true;
+        state.activeTurn = undefined;
+        const tail = state.stderrTail.slice(-4).join(" | ");
+        const msg = `Codex app-server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "none"})${tail ? `: ${tail}` : ""}`;
+        turn.resolve({
+          status: "failed",
+          text: turn.text,
+          error: msg,
+          ...classifyRuntimeError(msg),
+        });
+      }
+    });
+
+    await this.sendRpc(state, "initialize", {
+      clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
+      capabilities: { experimentalApi: true },
+    });
+    writeJsonRpc(child, { jsonrpc: "2.0", method: "initialized", params: {} });
+
+    const sandbox = codexSandboxForPolicy(permissionPolicy);
+    const approvalPolicy = codexApprovalPolicyFor(permissionPolicy);
+    const modelParam =
+      input.modelTarget.modelId && input.modelTarget.modelId !== "default"
+        ? { model: input.modelTarget.modelId }
+        : {};
+
+    const threadRes = asObj(
+      resumeThreadId
+        ? await this.sendRpc(state, "thread/resume", {
+            threadId: resumeThreadId,
+            cwd: input.cwd,
+            ...(nativeUnrestricted ? {} : { sandbox, approvalPolicy }),
+            ...modelParam,
+          })
+        : await this.sendRpc(state, "thread/start", {
+            cwd: input.cwd,
+            sandbox,
+            approvalPolicy,
+            ...modelParam,
+            ...(input.systemPrompt?.trim() ? { baseInstructions: input.systemPrompt.trim() } : {}),
+          }),
+    );
+
+    const threadObj = asObj(threadRes?.thread);
+    const threadId =
+      (typeof threadObj?.id === "string" && threadObj.id) ||
+      (typeof threadRes?.threadId === "string" && threadRes.threadId) ||
+      resumeThreadId ||
+      `codex_${randomUUID()}`;
+
+    state.threadId = threadId;
+    state.record = { ...state.record, nativeSessionId: threadId, updatedAt: Date.now() };
+    return state.record;
+  }
+
+  private async resumeSessionImpl(input: ResumeSessionInput): Promise<SessionRecord> {
+    return this.startSession(
+      {
+        sessionId: input.sessionId,
+        cwd: input.cwd,
+        modelTarget: input.modelTarget ?? {
+          harnessId: this.profile.id,
+          providerId: this.profile.id,
+          modelId: "default",
+        },
+        permission: input.permission,
+        permissionPolicy: input.permissionPolicy,
+        parentSessionId: input.parentSessionId,
+        role: input.role,
+        envOverrides: input.envOverrides,
+      },
+      input.nativeSessionId,
+      input.nativeUnrestricted === true,
+    );
+  }
+
+  private async handleIncomingMessage(
+    state: ActiveCodexSession,
+    msg: Record<string, unknown>,
+  ): Promise<void> {
+    // Response to our RPC request
+    if (msg.id !== undefined && msg.method === undefined) {
+      const id = Number(msg.id);
+      const pending = state.pendingRpc.get(id);
+      if (!pending) return;
+      state.pendingRpc.delete(id);
+      if (msg.error) {
+        const errObj = asObj(msg.error);
+        pending.reject(new Error(String(errObj?.message ?? JSON.stringify(msg.error))));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    const method = String(msg.method ?? "");
+    const params = asObj(msg.params) ?? {};
+
+    // Server-initiated JSON-RPC request (approval requests)
+    if (msg.id !== undefined && method) {
+      await this.handleServerRequest(state, msg.id, method, params);
+      return;
+    }
+
+    // Notifications
+    if (method === "serverRequest/resolved") {
+      const reqId = String(params.requestId ?? params.id ?? "");
+      const ac = state.pendingApprovals.get(reqId);
+      if (ac) {
+        ac.abort();
+        state.pendingApprovals.delete(reqId);
+      }
+      return;
+    }
+
+    const turn = state.activeTurn;
+    if (!turn) return;
+
+    if (method === "item/agentMessage/delta") {
+      const delta = typeof params.delta === "string" ? params.delta : "";
+      if (delta) {
+        turn.text += delta;
+        turn.onEvent?.({ kind: "token", data: { delta } });
+      }
+      return;
+    }
+
+    if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") {
+      const delta = typeof params.delta === "string" ? params.delta : "";
+      if (delta) {
+        turn.onEvent?.({ kind: "reasoning", data: { delta } });
+      }
+      return;
+    }
+
+    if (method === "item/started") {
+      const item = asObj(params.item) ?? params;
+      const itemType = String(item.type ?? "");
+      if (itemType === "commandExecution" || itemType === "fileChange" || itemType === "mcpToolCall") {
+        const toolCallId = String(item.id ?? `codex_item_${Date.now()}`);
+        const toolName = String(item.tool ?? itemType);
+        const target =
+          (typeof item.command === "string" ? item.command : undefined) ?? extractToolTarget(item);
+        if (itemType === "fileChange" && target) {
+          this.onBeforeFileWrite?.(state.record.sessionId, target);
+        }
+        turn.onEvent?.({
+          kind: "tool_start",
+          data: { toolCallId, toolName, ...(target ? { target } : {}), arguments: item },
+        });
+      }
+      return;
+    }
+
+    if (method === "item/completed") {
+      const item = asObj(params.item) ?? params;
+      const itemType = String(item.type ?? "");
+      if (itemType === "commandExecution" || itemType === "fileChange" || itemType === "mcpToolCall") {
+        const toolCallId = String(item.id ?? `codex_item_${Date.now()}`);
+        const output = extractToolOutputPreview(item.aggregatedOutput ?? item.output ?? item.result);
+        turn.onEvent?.({
+          kind: "tool_end",
+          data: {
+            toolCallId,
+            toolName: String(item.tool ?? itemType),
+            ok: item.status !== "failed" && item.status !== "declined",
+            ...(output ? { output } : {}),
+          },
+        });
+      } else if (itemType === "agentMessage" && typeof item.text === "string" && !turn.text) {
+        turn.text = item.text;
+      }
+      return;
+    }
+
+    if (method === "thread/tokenUsage/updated") {
+      const usage = asObj(params.tokenUsage) ?? asObj(params.usage) ?? params;
+      const last = asObj(usage.last) ?? asObj(usage.total) ?? usage;
+      turn.inputTokens = Number(last.inputTokens ?? last.input_tokens ?? turn.inputTokens);
+      turn.outputTokens = Number(last.outputTokens ?? last.output_tokens ?? turn.outputTokens);
+      turn.cachedReadTokens = Number(
+        last.cachedInputTokens ?? last.cached_input_tokens ?? turn.cachedReadTokens,
+      );
+      turn.onEvent?.({
+        kind: "usage",
+        data: {
+          inputTokens: turn.inputTokens,
+          outputTokens: turn.outputTokens,
+          cachedReadTokens: turn.cachedReadTokens,
+          totalTokens: turn.inputTokens + turn.outputTokens + turn.cachedReadTokens,
+        },
+      });
+      return;
+    }
+
+    if (method === "turn/completed") {
+      const turnObj = asObj(params.turn) ?? params;
+      const statusStr = String(turnObj.status ?? "completed").toLowerCase();
+      const failed = statusStr === "failed" || statusStr === "error";
+      const cancelled = statusStr === "interrupted" || statusStr === "cancelled";
+      const errObj = asObj(turnObj.error);
+      const errText =
+        typeof errObj?.message === "string"
+          ? errObj.message
+          : typeof turnObj.error === "string"
+            ? turnObj.error
+            : undefined;
+      turn.settled = true;
+      state.activeTurn = undefined;
+      state.record = {
+        ...state.record,
+        status: failed ? "failed" : cancelled ? "cancelled" : "idle",
+        updatedAt: Date.now(),
+      };
+      const structuredResult = turn.outputSchema ? extractStructuredJson(turn.text) : undefined;
+      const totalTokens = turn.inputTokens + turn.outputTokens + turn.cachedReadTokens;
+      turn.resolve({
+        status: failed ? "failed" : cancelled ? "cancelled" : "completed",
+        text: turn.text,
+        ...(structuredResult !== undefined ? { structuredResult } : {}),
+        inputTokens: turn.inputTokens,
+        outputTokens: turn.outputTokens,
+        cachedReadTokens: turn.cachedReadTokens,
+        totalTokens,
+        usageSource: "provider",
+        ...(failed && errText ? { error: errText, ...classifyRuntimeError(errText) } : {}),
+      });
+    }
+  }
+
+  private async handleServerRequest(
+    state: ActiveCodexSession,
+    rpcId: unknown,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    const reqKey = String(rpcId);
+    const isApproval =
+      method === "item/commandExecution/requestApproval" ||
+      method === "item/fileChange/requestApproval" ||
+      method === "item/permissions/requestApproval";
+
+    if (!isApproval) {
+      try {
+        writeJsonRpc(state.child, {
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: { decision: "decline" },
+        });
+      } catch {
+        // Ignore closed stdin.
+      }
+      return;
+    }
+
+    if (!state.nativeUnrestricted && state.permissionPolicy === "read-only") {
+      try {
+        writeJsonRpc(state.child, { jsonrpc: "2.0", id: rpcId, result: { decision: "decline" } });
+      } catch {
+        // Ignore closed stdin.
+      }
+      return;
+    }
+
+    let accepted =
+      state.permissionPolicy === "full-auto" ||
+      (state.nativeUnrestricted === true && !this.onPermissionRequest);
+    if (!accepted && this.onPermissionRequest) {
+      const ac = new AbortController();
+      state.pendingApprovals.set(reqKey, ac);
+      const cmdOrTarget =
+        (typeof params.command === "string" ? params.command : undefined) ??
+        extractToolTarget(params) ??
+        method;
+      try {
+        const decision = await this.onPermissionRequest(
+          {
+            requestId: reqKey,
+            sessionId: state.record.sessionId,
+            parentSessionId: state.record.parentSessionId,
+            title: `Approve ${method.split("/")[1] ?? "action"}: ${cmdOrTarget}`,
+            toolCall: { method, ...params },
+            options: [
+              { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject_once", name: "Decline", kind: "reject_once" },
+            ],
+          },
+          ac.signal,
+        );
+        if (ac.signal.aborted) return;
+        accepted = decision.outcome === "selected" && decision.optionId === "allow_once";
+      } catch {
+        if (ac.signal.aborted) return;
+        accepted = false;
+      } finally {
+        state.pendingApprovals.delete(reqKey);
+      }
+    }
+
+    if (state.closed) return;
+    try {
+      // Strictly single-use accept/decline (never persistent rules).
+      writeJsonRpc(state.child, {
+        jsonrpc: "2.0",
+        id: rpcId,
+        result: { decision: accepted ? "accept" : "decline" },
+      });
+    } catch {
+      // Ignore closed stdin.
+    }
+  }
+
+  private async sendTurnImpl(
+    input: SendTurnInput,
+    onEvent?: (event: RuntimeEvent) => void,
+  ): Promise<TurnOutcome> {
+    const state = this.sessions.get(input.sessionId);
+    if (!state || state.closed) {
+      throw new Error(`Codex app-server session "${input.sessionId}" is not active`);
+    }
+
+    let prompt = buildTurnPromptWithFiles([input.prompt], input.files);
+    if (input.outputSchema && !prompt.includes(TYPED_ASK_SCHEMA_EPILOGUE_MARKER)) {
+      prompt = `${prompt}\n\n${buildTypedAskSchemaEpilogue(input.outputSchema)}`;
+    }
+    state.record = { ...state.record, status: "running", updatedAt: Date.now() };
+
+    return new Promise<TurnOutcome>((resolve, reject) => {
+      state.activeTurn = {
+        text: "",
+        onEvent,
+        outputSchema: input.outputSchema,
+        resolve,
+        settled: false,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedReadTokens: 0,
+      };
+
+      const onAbort = () => {
+        const turn = state.activeTurn;
+        if (!turn || turn.settled) return;
+        turn.settled = true;
+        state.activeTurn = undefined;
+        if (turn.turnId) {
+          void this.sendRpc(state, "turn/interrupt", {
+            threadId: state.threadId,
+            turnId: turn.turnId,
+          }).catch(() => {});
+        }
+        resolve({ status: "cancelled", text: turn.text });
+      };
+      if (input.signal) {
+        if (input.signal.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const effort = state.record.modelTarget.thinking?.effort;
+      void this.sendRpc(state, "turn/start", {
+        threadId: state.threadId,
+        input: [{ type: "text", text: prompt }],
+        ...(effort ? { effort } : {}),
+        clientUserMessageId: `plexus:${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      })
+        .then((res) => {
+          const obj = asObj(res);
+          const turnObj = asObj(obj?.turn);
+          const tid =
+            (typeof turnObj?.id === "string" && turnObj.id) ||
+            (typeof obj?.turnId === "string" && obj.turnId) ||
+            undefined;
+          if (state.activeTurn && tid) {
+            state.activeTurn.turnId = tid;
+          }
+        })
+        .catch((err) => {
+          if (state.activeTurn && !state.activeTurn.settled) {
+            state.activeTurn.settled = true;
+            state.activeTurn = undefined;
+            reject(err);
+          }
+        });
+    });
+  }
+
+  private async steerTurnImpl(sessionId: string, prompt: string): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state || state.closed || !state.threadId) {
+      throw new Error(`Cannot steer closed Codex app-server session "${sessionId}"`);
+    }
+    await this.sendRpc(state, "turn/steer", {
+      threadId: state.threadId,
+      ...(state.activeTurn?.turnId ? { turnId: state.activeTurn.turnId } : {}),
+      input: [{ type: "text", text: prompt }],
+      clientUserMessageId: `plexus:${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+    });
+  }
+
+  async terminateSession(sessionId: string): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    this.sessions.delete(sessionId);
+    if (state.gatewayToken) {
+      this.gateway.revokeSessionToken(state.gatewayToken);
+      state.gatewayToken = undefined;
+    }
+    for (const ac of state.pendingApprovals.values()) ac.abort();
+    state.pendingApprovals.clear();
+    if (!state.closed) {
+      state.closed = true;
+      await terminateIsolatedProcessTree(state.child, 1_500);
+    }
+    this.onSessionClosed?.(sessionId);
+  }
+
+  private async cancelSessionImpl(sessionId: string): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    if (state.activeTurn?.turnId && !state.closed) {
+      await this.sendRpc(state, "turn/interrupt", {
+        threadId: state.threadId,
+        turnId: state.activeTurn.turnId,
+      }).catch(() => {});
+    }
+    await this.terminateSession(sessionId);
+    state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+  }
+
+  async dispose(): Promise<void> {
+    const ids = [...this.sessions.keys()];
+    await Promise.all(ids.map((id) => this.terminateSession(id)));
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.dispose();
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "plexus-local",
+  "interface": {
+    "displayName": "Plexus"
+  },
+  "plugins": [
+    {
+      "name": "plexus",
+      "source": {
+        "source": "local",
+        "path": "./plugins/plexus"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

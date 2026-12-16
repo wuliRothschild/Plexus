@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderProfile } from "@plexus/protocol";
 import { ProvidersView, SettingsView } from "../src/index.js";
@@ -95,7 +95,7 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
     expect("autoApprovePermissions" in edited).toBe(false);
   });
 
-  it("renders SettingsView with appearance, language, and strict handoff policy validation without harnesses", () => {
+  it("renders SettingsView with appearance, language, and strict handoff policy validation without harnesses", async () => {
     const onChangeAppearance = vi.fn();
     const onChangeLocale = vi.fn();
     const onSaveHandoffPolicy = vi.fn();
@@ -113,6 +113,8 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
 
     expect(screen.getByTestId("workbench-view-header")).toBeInTheDocument();
     expect(screen.queryByLabelText("Harness ID")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("model-runtime-select")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "默认走 Plexus" })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "深邃曜石" }));
     expect(onChangeAppearance).toHaveBeenCalledWith({
@@ -137,5 +139,175 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
       ratio: 0.25,
       maxTokens: 32000,
     });
+    expect(await screen.findByText("已保存")).toBeInTheDocument();
+  });
+
+  it("renders Default Subagent Routing in ProvidersView with unified RuntimeModelSelector, validation, and host sync", async () => {
+    const onSaveSubagentRouting = vi.fn();
+    const onSyncHostIntegrations = vi.fn();
+
+    render(
+      <ProvidersView
+        adapters={[]}
+        providers={[]}
+        subagentRouting={{
+          mode: "native",
+          defaultTier: "work",
+          strictIntercept: true,
+          exemptBuiltins: ["browser", "image-generator"],
+        }}
+        onSaveSubagentRouting={onSaveSubagentRouting}
+        runtimeCatalog={[
+          {
+            harnessId: "dsh",
+            displayName: "DeepSeek Harness",
+            available: true,
+            isDefaultExternal: true,
+            models: [
+              {
+                value: "dsh:dsh/qwen4-35b",
+                providerId: "dsh",
+                modelId: "qwen4-35b",
+                label: "qwen4-35b",
+                reasoningLevels: ["medium", "high", "xhigh"],
+                source: "native",
+              },
+            ],
+            updatedAt: 1,
+          },
+        ]}
+        hostIntegrations={[
+          {
+            id: "antigravity",
+            displayName: "Antigravity",
+            detected: true,
+            hooksPath: "/demo/hooks.json",
+            hooksSynced: true,
+          },
+        ]}
+        onSyncHostIntegrations={onSyncHostIntegrations}
+      />,
+    );
+
+    // Switch to plexus_default without selecting a model -> inline validation rejects save
+    fireEvent.click(screen.getByRole("button", { name: "默认走 Plexus" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存默认子代理" }));
+    expect(onSaveSubagentRouting).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    // Pick runtime -> model -> effort via unified RuntimeModelSelector -> save
+    fireEvent.change(screen.getByTestId("model-runtime-select"), { target: { value: "dsh" } });
+    fireEvent.change(screen.getByTestId("model-id-select"), {
+      target: { value: "dsh:dsh/qwen4-35b" },
+    });
+    fireEvent.change(screen.getByTestId("model-effort-select"), { target: { value: "xhigh" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存默认子代理" }));
+
+    expect(onSaveSubagentRouting).toHaveBeenCalledWith({
+      mode: "plexus_default",
+      defaultTarget: "dsh:dsh/qwen4-35b$xhigh",
+      defaultTier: "work",
+      strictIntercept: true,
+      exemptBuiltins: ["browser", "image-generator"],
+    });
+    expect(await screen.findByText("已保存")).toBeInTheDocument();
+
+    const syncBtn = screen.getByRole("button", { name: "同步运行时钩子" });
+    fireEvent.click(syncBtn);
+    expect(onSyncHostIntegrations).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(syncBtn).not.toBeDisabled());
+  });
+
+  it("opens ModelConfigModal from ProvidersView, validates inputs, and saves custom context, output, modalities, capabilities, reasoning levels, and param mapping", () => {
+    const onSaveProvider = vi.fn();
+    const initialProvider: ProviderProfile = {
+      id: "kimi",
+      displayName: "Kimi",
+      protocol: "anthropic",
+      baseUrl: "https://api.example.com/v1",
+      defaultModel: "k3.1-pro",
+      models: [{ id: "k3.1-pro", enabled: true, vision: false }],
+      vision: false,
+    };
+
+    render(
+      <ProvidersView
+        adapters={[]}
+        providers={[initialProvider]}
+        onSaveProvider={onSaveProvider}
+      />,
+    );
+
+    // Open ModelConfigModal directly from provider table model chip
+    fireEvent.click(screen.getByRole("button", { name: "Configure model kimi/k3.1-pro" }));
+    expect(screen.getByTestId("model-config-modal")).toBeInTheDocument();
+
+    // Reject invalid negative context window inline
+    fireEvent.change(screen.getByLabelText("上下文窗口"), { target: { value: "-1024" } });
+    const modal = screen.getByTestId("model-config-modal");
+    const submitModal = () => {
+      const saveButtons = screen.getAllByRole("button", { name: "保存" });
+      fireEvent.click(saveButtons[saveButtons.length - 1]!);
+    };
+    submitModal();
+    expect(onSaveProvider).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    // Fill valid context window & max output tokens
+    fireEvent.change(screen.getByLabelText("上下文窗口"), { target: { value: "1048576" } });
+    fireEvent.change(screen.getByLabelText("最大输出 Token"), { target: { value: "131072" } });
+
+    // Toggle input modalities: image + video (text stays locked)
+    fireEvent.click(screen.getByLabelText("图片"));
+    fireEvent.click(screen.getByLabelText("视频"));
+
+    // Toggle model capabilities
+    fireEvent.click(screen.getByLabelText("结构化输出"));
+    fireEvent.click(screen.getByLabelText("对话中系统消息"));
+
+    // Add ordered reasoning levels including a custom token
+    fireEvent.click(screen.getByRole("button", { name: "添加推理等级" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ low" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ high" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ max" }));
+    const customLevelInput = screen.getByLabelText("输入等级名（回车添加）");
+    fireEvent.change(customLevelInput, { target: { value: "deep" } });
+    fireEvent.keyDown(customLevelInput, { key: "Enter" });
+
+    // Reject malformed JSON in reasoningParamMapping
+    fireEvent.change(screen.getByLabelText("推理参数映射"), { target: { value: "{bad json" } });
+    submitModal();
+    expect(onSaveProvider).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    // Insert protocol-standard template & save
+    fireEvent.click(screen.getByRole("button", { name: "插入协议模板" }));
+    submitModal();
+
+    expect(modal).not.toBeInTheDocument();
+    expect(onSaveProvider).toHaveBeenCalledTimes(1);
+    const saved = onSaveProvider.mock.calls[0]?.[0] as ProviderProfile;
+    expect(saved.vision).toBe(true);
+    expect(saved.models).toEqual([
+      {
+        id: "k3.1-pro",
+        enabled: true,
+        contextWindow: 1_048_576,
+        maxOutputTokens: 131_072,
+        vision: true,
+        inputModalities: ["text", "image", "video"],
+        capabilities: {
+          structuredOutput: true,
+          nativeWebSearch: false,
+          midConversationSystem: true,
+        },
+        reasoningLevels: ["low", "high", "max", "deep"],
+        reasoningParamMapping: {
+          output_config: {
+            effort: "{{reasoningLevel}}",
+          },
+        },
+      },
+    ]);
   });
 });

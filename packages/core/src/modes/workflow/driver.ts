@@ -8,13 +8,13 @@ import {
   isPausableProviderErrorKind,
   parseModelRef,
   renderContextHandoffPrompt,
+  resolveProviderModelConfig,
   type TurnOutcome,
   type HandoffMessage,
   type HandoffPolicy,
   type HarnessAdapter,
   type HarnessId,
   type InteractionOption,
-  type ModelReasoningEffort,
   type ModelTarget,
   type PermissionPolicy,
   type RuntimeErrorKind,
@@ -148,7 +148,7 @@ function parseCanonicalModelString(
   explicitHarness?: HarnessId;
   providerId: string;
   modelId: string;
-  effort?: ModelReasoningEffort;
+  effort?: string;
   rawCanonical: string;
 } {
   const parsed = parseModelRef(raw, {
@@ -159,7 +159,7 @@ function parseCanonicalModelString(
     ...(parsed.harnessId ? { explicitHarness: parsed.harnessId as HarnessId } : {}),
     providerId: parsed.providerId,
     modelId: parsed.modelId,
-    ...(parsed.effort ? { effort: parsed.effort as ModelReasoningEffort } : {}),
+    ...(parsed.effort ? { effort: parsed.effort } : {}),
     rawCanonical: parsed.canonical,
   };
 }
@@ -286,6 +286,7 @@ export async function resolveOwningAdapterAndTarget(input: {
   }
 
   const providerProfile = findProviderProfileByAlias(input.providers, parsed.providerId);
+  const resolvedModel = resolveProviderModelConfig(providerProfile, parsed.modelId);
   const resolvedThinking: ModelTarget["thinking"] | undefined =
     parsed.effort === "off"
       ? { mode: "none" }
@@ -303,11 +304,15 @@ export async function resolveOwningAdapterAndTarget(input: {
     providerId: parsed.providerId,
     modelId: parsed.modelId,
     ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
-    ...(providerProfile?.maxOutputTokens
-      ? { maxOutputTokens: providerProfile.maxOutputTokens }
+    ...(resolvedModel?.maxOutputTokens !== undefined
+      ? { maxOutputTokens: resolvedModel.maxOutputTokens }
       : {}),
-    ...(providerProfile?.contextWindow ? { contextWindow: providerProfile.contextWindow } : {}),
-    ...(providerProfile ? { vision: providerProfile.vision } : {}),
+    ...(resolvedModel?.contextWindow !== undefined
+      ? { contextWindow: resolvedModel.contextWindow }
+      : {}),
+    ...(resolvedModel ? { vision: resolvedModel.vision } : {}),
+    ...(resolvedModel ? { inputModalities: resolvedModel.inputModalities } : {}),
+    ...(resolvedModel ? { capabilities: resolvedModel.capabilities } : {}),
   });
 
   if (parsed.explicitHarness !== undefined) {
@@ -382,15 +387,7 @@ export async function resolveOwningAdapterAndTarget(input: {
     }
     for (const { adapter, caps } of adapterCaps) {
       const probeTarget: ModelTarget = {
-        harnessId: parsed.providerId,
-        providerId: parsed.providerId,
-        modelId: parsed.modelId,
-        ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
-        ...(providerProfile?.maxOutputTokens
-          ? { maxOutputTokens: providerProfile.maxOutputTokens }
-          : {}),
-        ...(providerProfile?.contextWindow ? { contextWindow: providerProfile.contextWindow } : {}),
-        ...(providerProfile ? { vision: providerProfile.vision } : {}),
+        ...buildCandidateTarget(parsed.providerId),
       };
       if (adapter.runtime.ownsModel(probeTarget)) {
         matchedAdapter = adapter;

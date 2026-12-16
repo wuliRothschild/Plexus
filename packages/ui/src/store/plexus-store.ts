@@ -4,6 +4,9 @@ import type {
   AgentMessage,
   BusEventEnvelope,
   CardLease,
+  GroupMemberState,
+  GroupMessage,
+  GroupRoom,
   InteractionRequest,
   KanbanBoard,
   KanbanCard,
@@ -73,6 +76,29 @@ export interface WorkflowMetaItem {
 
 export type WorkflowSubView = "overview" | "canvas" | "templates";
 
+export interface GroupMemberLiveStreamTool {
+  id: string;
+  callId: string;
+  toolName: string;
+  title?: string;
+  toolKind?: string;
+  target?: string;
+  arguments?: unknown;
+  status: "running" | "completed" | "failed";
+  output?: string;
+  error?: string;
+  durationMs?: number;
+}
+
+export interface GroupMemberLiveStream {
+  alias: string;
+  channel: string;
+  text: string;
+  reasoning: string;
+  tools: GroupMemberLiveStreamTool[];
+  updatedAt: number;
+}
+
 function readStorageJsonMap<T extends Record<string, unknown>>(key: string): T {
   if (typeof window === "undefined") return {} as T;
   try {
@@ -116,6 +142,9 @@ export interface PlexusUiState {
   kanbanBoards: KanbanBoard[];
   kanbanCards: Record<string, KanbanCard[]>;
   kanbanLeases: Record<string, CardLease>;
+  groups: GroupRoom[];
+  groupMessages: Record<string, GroupMessage[]>;
+  groupStreams: Record<string, Record<string, GroupMemberLiveStream>>;
   teamRuns: TeamRun[];
   sessions: SessionRecord[];
   sessionStreams: Record<string, string>;
@@ -145,6 +174,11 @@ export interface PlexusUiState {
   removeWorkflowRun: (runId: string) => void;
   setKanbanBoards: (boards: KanbanBoard[]) => void;
   setKanbanCards: (boardId: string, cards: KanbanCard[]) => void;
+  setGroups: (groups: GroupRoom[]) => void;
+  upsertGroup: (group: GroupRoom) => void;
+  removeGroup: (groupId: string) => void;
+  setGroupMessages: (groupId: string, messages: GroupMessage[]) => void;
+  appendGroupMessage: (groupId: string, message: GroupMessage) => void;
   setTeamRuns: (runs: TeamRun[]) => void;
   setSessions: (sessions: SessionRecord[]) => void;
   setEscalations: (items: EscalationItem[]) => void;
@@ -220,6 +254,9 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
   kanbanBoards: [],
   kanbanCards: {},
   kanbanLeases: {},
+  groups: [],
+  groupMessages: {},
+  groupStreams: {},
   teamRuns: [],
   sessions: [],
   sessionStreams: {},
@@ -309,6 +346,50 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
   setKanbanBoards: (kanbanBoards) => set({ kanbanBoards }),
   setKanbanCards: (boardId, cards) =>
     set((s) => ({ kanbanCards: { ...s.kanbanCards, [boardId]: cards } })),
+  setGroups: (groups) => set({ groups }),
+  upsertGroup: (group) =>
+    set((s) => {
+      const idx = s.groups.findIndex((g) => g.id === group.id);
+      const next =
+        idx >= 0
+          ? s.groups.map((g, i) => (i === idx ? group : g))
+          : [group, ...s.groups];
+      return { groups: next };
+    }),
+  removeGroup: (groupId) =>
+    set((s) => {
+      const nextMsgs = { ...s.groupMessages };
+      delete nextMsgs[groupId];
+      const nextStreams = { ...s.groupStreams };
+      delete nextStreams[groupId];
+      return {
+        groups: s.groups.filter((g) => g.id !== groupId),
+        groupMessages: nextMsgs,
+        groupStreams: nextStreams,
+      };
+    }),
+  setGroupMessages: (groupId, messages) =>
+    set((s) => ({
+      groupMessages: {
+        ...s.groupMessages,
+        [groupId]: [...messages].sort((a, b) => a.seq - b.seq),
+      },
+    })),
+  appendGroupMessage: (groupId, message) =>
+    set((s) => {
+      const existing = s.groupMessages[groupId] ?? [];
+      const idx = existing.findIndex((m) => m.id === message.id || m.seq === message.seq);
+      const next =
+        idx >= 0
+          ? existing.map((m, i) => (i === idx ? message : m))
+          : [...existing, message].sort((a, b) => a.seq - b.seq);
+      return {
+        groupMessages: {
+          ...s.groupMessages,
+          [groupId]: next,
+        },
+      };
+    }),
   setTeamRuns: (teamRuns) => set({ teamRuns }),
   setSessions: (sessions) => set({ sessions }),
   setEscalations: (escalations) => set({ escalations }),
@@ -625,6 +706,187 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         }
       }
 
+      if (envelope.type.startsWith("group.")) {
+        const p = envelope.payload as {
+          groupId?: string;
+          group?: GroupRoom;
+          message?: GroupMessage;
+          alias?: string;
+          oldAlias?: string;
+          mirrorSessionId?: string;
+          oldMirrorSessionId?: string;
+          state?: GroupMemberState;
+          updatedAt?: number;
+          channel?: string;
+          kind?: string;
+          data?: Record<string, unknown>;
+        };
+        if (
+          (envelope.type === "group.created" ||
+            envelope.type === "group.updated" ||
+            envelope.type === "group.member_joined" ||
+            envelope.type === "group.member_renamed" ||
+            envelope.type === "group.member_removed") &&
+          p.group
+        ) {
+          const idx = s.groups.findIndex((g) => g.id === p.group!.id);
+          updates.groups =
+            idx >= 0
+              ? s.groups.map((g, i) => (i === idx ? p.group! : g))
+              : [p.group, ...s.groups];
+          if (envelope.type === "group.member_removed" && p.groupId) {
+            if (p.alias && s.groupStreams[p.groupId]?.[p.alias]) {
+              const nextGroupStream = { ...s.groupStreams[p.groupId] };
+              delete nextGroupStream[p.alias];
+              updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
+            }
+            if (p.mirrorSessionId) {
+              updates.sessions = s.sessions.filter((sess) => sess.sessionId !== p.mirrorSessionId);
+            }
+          } else if (
+            envelope.type === "group.member_renamed" &&
+            p.groupId &&
+            p.oldAlias &&
+            p.alias &&
+            p.oldAlias !== p.alias
+          ) {
+            const prevStreams = s.groupStreams[p.groupId];
+            if (prevStreams && prevStreams[p.oldAlias]) {
+              const nextGroupStream = { ...prevStreams };
+              const carried = nextGroupStream[p.oldAlias]!;
+              delete nextGroupStream[p.oldAlias];
+              nextGroupStream[p.alias] = { ...carried, alias: p.alias };
+              updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
+            }
+            if (p.oldMirrorSessionId && p.mirrorSessionId) {
+              updates.sessions = s.sessions.map((sess) =>
+                sess.sessionId === p.oldMirrorSessionId
+                  ? { ...sess, sessionId: p.mirrorSessionId!, role: p.alias }
+                  : sess,
+              );
+            }
+          }
+        } else if (envelope.type === "group.deleted" && p.groupId) {
+          const nextMsgs = { ...s.groupMessages };
+          delete nextMsgs[p.groupId];
+          const nextStreams = { ...s.groupStreams };
+          delete nextStreams[p.groupId];
+          updates.groups = s.groups.filter((g) => g.id !== p.groupId);
+          updates.groupMessages = nextMsgs;
+          updates.groupStreams = nextStreams;
+        } else if (envelope.type === "group.member_state" && p.groupId && p.alias && p.state) {
+          updates.groups = s.groups.map((g) => {
+            if (g.id !== p.groupId) return g;
+            return {
+              ...g,
+              members: g.members.map((m) =>
+                m.alias === p.alias
+                  ? { ...m, state: p.state!, updatedAt: p.updatedAt ?? envelope.createdAt }
+                  : m,
+              ),
+            };
+          });
+          if (p.state !== "working" && s.groupStreams[p.groupId]?.[p.alias]) {
+            const nextGroupStream = { ...s.groupStreams[p.groupId] };
+            delete nextGroupStream[p.alias];
+            updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
+          }
+        } else if (envelope.type === "group.message" && p.groupId && p.message) {
+          const existing = s.groupMessages[p.groupId] ?? [];
+          const idx = existing.findIndex(
+            (m) => m.id === p.message!.id || m.seq === p.message!.seq,
+          );
+          const nextList =
+            idx >= 0
+              ? existing.map((m, i) => (i === idx ? p.message! : m))
+              : [...existing, p.message].sort((a, b) => a.seq - b.seq);
+          updates.groupMessages = {
+            ...s.groupMessages,
+            [p.groupId]: nextList,
+          };
+          if (p.message.fromKind === "member" && s.groupStreams[p.groupId]?.[p.message.fromAlias]) {
+            const nextGroupStream = { ...s.groupStreams[p.groupId] };
+            delete nextGroupStream[p.message.fromAlias];
+            updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
+          }
+        } else if (envelope.type === "group.member_stream" && p.groupId && p.alias && p.kind) {
+          const prevMap = s.groupStreams[p.groupId] ?? {};
+          const prev: GroupMemberLiveStream = prevMap[p.alias] ?? {
+            alias: p.alias,
+            channel: p.channel ?? "main",
+            text: "",
+            reasoning: "",
+            tools: [],
+            updatedAt: envelope.createdAt,
+          };
+          const data = p.data ?? {};
+          let nextStream: GroupMemberLiveStream = {
+            ...prev,
+            channel: p.channel ?? prev.channel,
+            updatedAt: envelope.createdAt,
+          };
+          if (p.kind === "token" && typeof data.delta === "string") {
+            nextStream = { ...nextStream, text: `${prev.text}${data.delta}` };
+          } else if (p.kind === "reasoning" && typeof data.delta === "string") {
+            nextStream = { ...nextStream, reasoning: `${prev.reasoning}${data.delta}` };
+          } else if (p.kind === "tool_start") {
+            const toolId = String(data.toolCallId ?? data.id ?? `tool_${prev.tools.length}`);
+            const toolName = String(data.toolName ?? data.name ?? "tool");
+            const title = typeof data.title === "string" ? data.title : undefined;
+            const toolKind = typeof data.toolKind === "string" ? data.toolKind : undefined;
+            const target = typeof data.target === "string" ? data.target : undefined;
+            const filtered = prev.tools.filter((t) => t.id !== toolId);
+            nextStream = {
+              ...nextStream,
+              tools: [
+                ...filtered,
+                {
+                  id: toolId,
+                  callId: toolId,
+                  toolName,
+                  ...(title ? { title } : {}),
+                  ...(toolKind ? { toolKind } : {}),
+                  ...(target ? { target } : {}),
+                  ...(data.arguments !== undefined ? { arguments: data.arguments } : {}),
+                  status: "running",
+                },
+              ],
+            };
+          } else if (p.kind === "tool_end") {
+            const toolId = String(data.toolCallId ?? data.id ?? "");
+            const isError =
+              data.ok === false || data.isError === true || typeof data.error === "string";
+            const output = typeof data.output === "string" ? data.output : undefined;
+            const error = typeof data.error === "string" ? data.error : undefined;
+            const durationMs =
+              typeof data.durationMs === "number" && Number.isFinite(data.durationMs)
+                ? Math.round(data.durationMs)
+                : undefined;
+            nextStream = {
+              ...nextStream,
+              tools: prev.tools.map((t) =>
+                t.id === toolId
+                  ? {
+                      ...t,
+                      status: isError ? "failed" : "completed",
+                      ...(output !== undefined ? { output } : {}),
+                      ...(error !== undefined ? { error } : {}),
+                      ...(durationMs !== undefined ? { durationMs } : {}),
+                    }
+                  : t,
+              ),
+            };
+          }
+          updates.groupStreams = {
+            ...s.groupStreams,
+            [p.groupId]: {
+              ...prevMap,
+              [p.alias]: nextStream,
+            },
+          };
+        }
+      }
+
       if (envelope.type === "escalation.raised") {
         const p = envelope.payload as Omit<EscalationItem, "status">;
         const nextItem: EscalationItem = {
@@ -728,58 +990,105 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
     const scopeQuery = scope ? `&scope=${encodeURIComponent(scope)}` : "";
     let es: EventSource | undefined;
     let ws: WebSocket | undefined;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let reconnectAttempt = 0;
     let closed = false;
 
+    const clearTimer = () => {
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (closed || reconnectTimer !== undefined) return;
+      const delayMs = Math.min(5_000, 1_200 * Math.pow(1.6, Math.min(reconnectAttempt, 4)));
+      reconnectAttempt += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        if (!closed) startTransport();
+      }, delayMs);
+    };
+
     const connectSse = () => {
-      if (closed || typeof EventSource === "undefined") return;
+      if (closed || typeof EventSource === "undefined") {
+        scheduleReconnect();
+        return;
+      }
+      es?.close();
       const afterSeq = get().lastSeq;
       const sseUrl = `${cleanUrl}/events?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}`;
       es = new EventSource(sseUrl);
-      es.onopen = () => set({ connected: true });
+      es.onopen = () => {
+        reconnectAttempt = 0;
+        set({ connected: true });
+      };
       es.addEventListener("bus", (evt) => {
         const parsed = JSON.parse((evt as MessageEvent<string>).data) as BusEventEnvelope;
         get().applyBusEnvelope(parsed);
       });
       es.onerror = () => {
         set({ connected: false });
+        es?.close();
+        es = undefined;
+        scheduleReconnect();
       };
     };
 
-    if (typeof WebSocket !== "undefined") {
-      const wsProto = cleanUrl.startsWith("https://") ? "wss://" : "ws://";
-      const hostPart = cleanUrl.replace(/^https?:\/\//, "");
-      const afterSeq = get().lastSeq;
-      ws = new WebSocket(
-        `${wsProto}${hostPart}/ws?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}`,
-      );
-      ws.onopen = () => set({ connected: true });
-      ws.onmessage = (evt) => {
-        try {
-          const parsed = JSON.parse(String(evt.data)) as { kind?: string; event?: BusEventEnvelope };
-          if (parsed.kind === "bus_event" && parsed.event) {
-            get().applyBusEnvelope(parsed.event);
+    const startTransport = () => {
+      if (closed) return;
+      ws?.close();
+      ws = undefined;
+      es?.close();
+      es = undefined;
+      if (typeof WebSocket !== "undefined") {
+        const wsProto = cleanUrl.startsWith("https://") ? "wss://" : "ws://";
+        const hostPart = cleanUrl.replace(/^https?:\/\//, "");
+        const afterSeq = get().lastSeq;
+        const nextWs = new WebSocket(
+          `${wsProto}${hostPart}/ws?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}`,
+        );
+        ws = nextWs;
+        let fellBack = false;
+        nextWs.onopen = () => {
+          if (closed || ws !== nextWs) return;
+          reconnectAttempt = 0;
+          set({ connected: true });
+        };
+        nextWs.onmessage = (evt) => {
+          try {
+            const parsed = JSON.parse(String(evt.data)) as { kind?: string; event?: BusEventEnvelope };
+            if (parsed.kind === "bus_event" && parsed.event) {
+              get().applyBusEnvelope(parsed.event);
+            }
+          } catch {
+            // Ignore malformed frame cleanly.
           }
-        } catch {
-          // Ignore malformed frame cleanly.
-        }
-      };
-      ws.onerror = () => {
-        set({ connected: false });
-        ws?.close();
-        connectSse();
-      };
-      ws.onclose = () => {
-        if (!closed && !es) {
+        };
+        nextWs.onerror = () => {
+          if (closed || ws !== nextWs || fellBack) return;
+          fellBack = true;
+          set({ connected: false });
+          nextWs.close();
+          connectSse();
+        };
+        nextWs.onclose = () => {
+          if (closed || ws !== nextWs || fellBack) return;
+          fellBack = true;
           set({ connected: false });
           connectSse();
-        }
-      };
-    } else {
-      connectSse();
-    }
+        };
+      } else {
+        connectSse();
+      }
+    };
+
+    startTransport();
 
     return () => {
       closed = true;
+      clearTimer();
       set({ connected: false });
       ws?.close();
       es?.close();

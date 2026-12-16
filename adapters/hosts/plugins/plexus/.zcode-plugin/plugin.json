@@ -1,0 +1,8 @@
+{
+  "name": "plexus",
+  "version": "0.1.4",
+  "description": "Coordinate native agents with Plexus and verify the local bridge, workflows, groups, boards and teams.",
+  "author": {
+    "name": "Plexus"
+  }
+}

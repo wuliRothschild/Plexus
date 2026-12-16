@@ -202,13 +202,13 @@ describe("ZCodeAppServerHarnessAdapter (native app-server --stdio)", () => {
           providerConfigRules: {
             providerRules: [
               { providerId: "ds-uuid", providerName: "DeepSeek", config: { personalModelIds: ["deepseek-flash"] } },
-              { providerId: "magpie-uuid", providerName: "Magpie Messages", config: { personalModelIds: ["ai-studio/gemini-4-hydrogen"] } },
+              { providerId: "custom-uuid", providerName: "Custom Messages", config: { personalModelIds: ["ai-studio/gemini-4-hydrogen"] } },
             ],
           },
           modelConfigRules: {
             manualProviderModelRules: [
               {
-                providerId: "magpie-uuid",
+                providerId: "custom-uuid",
                 modelId: "ai-studio/gemini-4-hydrogen",
                 config: { optionSpecs: { reasoningLevel: { values: ["low", "medium", "high", "xhigh"] } } },
               },
@@ -233,24 +233,24 @@ describe("ZCodeAppServerHarnessAdapter (native app-server --stdio)", () => {
 
     expect(
       resolveZCodeModelSelection(
-        { harnessId: "zcode", providerId: "magpie-messages", modelId: "ai-studio/gemini-4-hydrogen" },
+        { harnessId: "zcode", providerId: "custom-messages", modelId: "ai-studio/gemini-4-hydrogen" },
         personalPath,
         builtinPath,
       ),
     ).toEqual({
-      providerId: "magpie-uuid",
+      providerId: "custom-uuid",
       modelId: "ai-studio/gemini-4-hydrogen",
       options: { reasoningLevel: "xhigh" },
     });
 
     expect(
       resolveZCodeModelSelection(
-        { harnessId: "zcode", providerId: "magpie-messages", modelId: "ai-studio/gemini-4-hydrogen$low" },
+        { harnessId: "zcode", providerId: "custom-messages", modelId: "ai-studio/gemini-4-hydrogen$low" },
         personalPath,
         builtinPath,
       ),
     ).toEqual({
-      providerId: "magpie-uuid",
+      providerId: "custom-uuid",
       modelId: "ai-studio/gemini-4-hydrogen",
       options: { reasoningLevel: "low" },
     });

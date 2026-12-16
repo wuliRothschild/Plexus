@@ -4,13 +4,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
+import { PLEXUS_VERSION } from "@plexus/protocol";
 import {
   discoverDaemonEndpoint,
   ensureDaemonEndpoint,
   type DaemonEndpoint,
 } from "./daemon-client.js";
 import {
+  routeBridgeAction,
+  routeGroupAction,
   routeKanbanAction,
   routeMessageAction,
   routeProvidersAction,
@@ -19,6 +21,17 @@ import {
   routeWorkflowAction,
   type DaemonHttpRoute,
 } from "./tool-routes.js";
+import {
+  ARTIFACT_TOOL_SCHEMA,
+  BRIDGE_TOOL_SCHEMA,
+  GROUP_TOOL_SCHEMA,
+  KANBAN_TOOL_SCHEMA,
+  MESSAGE_TOOL_SCHEMA,
+  PROVIDERS_TOOL_SCHEMA,
+  SESSION_TOOL_SCHEMA,
+  TEAM_TOOL_SCHEMA,
+  WORKFLOW_TOOL_SCHEMA,
+} from "./tool-schemas.js";
 
 export { discoverDaemonEndpoint, ensureDaemonEndpoint, type DaemonEndpoint };
 
@@ -63,7 +76,7 @@ async function forwardDaemon(
 export function createPlexusMcpServer(
   getEndpoint: () => DaemonEndpoint | Promise<DaemonEndpoint> = () => ensureDaemonEndpoint(),
 ): McpServer {
-  const server = new McpServer({ name: "plexus", version: "0.1.2" });
+  const server = new McpServer({ name: "plexus", version: PLEXUS_VERSION });
   const textOk = (data: string) => ({ content: [{ type: "text" as const, text: data }] });
   const q = (val?: string) => (val ? encodeURIComponent(val) : "");
 
@@ -93,24 +106,7 @@ export function createPlexusMcpServer(
     "plexus_workflow",
     {
       description: "Prepare, launch, inspect, resume, amend, fill holes, stop, delete, or list Dynamic Workflows.",
-      inputSchema: {
-        action: z.enum(["prepare", "launch", "status", "list", "resume", "amend", "fill_hole", "stop", "delete", "hub"]),
-        runId: z.string().optional(),
-        cwd: z.string().optional(),
-        scriptText: z.string().optional(),
-        savedWorkflowId: z.string().optional(),
-        name: z.string().optional(),
-        confirmed: z.boolean().optional(),
-        holeSiteId: z.string().optional(),
-        body: z.string().optional(),
-        maxConcurrency: z.number().int().positive().optional(),
-        subagentModel: z.string().optional(),
-        parentSessionId: z.string().optional(),
-        fallbackModels: z.array(z.string()).optional(),
-        permissionPolicy: z.enum(["ask", "auto-edit", "full-auto", "read-only"]).optional(),
-        requestApproval: z.boolean().optional(),
-        args: z.record(z.unknown()).optional(),
-      },
+      inputSchema: WORKFLOW_TOOL_SCHEMA,
       _meta: { ui: { resourceUri: "ui://plexus/workflow-card" } },
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeWorkflowAction(input))),
@@ -120,24 +116,7 @@ export function createPlexusMcpServer(
     "plexus_kanban",
     {
       description: "Manage Kanban/Swarm boards, cards, atomic worker leases, and @mention dispatch.",
-      inputSchema: {
-        action: z.enum(["create_board", "get_board", "list_boards", "create_card", "move_card", "claim_card", "release_lease", "reclaim", "mention"]),
-        boardId: z.string().optional(),
-        cardId: z.string().optional(),
-        name: z.string().optional(),
-        cwd: z.string().optional(),
-        title: z.string().optional(),
-        description: z.string().optional(),
-        column: z.string().optional(),
-        workerSessionId: z.string().optional(),
-        leaseToken: z.string().optional(),
-        fromSessionId: z.string().optional(),
-        message: z.string().optional(),
-        workspaceMode: z.enum(["inherit", "share", "branch"]).optional(),
-        dependsOn: z.array(z.string()).optional(),
-        acceptanceCriteria: z.array(z.string()).optional(),
-        model: z.string().optional(),
-      },
+      inputSchema: KANBAN_TOOL_SCHEMA,
       _meta: { ui: { resourceUri: "ui://plexus/kanban-card" } },
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeKanbanAction(input))),
@@ -147,23 +126,7 @@ export function createPlexusMcpServer(
     "plexus_team",
     {
       description: "Coordinate open N-stage Teamwork pipelines, gates, loop-backs, and role rosters.",
-      inputSchema: {
-        action: z.enum(["create_run", "get_run", "list_runs", "assign_role", "record_gate", "advance_stage", "loop_back", "request_gate_approval", "delegate_kanban"]),
-        teamRunId: z.string().optional(),
-        title: z.string().optional(),
-        cwd: z.string().optional(),
-        specProvider: z.enum(["openspec", "markdown", "none"]).optional(),
-        initialStage: z.string().optional(),
-        targetStage: z.string().optional(),
-        reason: z.string().optional(),
-        prompt: z.string().optional(),
-        stages: z.array(z.record(z.string(), z.unknown())).optional(),
-        gateId: z.string().optional(),
-        passed: z.boolean().optional(),
-        evidence: z.string().optional(),
-        name: z.string().optional(),
-        role: z.string().optional(),
-      },
+      inputSchema: TEAM_TOOL_SCHEMA,
       _meta: { ui: { resourceUri: "ui://plexus/team-card" } },
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeTeamAction(input as Parameters<typeof routeTeamAction>[0]))),
@@ -174,44 +137,7 @@ export function createPlexusMcpServer(
     {
       description:
         "Send messages, wait/read channels, publish human decision briefs (`request_decision`) to Needs You, manage unified interactions, and reply to escalations.",
-      inputSchema: {
-        action: z.enum(["send", "list", "wait", "read", "escalate", "reply", "list_escalations", "list_interactions", "respond_interaction", "escalate_interaction", "request_decision"]),
-        scope: z.string().optional(),
-        kind: z.enum(["mention", "peer_send", "escalate", "reply", "artifact"]).optional(),
-        fromSessionId: z.string().optional(),
-        toSessionId: z.string().optional(),
-        body: z.string().optional(),
-        qid: z.string().optional(),
-        question: z.string().optional(),
-        answer: z.string().optional(),
-        target: z.string().optional(),
-        afterSeq: z.number().int().nonnegative().optional(),
-        timeoutMs: z.number().int().positive().optional(),
-        maxBytes: z.number().int().positive().optional(),
-        limit: z.number().int().positive().optional(),
-        interactionId: z.string().optional(),
-        optionId: z.string().optional(),
-        value: z.string().optional(),
-        reason: z.string().optional(),
-        outcome: z.enum(["selected", "answered", "cancelled"]).optional(),
-        status: z.string().optional(),
-        title: z.string().optional(),
-        prompt: z.string().optional(),
-        context: z.string().optional(),
-        runId: z.string().optional(),
-        holeSiteId: z.string().optional(),
-        parentSessionId: z.string().optional(),
-        actorName: z.string().optional(),
-        summaryLabel: z.string().optional(),
-        options: z.array(z.object({
-          value: z.string(),
-          label: z.string(),
-          optionId: z.string().optional(),
-          kind: z.enum(["allow_once", "allow_always", "reject_once", "reject_always"]).optional(),
-          description: z.string().optional(),
-          requireReason: z.boolean().optional(),
-        })).optional(),
-      },
+      inputSchema: MESSAGE_TOOL_SCHEMA,
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeMessageAction(input))),
   );
@@ -220,17 +146,7 @@ export function createPlexusMcpServer(
     "plexus_session",
     {
       description: "Inspect unified sessions, wake sessions, and claim/complete host-pull worker jobs.",
-      inputSchema: {
-        action: z.enum(["list", "list_jobs", "claim_job", "complete_job", "wake"]),
-        scopeId: z.string().optional(),
-        harnessId: z.string().optional(),
-        jobId: z.string().optional(),
-        workerSessionId: z.string().optional(),
-        text: z.string().optional(),
-        error: z.string().optional(),
-        sessionId: z.string().optional(),
-        prompt: z.string().optional(),
-      },
+      inputSchema: SESSION_TOOL_SCHEMA,
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeSessionAction(input))),
   );
@@ -239,14 +155,7 @@ export function createPlexusMcpServer(
     "plexus_artifact",
     {
       description: "Publish or list versioned artifacts across runs and boards.",
-      inputSchema: {
-        action: z.enum(["list", "publish"]),
-        scope: z.string().optional(),
-        artifactId: z.string().optional(),
-        kind: z.enum(["file", "markdown", "json", "chart", "table", "metrics", "board"]).optional(),
-        title: z.string().optional(),
-        uri: z.string().optional(),
-      },
+      inputSchema: ARTIFACT_TOOL_SCHEMA,
     },
     async (input) =>
       textOk(
@@ -263,9 +172,29 @@ export function createPlexusMcpServer(
     "plexus_providers",
     {
       description: "List configured providers/models, registered harnesses, runtime adapters, or host MCP preview.",
-      inputSchema: { action: z.enum(["list", "adapters", "harnesses", "mcp_preview"]) },
+      inputSchema: PROVIDERS_TOOL_SCHEMA,
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeProvidersAction(input))),
+  );
+
+  server.registerTool(
+    "plexus_bridge",
+    {
+      description:
+        "Delegate subagent tasks over the local Plexus daemon honoring active subagentRouting.mode: in native mode pass explicit harnessId or model (built-in host subagents stay native); in plexus_default or plexus_only mode omitting harnessId and model routes to the configured default target while inheriting active host permissions. Supports spawn, wait (non-consuming), inbox (exact-once), send (steer/resume), status, result, cancel, ask/reply, sibling tell, approve/deny, models, and gc.",
+      inputSchema: BRIDGE_TOOL_SCHEMA,
+    },
+    async (input) => textOk(await forwardDaemon(getEndpoint, routeBridgeAction(input))),
+  );
+
+  server.registerTool(
+    "plexus_group",
+    {
+      description:
+        "Multi-runtime native-session group chat & shared Kanban coordination (`plexus-group`). Discover existing native harness sessions, create/manage groups, add/rename/remove native sessions without imposing permission restrictions, post @alias/@prefix/@all/@全体/@#channel messages, wait/read channels, pause/resume rooms, dispatch shared Kanban cards to members, and tune BotLoopGuard.",
+      inputSchema: GROUP_TOOL_SCHEMA,
+    },
+    async (input) => textOk(await forwardDaemon(getEndpoint, routeGroupAction(input))),
   );
 
   return server;

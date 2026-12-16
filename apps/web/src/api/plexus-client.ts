@@ -1,5 +1,12 @@
 import type {
   AdapterCapabilities,
+  AddGroupMemberInput,
+  BotLoopGuardConfig,
+  CreateGroupRequest,
+  GroupChannelAction,
+  GroupMember,
+  GroupMessage,
+  GroupRoom,
   HandoffPolicy,
   HarnessProbeResult,
   HarnessProfile,
@@ -8,12 +15,15 @@ import type {
   KanbanBoard,
   KanbanCard,
   KanbanColumn,
+  NativeHarnessSessionSummary,
   ProviderProfile,
+  RenameGroupMemberRequest,
   RuntimeModelCatalogResponse,
   SessionRecord,
   SessionTranscriptEntry,
   SessionTurnRequest,
   SkillCatalogItem,
+  SubagentRoutingPolicy,
   TeamRun,
   TeamworkStage,
   WorkflowArtifactDetail,
@@ -26,6 +36,7 @@ import type {
   WorkflowRunState,
 } from "@plexus/workflow-engine/projections";
 import type {
+  HostIntegrationStatusItem,
   HostMcpImportPreview,
   SavedWorkflowHubItem,
   WorkflowRunSettingsUpdate,
@@ -242,6 +253,58 @@ export interface PlexusApiClient {
   createTeamRun(goal: string): Promise<{ run: TeamRun }>;
   advanceTeamRun(runId: string, nextStage?: TeamworkStage): Promise<{ run: TeamRun }>;
   loopBackTeamRun(runId: string, targetStage: TeamworkStage): Promise<{ run: TeamRun }>;
+  discoverNativeSessions(opts?: {
+    harnessId?: string;
+    query?: string;
+    limit?: number;
+  }): Promise<{ sessions: NativeHarnessSessionSummary[] }>;
+  listGroups(): Promise<{ groups: GroupRoom[] }>;
+  getGroup(
+    groupId: string,
+    opts?: { afterSeq?: number; channel?: string; limit?: number },
+  ): Promise<{ group: GroupRoom; messages: GroupMessage[] }>;
+  createGroup(input: CreateGroupRequest): Promise<{ group: GroupRoom }>;
+  renameGroup(groupId: string, name: string): Promise<{ group: GroupRoom }>;
+  deleteGroup(groupId: string): Promise<{ ok: boolean; deleted: boolean; groupId: string }>;
+  addGroupMember(
+    groupId: string,
+    input: AddGroupMemberInput,
+  ): Promise<{ group: GroupRoom; member: GroupMember }>;
+  renameGroupMember(
+    groupId: string,
+    alias: string,
+    input: RenameGroupMemberRequest,
+  ): Promise<{ group: GroupRoom; member: GroupMember }>;
+  removeGroupMember(groupId: string, alias: string): Promise<{ group: GroupRoom }>;
+  postGroupMessage(
+    groupId: string,
+    input: {
+      channel?: string;
+      body: string;
+      fromKind?: "user" | "member";
+      fromAlias?: string;
+      images?: SessionTurnRequest["images"];
+      files?: SessionTurnRequest["files"];
+      skills?: SessionTurnRequest["skills"];
+    },
+  ): Promise<{
+    message: GroupMessage;
+    dispatchedAliases: string[];
+    guardState?: string;
+    cooldownUntil?: number;
+  }>;
+  pauseGroup(groupId: string): Promise<{ group: GroupRoom }>;
+  resumeGroup(groupId: string): Promise<{ group: GroupRoom }>;
+  manageGroupChannel(groupId: string, action: GroupChannelAction): Promise<{ group: GroupRoom }>;
+  dispatchGroupCard(
+    groupId: string,
+    input: { cardId: string; memberAlias: string; note?: string },
+  ): Promise<{ message: GroupMessage; dispatchedAliases: string[] }>;
+  updateGroupLoopGuard(
+    groupId: string,
+    patch: Partial<BotLoopGuardConfig>,
+  ): Promise<{ group: GroupRoom }>;
+  resetGroupLoopGuard(groupId: string): Promise<{ group: GroupRoom }>;
   saveProvider(profile: ProviderProfile): Promise<{ provider?: ProviderProfile }>;
   deleteProvider(id: string): Promise<{ ok?: boolean }>;
   getModelCatalog(opts?: { refresh?: boolean }): Promise<RuntimeModelCatalogResponse>;
@@ -250,6 +313,9 @@ export interface PlexusApiClient {
   probeHarness(id: string): Promise<HarnessProbeResult>;
   rescanMcp(): Promise<HostMcpImportPreview>;
   saveHandoffPolicy(policy: HandoffPolicy): Promise<{ handoff: HandoffPolicy }>;
+  saveSubagentRouting(policy: SubagentRoutingPolicy): Promise<{ subagentRouting: SubagentRoutingPolicy }>;
+  syncHostIntegrations(target?: string): Promise<{ ok: boolean; hosts: HostIntegrationStatusItem[] }>;
+  disableHostIntegrations(target?: string): Promise<{ ok: boolean; hosts: HostIntegrationStatusItem[] }>;
   openNativeSession(
     nativeSessionId: string,
     harnessId: string,
@@ -260,12 +326,15 @@ export interface PlexusApiClient {
     approvals: { approvals: Array<Record<string, unknown>> };
     hub: { workflows: SavedWorkflowHubItem[] };
     boards: { boards: KanbanBoard[] };
+    groups: { groups: GroupRoom[] };
     teamwork: { runs: TeamRun[] };
     sessions: { sessions: SessionRecord[] };
     providers: { providers: ProviderProfile[] };
     adapters: { adapters: AdapterCapabilities[] };
     harnesses: { harnesses: HarnessProfile[]; gatewayBaseUrl?: string };
     handoff: { handoff: HandoffPolicy };
+    subagentRouting: { subagentRouting: SubagentRoutingPolicy };
+    hostIntegrations: { hosts: HostIntegrationStatusItem[] };
     mcp: HostMcpImportPreview;
     interactions: { interactions: InteractionRequest[] };
     skills: { skills: SkillCatalogItem[] };
@@ -578,6 +647,100 @@ export function createPlexusClient(
         body: JSON.stringify({ targetStage }),
       });
     },
+    discoverNativeSessions(opts) {
+      const qs = new URLSearchParams();
+      if (opts?.harnessId) qs.set("harnessId", opts.harnessId);
+      if (opts?.query) qs.set("q", opts.query);
+      if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return request<{ sessions: NativeHarnessSessionSummary[] }>(
+        `/api/groups/native-sessions${suffix}`,
+      );
+    },
+    listGroups() {
+      return request<{ groups: GroupRoom[] }>("/api/groups");
+    },
+    getGroup(groupId, opts) {
+      const qs = new URLSearchParams();
+      if (opts?.afterSeq !== undefined) qs.set("afterSeq", String(opts.afterSeq));
+      if (opts?.channel) qs.set("channel", opts.channel);
+      if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return request<{ group: GroupRoom; messages: GroupMessage[] }>(
+        `/api/groups/${encodeURIComponent(groupId)}${suffix}`,
+      );
+    },
+    createGroup(input) {
+      return request<{ group: GroupRoom }>("/api/groups", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    renameGroup(groupId, name) {
+      return request<{ group: GroupRoom }>(`/api/groups/${encodeURIComponent(groupId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name }),
+      });
+    },
+    deleteGroup(groupId) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" });
+    },
+    addGroupMember(groupId, input) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/members`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    renameGroupMember(groupId, alias, input) {
+      return request(
+        `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(alias)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(input),
+        },
+      );
+    },
+    removeGroupMember(groupId, alias) {
+      return request(
+        `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(alias)}`,
+        { method: "DELETE" },
+      );
+    },
+    postGroupMessage(groupId, input) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    pauseGroup(groupId) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/pause`, { method: "POST" });
+    },
+    resumeGroup(groupId) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/resume`, { method: "POST" });
+    },
+    manageGroupChannel(groupId, action) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/channels`, {
+        method: "POST",
+        body: JSON.stringify(action),
+      });
+    },
+    dispatchGroupCard(groupId, input) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/dispatch-card`, {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    updateGroupLoopGuard(groupId, patch) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/loop-guard`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+    },
+    resetGroupLoopGuard(groupId) {
+      return request(`/api/groups/${encodeURIComponent(groupId)}/loop-guard/reset`, {
+        method: "POST",
+      });
+    },
     saveProvider(profile) {
       return request(`/api/providers/${encodeURIComponent(profile.id)}`, {
         method: "PUT",
@@ -613,8 +776,32 @@ export function createPlexusClient(
     saveHandoffPolicy(handoff) {
       return request<{ handoff: HandoffPolicy }>("/api/settings/handoff", {
         method: "PUT",
-        body: JSON.stringify({ handoff }),
+        body: JSON.stringify(handoff),
       });
+    },
+    saveSubagentRouting(policy) {
+      return request<{ subagentRouting: SubagentRoutingPolicy }>("/api/settings/subagent-routing", {
+        method: "PUT",
+        body: JSON.stringify(policy),
+      });
+    },
+    syncHostIntegrations(target = "all") {
+      return request<{ ok: boolean; hosts: HostIntegrationStatusItem[] }>(
+        "/api/settings/host-integrations/sync",
+        {
+          method: "POST",
+          body: JSON.stringify({ target }),
+        },
+      );
+    },
+    disableHostIntegrations(target = "all") {
+      return request<{ ok: boolean; hosts: HostIntegrationStatusItem[] }>(
+        "/api/settings/host-integrations/disable",
+        {
+          method: "POST",
+          body: JSON.stringify({ target }),
+        },
+      );
     },
     async openNativeSession(nativeSessionId, harnessId, opts) {
       if (harnessId.toLowerCase() === "antigravity" && nativeSessionId && typeof window !== "undefined") {
@@ -715,17 +902,26 @@ export function createPlexusClient(
       };
     },
     async hydrateSnapshot() {
+      // Probe health first so an unreachable or restarted daemon throws cleanly instead of
+      // overwriting active UI state with empty fallback arrays.
+      const health = await request<{ ok?: boolean }>("/api/health");
+      if (health && health.ok === false) {
+        throw new Error("Plexus daemon reported unhealthy status");
+      }
       const [
         workflows,
         approvals,
         hub,
         boards,
+        groups,
         teamwork,
         sessions,
         providers,
         adapters,
         harnesses,
         handoff,
+        subagentRouting,
+        hostIntegrations,
         mcp,
         interactions,
         skills,
@@ -736,6 +932,7 @@ export function createPlexusClient(
         }),
         safeJson<{ workflows: SavedWorkflowHubItem[] }>("/api/workflows/hub", { workflows: [] }),
         safeJson<{ boards: KanbanBoard[] }>("/api/kanban/boards", { boards: [] }),
+        safeJson<{ groups: GroupRoom[] }>("/api/groups", { groups: [] }),
         safeJson<{ runs: TeamRun[] }>("/api/teamwork/runs", { runs: [] }),
         safeJson<{ sessions: SessionRecord[] }>("/api/sessions", { sessions: [] }),
         safeJson<{ providers: ProviderProfile[] }>("/api/providers", { providers: [] }),
@@ -746,8 +943,19 @@ export function createPlexusClient(
         safeJson<{ handoff: HandoffPolicy }>("/api/settings/handoff", {
           handoff: {
             mode: "ratio",
-            ratio: 0.72,
+            ratio: 0.25,
           },
+        }),
+        safeJson<{ subagentRouting: SubagentRoutingPolicy }>("/api/settings/subagent-routing", {
+          subagentRouting: {
+            mode: "native",
+            defaultTier: "work",
+            strictIntercept: true,
+            exemptBuiltins: ["browser", "image-generator"],
+          },
+        }),
+        safeJson<{ hosts: HostIntegrationStatusItem[] }>("/api/settings/host-integrations", {
+          hosts: [],
         }),
         safeJson<HostMcpImportPreview>("/api/mcp/import-preview", {
           sourcesChecked: [],
@@ -762,12 +970,15 @@ export function createPlexusClient(
         approvals,
         hub,
         boards,
+        groups,
         teamwork,
         sessions,
         providers,
         adapters,
         harnesses,
         handoff,
+        subagentRouting,
+        hostIntegrations,
         mcp,
         interactions,
         skills,

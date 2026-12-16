@@ -5,19 +5,44 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AntigravityHarnessAdapter, installAntigravityPlugin } from "@plexus/adapter-antigravity";
 import {
+  AppSettingsStore,
+  GroupService,
   PlexusDaemon,
+  PlexusDatabase,
   KanbanService,
   TeamworkService,
   WorkflowRunService,
   WorkspaceManager,
   computeDaemonBuildHash,
+  consolidateCanonicalSkills,
+  disableHostIntegrations,
+  evaluateRoutingHookPayload,
+  inspectHostIntegrations,
   isProcessAlive,
+  migrateLegacyDshSessions,
   readDaemonConnection,
   readDaemonLock,
+  readPersistedSettingsOffline,
   resolvePlexusPaths,
+  syncHostIntegrations,
   type PlexusPaths,
 } from "@plexus/core";
 
+import {
+  resolveCallerFromEnv,
+  type BridgePermissionTier,
+  type SubagentRoutingMode,
+  type SubagentRoutingPolicy,
+} from "@plexus/protocol";
+import { listBundledSkills } from "@plexus/skills";
+import { nativePlugins } from "./native-plugins.js";
+import { renderBridgeGuide } from "./guide.js";
+import {
+  installBridgeSkill,
+  removeBridgeSkill,
+} from "./skill-installer.js";
+
+export { installBridgeSkill, removeBridgeSkill, KNOWN_BRIDGE_SKILL_TARGETS } from "./skill-installer.js";
 export interface CliIo {
   stdout: (line: string) => void;
   stderr: (line: string) => void;
@@ -28,30 +53,108 @@ export interface DaemonClientTarget {
   token: string;
 }
 
-function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+const SHORT_FLAG_MAP: Record<string, string> = {
+  "-f": "file",
+  "-n": "name",
+  "-m": "model",
+  "-t": "tier",
+  "-c": "caller",
+  "-e": "effort",
+};
+
+function parseFlags(args: string[]): {
+  positional: string[];
+  flags: Record<string, string | boolean>;
+  multiFlags: Record<string, string[]>;
+} {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const multiFlags: Record<string, string[]> = {};
+  const pushFlag = (key: string, value: string | boolean) => {
+    flags[key] = value;
+    if (typeof value === "string") {
+      const bucket = multiFlags[key] ?? [];
+      bucket.push(value);
+      multiFlags[key] = bucket;
+    }
+  };
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]!;
+    if (token === "--") {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
+    if (token in SHORT_FLAG_MAP) {
+      const key = SHORT_FLAG_MAP[token]!;
+      const next = args[i + 1];
+      if (next !== undefined && (next === "-" || !next.startsWith("-"))) {
+        pushFlag(key, next);
+        i += 1;
+      } else {
+        pushFlag(key, true);
+      }
+      continue;
+    }
     if (!token.startsWith("--")) {
       positional.push(token);
       continue;
     }
     const eqIdx = token.indexOf("=");
     if (eqIdx !== -1) {
-      flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+      pushFlag(token.slice(2, eqIdx), token.slice(eqIdx + 1));
       continue;
     }
     const key = token.slice(2);
     const next = args[i + 1];
-    if (next && !next.startsWith("--")) {
-      flags[key] = next;
+    if (next !== undefined && !next.startsWith("--")) {
+      pushFlag(key, next);
       i += 1;
     } else {
-      flags[key] = true;
+      pushFlag(key, true);
     }
   }
-  return { positional, flags };
+  return { positional, flags, multiFlags };
+}
+
+function readPromptInput(
+  positionalParts: readonly string[],
+  flags: Record<string, string | boolean>,
+): string | undefined {
+  const filePath = flagStr(flags, "file");
+  if (filePath) {
+    return filePath === "-" ? readFileSync(0, "utf8") : readFileSync(filePath, "utf8");
+  }
+  const inlineFlag = flagStr(flags, "prompt") ?? flagStr(flags, "message") ?? flagStr(flags, "answer");
+  if (inlineFlag !== undefined) return inlineFlag;
+  if (positionalParts.length === 1 && positionalParts[0] === "-") {
+    return readFileSync(0, "utf8");
+  }
+  const joined = positionalParts.join(" ").trim();
+  return joined || undefined;
+}
+
+function parseDurationMs(raw?: string): number | undefined {
+  if (!raw?.trim()) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  const match = /^(\d+(?:\.\d+)?)(ms|s|m|h)$/.exec(trimmed);
+  if (!match) throw new Error(`Invalid duration "${raw}" (use ms, s, m, or h)`);
+  const num = Number(match[1]);
+  const unit = match[2];
+  if (unit === "ms") return Math.round(num);
+  if (unit === "s") return Math.round(num * 1_000);
+  if (unit === "m") return Math.round(num * 60_000);
+  return Math.round(num * 3_600_000);
+}
+
+function parseTaskFilterFlags(multiFlags: Record<string, string[]>): string[] | undefined {
+  const raw = [...(multiFlags.task ?? []), ...(multiFlags.tasks ?? [])];
+  if (raw.length === 0) return undefined;
+  const out = raw
+    .flatMap((entry) => entry.split(","))
+    .map((x) => x.trim())
+    .filter(Boolean);
+  return out.length > 0 ? out : undefined;
 }
 
 function flagStr(flags: Record<string, string | boolean>, name: string): string | undefined {
@@ -99,9 +202,10 @@ async function resolveTarget(
   paths: PlexusPaths,
   autoAttach = false,
   io?: CliIo,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<DaemonClientTarget> {
-  const explicitUrl = flagStr(flags, "url") ?? process.env.PLEXUS_URL;
-  const explicitToken = flagStr(flags, "token") ?? process.env.PLEXUS_TOKEN;
+  const explicitUrl = flagStr(flags, "url") ?? env.PLEXUS_URL;
+  const explicitToken = flagStr(flags, "token") ?? env.PLEXUS_TOKEN;
   if (explicitUrl && explicitToken) {
     return { url: explicitUrl.replace(/\/+$/, ""), token: explicitToken };
   }
@@ -183,12 +287,14 @@ async function apiRequest(
   method: string,
   path: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<unknown> {
   const res = await fetch(`${target.url}${path}`, {
     method,
     headers: {
       Authorization: `Bearer ${target.token}`,
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...(extraHeaders ?? {}),
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
@@ -203,25 +309,213 @@ async function apiRequest(
 export async function runCli(
   argv: string[],
   io: CliIo = { stdout: (l) => console.log(l), stderr: (l) => console.error(l) },
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
-  const { positional, flags } = parseFlags(argv);
+  const { positional, flags, multiFlags } = parseFlags(argv);
   const group = positional[0];
   const action = positional[1];
   const paths = resolvePlexusPaths({
     env: {
-      ...process.env,
+      ...env,
       ...(flagStr(flags, "home") ? { PLEXUS_HOME: flagStr(flags, "home") } : {}),
     },
   });
 
   if (!group || group === "help" || flags.help) {
     io.stdout(
-      "Usage: plexus <daemon|plugin|workflow|kanban|team|message|session|artifact|adapters|harnesses|providers> <action> [--flags]",
+      [
+        "Usage: plexus <command> [args] [--flags]",
+        "Bridge:   spawn | send | wait | inbox | status | result | cancel | ask | reply | tell | approve | deny | pending | models | guide | config | routing | gc | skill",
+        "Local plugins: plugin install <codex|zcode|kimi-code|dsh|all> | plugin status [host|all]",
+        "Platform: daemon | plugin | workflow | kanban | group | team | message | session | artifact | adapters | harnesses | providers",
+      ].join("\n"),
     );
     return 0;
   }
 
+  if (group === "guide") {
+    const settings = readPersistedSettingsOffline(paths, env);
+    io.stdout(renderBridgeGuide(flagStr(flags, "host") ?? action, settings.subagentRouting));
+    return 0;
+  }
+
+  if (group === "config" && action === "subagent") {
+    if (env.PLEXUS_BRIDGE_TASK_ID?.trim()) {
+      throw new Error("Bridged subagents are not permitted to modify subagent routing config");
+    }
+    const modeFlag = flagStr(flags, "mode") as SubagentRoutingMode | undefined;
+    const defaultFlag = flagStr(flags, "default") ?? flagStr(flags, "target");
+    const tierFlag = flagStr(flags, "tier") as BridgePermissionTier | undefined;
+    const strictFlag = flagStr(flags, "strict");
+    const exemptFlag = flagStr(flags, "exempt");
+    const hasUpdates = Boolean(
+      modeFlag || defaultFlag !== undefined || tierFlag || strictFlag !== undefined || exemptFlag !== undefined,
+    );
+
+    const store = new AppSettingsStore(paths.settingsConfigPath);
+    if (!hasUpdates) {
+      io.stdout(JSON.stringify({ ok: true, subagentRouting: store.get().subagentRouting }, null, 2));
+      return 0;
+    }
+
+    const current = store.get().subagentRouting;
+    const nextPolicy: SubagentRoutingPolicy = {
+      ...current,
+      ...(modeFlag ? { mode: modeFlag } : {}),
+      ...(defaultFlag !== undefined ? { defaultTarget: defaultFlag.trim() || undefined } : {}),
+      ...(tierFlag ? { defaultTier: tierFlag } : {}),
+      ...(strictFlag !== undefined ? { strictIntercept: strictFlag !== "false" && strictFlag !== "0" } : {}),
+      ...(exemptFlag !== undefined
+        ? {
+            exemptBuiltins: exemptFlag
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean),
+          }
+        : {}),
+    };
+
+    const explicitUrl = flagStr(flags, "url") ?? env.PLEXUS_URL;
+    const explicitToken = flagStr(flags, "token") ?? env.PLEXUS_TOKEN;
+    const conn =
+      explicitUrl && explicitToken
+        ? { url: explicitUrl.replace(/\/+$/, ""), token: explicitToken }
+        : readDaemonConnection(paths);
+    if (conn) {
+      const updated = await apiRequest(
+        { url: conn.url, token: conn.token },
+        "PUT",
+        "/api/settings/subagent-routing",
+        nextPolicy,
+      );
+      io.stdout(JSON.stringify({ ok: true, ...(updated as Record<string, unknown>) }, null, 2));
+      return 0;
+    }
+
+    const saved = store.updateSubagentRouting(nextPolicy);
+    io.stdout(JSON.stringify({ ok: true, subagentRouting: saved }, null, 2));
+    return 0;
+  }
+
+  if (group === "routing") {
+    if (action === "hook") {
+      const hostId = flagStr(flags, "host") ?? positional[2] ?? "antigravity";
+      const rawStdin = flagStr(flags, "payload") ?? readFileSync(0, "utf8");
+      const payload = rawStdin.trim() ? (JSON.parse(rawStdin) as Record<string, unknown>) : {};
+      const output = evaluateRoutingHookPayload(payload, { hostId, paths, env });
+      io.stdout(JSON.stringify(output));
+      return 0;
+    }
+    if (action === "status") {
+      const hosts = inspectHostIntegrations({
+        ...(flagStr(flags, "home-dir") ? { homeDir: resolve(flagStr(flags, "home-dir")!) } : {}),
+      });
+      io.stdout(JSON.stringify({ ok: true, hosts }, null, 2));
+      return 0;
+    }
+    if (action === "sync" || action === "enable") {
+      const targetHost = positional[2] ?? "all";
+      const synced = syncHostIntegrations(targetHost, {
+        ...(flagStr(flags, "home-dir") ? { homeDir: resolve(flagStr(flags, "home-dir")!) } : {}),
+        ...(flagStr(flags, "cli-entry") ? { cliEntry: resolve(flagStr(flags, "cli-entry")!) } : {}),
+        env,
+      });
+      io.stdout(JSON.stringify({ ok: true, ...synced }, null, 2));
+      return 0;
+    }
+    if (action === "disable" || action === "remove") {
+      const targetHost = positional[2] ?? "all";
+      const disabled = disableHostIntegrations(targetHost, {
+        ...(flagStr(flags, "home-dir") ? { homeDir: resolve(flagStr(flags, "home-dir")!) } : {}),
+        env,
+      });
+      io.stdout(JSON.stringify({ ok: true, ...disabled }, null, 2));
+      return 0;
+    }
+    throw new Error(`Unknown routing subcommand: ${action ?? "(missing)"}. Expected status, sync, disable, or hook.`);
+  }
+
+  if (group === "skill") {
+    if (action === "consolidate") {
+      const bundled = listBundledSkills().map((s) => ({ name: s.name, dir: s.dir }));
+      const consolidated = consolidateCanonicalSkills({
+        ...(flagStr(flags, "home-dir") ? { homeDir: resolve(flagStr(flags, "home-dir")!) } : {}),
+        bundledSkillDirs: bundled,
+        env,
+      });
+      io.stdout(JSON.stringify({ ok: true, ...consolidated }, null, 2));
+      return 0;
+    }
+    if (action === "install") {
+      const targetName = positional[2] ?? "all";
+      const installed = installBridgeSkill(targetName, {
+        ...(flagStr(flags, "home-dir") ? { homeDir: resolve(flagStr(flags, "home-dir")!) } : {}),
+        ...(flagStr(flags, "dir") ? { customSkillsDir: resolve(flagStr(flags, "dir")!) } : {}),
+        env,
+      });
+      io.stdout(JSON.stringify({ ok: true, ...installed }, null, 2));
+      return 0;
+    }
+    if (action === "remove" || action === "uninstall") {
+      const targetName = positional[2] ?? "all";
+      const removed = removeBridgeSkill(targetName, {
+        ...(flagStr(flags, "home-dir") ? { homeDir: resolve(flagStr(flags, "home-dir")!) } : {}),
+        ...(flagStr(flags, "dir") ? { customSkillsDir: resolve(flagStr(flags, "dir")!) } : {}),
+        env,
+      });
+      io.stdout(JSON.stringify({ ok: true, ...removed }, null, 2));
+      return 0;
+    }
+    throw new Error(`Unknown skill subcommand: ${action ?? "(missing)"}. Expected install or remove.`);
+  }
+
+  // Zero-side-effect fast path: `plexus pending` MUST NEVER auto-start an offline daemon.
+  if (group === "pending") {
+    const caller = resolveCallerFromEnv(env, flagStr(flags, "caller")).raw;
+    const explicitUrl = flagStr(flags, "url") ?? env.PLEXUS_URL;
+    const explicitToken = flagStr(flags, "token") ?? env.PLEXUS_TOKEN;
+    const conn =
+      explicitUrl && explicitToken
+        ? { url: explicitUrl.replace(/\/+$/, ""), token: explicitToken }
+        : readDaemonConnection(paths);
+    if (!conn) {
+      if (flags.json === true) {
+        io.stdout(JSON.stringify({ ok: true, caller, count: 0, lines: [], hint: "" }));
+      }
+      return 0;
+    }
+    try {
+      const maxLines = flagStr(flags, "max-lines") ?? "10";
+      const res = await fetch(
+        `${conn.url}/api/bridge/pending?caller=${encodeURIComponent(caller)}&maxLines=${encodeURIComponent(maxLines)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${conn.token}`,
+            "X-Plexus-Caller": caller,
+          },
+          signal: AbortSignal.timeout(1_500),
+        },
+      );
+      if (!res.ok) return 0;
+      const data = (await res.json()) as { count?: number; lines?: string[]; hint?: string };
+      if (flags.json === true) {
+        io.stdout(JSON.stringify(data, null, 2));
+      } else if (data.count && data.count > 0) {
+        if (data.lines?.length) io.stdout(data.lines.join("\n"));
+        if (data.hint) io.stdout(data.hint);
+      }
+      return 0;
+    } catch {
+      return 0;
+    }
+  }
+
   if (group === "plugin") {
+    if (action === "status" || (action === "install" && positional[2] && positional[2] !== "antigravity")) {
+      const result = await nativePlugins(action, positional[2] ?? "all", env, paths);
+      io.stdout(JSON.stringify(result, null, 2));
+      return result.ok ? 0 : 1;
+    }
     if (action === "install") {
       const which = positional[2] ?? "antigravity";
       if (which !== "antigravity") {
@@ -243,6 +537,9 @@ export async function runCli(
   }
 
   if (group === "daemon" && action === "stop") {
+    if (env.PLEXUS_BRIDGE_TASK_ID?.trim()) {
+      throw new Error("Bridged subagents are not permitted to stop PlexusDaemon");
+    }
     const existing = readDaemonConnection(paths);
     if (!existing) {
       io.stdout(JSON.stringify({ ok: true, stopped: false, reason: "not_running" }));
@@ -261,6 +558,32 @@ export async function runCli(
       }),
     );
     return 0;
+  }
+
+  if ((group === "session" || group === "sessions") && action === "migrate-isolated") {
+    const dryRun = flags["dry-run"] === true;
+    const harnessId = flagStr(flags, "harness") ?? "dsh";
+    const db = new PlexusDatabase({ dbPath: paths.dbPath });
+    try {
+      const rows = db
+        .prepare(
+          `SELECT DISTINCT native_session_id
+           FROM plexus_sessions
+           WHERE LOWER(harness_id) = LOWER(?) AND native_session_id IS NOT NULL AND TRIM(native_session_id) != ''`,
+        )
+        .all(harnessId) as unknown as Array<{ native_session_id: string }>;
+      const ownedIds = rows.map((r) => r.native_session_id);
+      const report = migrateLegacyDshSessions({
+        plexusOwnedSessionIds: ownedIds,
+        harnessStateDir: paths.harnessStateDir,
+        harnessId,
+        dryRun,
+      });
+      io.stdout(JSON.stringify({ ok: true, harnessId, ownedInDb: ownedIds.length, ...report }, null, 2));
+      return 0;
+    } finally {
+      db.close();
+    }
   }
 
   if (group === "daemon" && action === "start") {
@@ -288,10 +611,14 @@ export async function runCli(
     const kanban = new KanbanService(daemon);
     const workspaces = new WorkspaceManager(daemon);
     const team = new TeamworkService(daemon);
+    const groups = new GroupService(daemon, kanban);
     workflows.registerRoutes(daemon);
     kanban.registerRoutes(daemon);
     workspaces.registerRoutes(daemon);
     team.registerRoutes(daemon, { workflows, kanban });
+    groups.registerRoutes(daemon);
+    daemon.registerActiveWorkCounter(() => groups.activeTurnCount);
+    daemon.registerBeforeStop(() => groups.dispose());
     let stopping = false;
     const stopDaemon = async () => {
       if (stopping) return;
@@ -318,7 +645,283 @@ export async function runCli(
     return 0;
   }
 
-  const target = await resolveTarget(flags, paths, flags["auto-attach"] === true, io);
+  const BRIDGE_COMMANDS = new Set([
+    "spawn",
+    "send",
+    "wait",
+    "inbox",
+    "status",
+    "result",
+    "cancel",
+    "ask",
+    "reply",
+    "tell",
+    "approve",
+    "deny",
+    "models",
+    "gc",
+  ]);
+
+  if (BRIDGE_COMMANDS.has(group)) {
+    const caller = resolveCallerFromEnv(env, flagStr(flags, "caller")).raw;
+    const callerHeaders = { "X-Plexus-Caller": caller };
+
+    if (group === "gc" && env.PLEXUS_BRIDGE_TASK_ID?.trim()) {
+      throw new Error("Bridged subagents are not permitted to run gc");
+    }
+
+    // `wait` on an offline daemon has no active tasks and no unread events -> exit code 4 cleanly.
+    if (group === "wait") {
+      const explicitUrl = flagStr(flags, "url") ?? env.PLEXUS_URL;
+      const explicitToken = flagStr(flags, "token") ?? env.PLEXUS_TOKEN;
+      const conn =
+        explicitUrl && explicitToken
+          ? { url: explicitUrl.replace(/\/+$/, ""), token: explicitToken }
+          : readDaemonConnection(paths);
+      if (!conn) {
+        if (flags.json === true) {
+          io.stdout(JSON.stringify({ ok: true, status: "idle_empty", exitCode: 4, caller, count: 0, lines: [], hint: "" }));
+        }
+        return 4;
+      }
+      const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+      const taskIds = parseTaskFilterFlags(multiFlags);
+      const waited = (await apiRequest(
+        { url: conn.url, token: conn.token },
+        "POST",
+        "/api/bridge/wait",
+        {
+          caller,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(taskIds ? { taskIds } : {}),
+        },
+        callerHeaders,
+      )) as { exitCode: number; lines?: string[]; hint?: string };
+      if (flags.json === true) {
+        io.stdout(JSON.stringify(waited, null, 2));
+      } else {
+        if (waited.lines?.length) io.stdout(waited.lines.join("\n"));
+        if (waited.hint) io.stdout(waited.hint);
+      }
+      return waited.exitCode;
+    }
+
+    const bridgeAutoAttach =
+      flags["no-auto-attach"] === true ? false : flags["auto-attach"] !== false;
+    const bridgeTarget = await resolveTarget(flags, paths, bridgeAutoAttach, io, env);
+
+    switch (group) {
+      case "spawn": {
+        let harnessId = flagStr(flags, "harness");
+        let promptPositional = positional.slice(1);
+        const HARNESS_TOKEN_RE = /^[a-z0-9][a-z0-9_-]*$/;
+        if (!harnessId && positional[1] && HARNESS_TOKEN_RE.test(positional[1])) {
+          const hasExplicitFileOrPrompt = Boolean(flagStr(flags, "file") || flagStr(flags, "prompt"));
+          if (positional.length >= 3 || hasExplicitFileOrPrompt) {
+            harnessId = positional[1];
+            promptPositional = positional.slice(2);
+          }
+        }
+        const prompt = readPromptInput(promptPositional, flags);
+        if (!prompt) throw new Error("plexus spawn requires a prompt (positional, -f <file>, or -)");
+        const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          "/api/bridge/spawn",
+          {
+            ...(harnessId ? { harnessId } : {}),
+            prompt,
+            cwd: resolve(flagStr(flags, "cwd") ?? process.cwd()),
+            caller,
+            ...(flagStr(flags, "name") ? { name: flagStr(flags, "name") } : {}),
+            ...(flagStr(flags, "role") ? { role: flagStr(flags, "role") } : {}),
+            ...(flagStr(flags, "tier") ? { tier: flagStr(flags, "tier") as BridgePermissionTier } : {}),
+            ...(flagStr(flags, "model") ? { model: flagStr(flags, "model") } : {}),
+            ...(flagStr(flags, "effort") ? { effort: flagStr(flags, "effort") } : {}),
+            ...(flagStr(flags, "system") ? { systemPrompt: flagStr(flags, "system") } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "send": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus send requires <taskId|alias> [prompt] [--tier read|work|full]");
+        const prompt = readPromptInput(positional.slice(2), flags);
+        const tier = flagStr(flags, "tier") as BridgePermissionTier | undefined;
+        if (!prompt && !tier) {
+          throw new Error("plexus send requires a prompt or --tier");
+        }
+        const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/send`,
+          {
+            caller,
+            ...(prompt ? { prompt } : {}),
+            ...(tier ? { tier } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "inbox": {
+        const maxTokensRaw = flagStr(flags, "max-tokens");
+        const taskIds = parseTaskFilterFlags(multiFlags);
+        const res = (await apiRequest(
+          bridgeTarget,
+          "POST",
+          "/api/bridge/inbox",
+          {
+            caller,
+            ...(maxTokensRaw ? { maxTokens: Number(maxTokensRaw) } : {}),
+            ...(taskIds ? { taskIds } : {}),
+          },
+          callerHeaders,
+        )) as { formatted?: string };
+        if (flags.json === true) {
+          io.stdout(JSON.stringify(res, null, 2));
+        } else if (res.formatted) {
+          io.stdout(res.formatted);
+        }
+        return 0;
+      }
+      case "status": {
+        const ref = positional[1];
+        const statusFilter = flagStr(flags, "status");
+        const path = ref
+          ? `/api/bridge/tasks/${encodeURIComponent(ref)}?caller=${encodeURIComponent(caller)}`
+          : `/api/bridge/tasks?caller=${encodeURIComponent(caller)}${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ""}`;
+        const res = await apiRequest(bridgeTarget, "GET", path, undefined, callerHeaders);
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "result": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus result requires <taskId|alias>");
+        const res = (await apiRequest(
+          bridgeTarget,
+          "GET",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/result?caller=${encodeURIComponent(caller)}`,
+          undefined,
+          callerHeaders,
+        )) as { result?: string };
+        if (flags.json === true) {
+          io.stdout(JSON.stringify(res, null, 2));
+        } else {
+          io.stdout(res.result ?? "");
+        }
+        return 0;
+      }
+      case "cancel": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus cancel requires <taskId|alias>");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/cancel`,
+          { caller },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "ask": {
+        const question = readPromptInput(positional.slice(1), flags);
+        if (!question) throw new Error("plexus ask requires a question");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          "/api/bridge/ask",
+          {
+            caller,
+            question,
+            ...(flagStr(flags, "context") ? { context: flagStr(flags, "context") } : {}),
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "reply": {
+        const qid = positional[1];
+        if (!qid) throw new Error("plexus reply requires <qid> <answer>");
+        const answer = readPromptInput(positional.slice(2), flags);
+        if (!answer) throw new Error("plexus reply requires an answer");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/questions/${encodeURIComponent(qid)}/reply`,
+          { caller, answer },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "tell": {
+        const targetTask = positional[1];
+        if (!targetTask) throw new Error("plexus tell requires <targetTask|alias> <message>");
+        const message = readPromptInput(positional.slice(2), flags);
+        if (!message) throw new Error("plexus tell requires a message");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          "/api/bridge/tell",
+          { caller, targetTask, message },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "approve":
+      case "deny": {
+        const reqId = positional[1];
+        if (!reqId) throw new Error(`plexus ${group} requires <reqId>`);
+        const reason = flagStr(flags, "reason") ?? (positional.slice(2).join(" ").trim() || undefined);
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/approvals/${encodeURIComponent(reqId)}/${group}`,
+          { caller, ...(reason ? { reason } : {}) },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "models": {
+        const refresh = flags.refresh === true ? "1" : "0";
+        const res = await apiRequest(
+          bridgeTarget,
+          "GET",
+          `/api/models/catalog?refresh=${refresh}`,
+          undefined,
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "gc": {
+        const olderThanMs = parseDurationMs(flagStr(flags, "older-than"));
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          "/api/bridge/gc",
+          { caller, ...(olderThanMs !== undefined ? { olderThanMs } : {}) },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+    }
+  }
+
+  const target = await resolveTarget(flags, paths, flags["auto-attach"] === true, io, env);
 
   let result: unknown;
   if (group === "daemon" && action === "status") {
@@ -504,6 +1107,217 @@ export async function runCli(
         break;
       default:
         throw new Error(`Unknown kanban subcommand: ${action}`);
+    }
+  } else if (group === "group") {
+    switch (action) {
+      case "discover": {
+        const qs = new URLSearchParams();
+        if (flagStr(flags, "harness")) qs.set("harnessId", flagStr(flags, "harness")!);
+        if (flagStr(flags, "query") ?? flagStr(flags, "q")) {
+          qs.set("q", (flagStr(flags, "query") ?? flagStr(flags, "q"))!);
+        }
+        if (flagStr(flags, "limit")) qs.set("limit", flagStr(flags, "limit")!);
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        result = await apiRequest(target, "GET", `/api/groups/native-sessions${suffix}`);
+        break;
+      }
+      case "list":
+        result = await apiRequest(target, "GET", "/api/groups");
+        break;
+      case "create":
+        result = await apiRequest(target, "POST", "/api/groups", {
+          name: flagStr(flags, "name") ?? positional[2] ?? "新群聊",
+          cwd: resolve(flagStr(flags, "cwd") ?? process.cwd()),
+          ...(flagStr(flags, "board") ? { boardId: flagStr(flags, "board") } : {}),
+          ...(flagStr(flags, "members") ? { members: flagJson(flags, "members") } : {}),
+        });
+        break;
+      case "get": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group get requires <groupId>");
+        const qs = new URLSearchParams();
+        if (flagStr(flags, "after-seq")) qs.set("afterSeq", flagStr(flags, "after-seq")!);
+        if (flagStr(flags, "channel")) qs.set("channel", flagStr(flags, "channel")!);
+        if (flagStr(flags, "limit")) qs.set("limit", flagStr(flags, "limit")!);
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        result = await apiRequest(target, "GET", `/api/groups/${encodeURIComponent(groupId)}${suffix}`);
+        break;
+      }
+      case "rename": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        const name = flagStr(flags, "name") ?? positional[3];
+        if (!groupId || !name) throw new Error("group rename requires <groupId> <name>");
+        result = await apiRequest(target, "PATCH", `/api/groups/${encodeURIComponent(groupId)}`, { name });
+        break;
+      }
+      case "delete": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group delete requires <groupId>");
+        result = await apiRequest(target, "DELETE", `/api/groups/${encodeURIComponent(groupId)}`);
+        break;
+      }
+      case "add": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        const harnessId = flagStr(flags, "harness") ?? positional[3];
+        const nativeSessionId = flagStr(flags, "session") ?? positional[4];
+        if (!groupId || !harnessId || !nativeSessionId) {
+          throw new Error("group add requires <groupId> --harness <harnessId> --session <nativeSessionId>");
+        }
+        result = await apiRequest(
+          target,
+          "POST",
+          `/api/groups/${encodeURIComponent(groupId)}/members`,
+          {
+            harnessId,
+            nativeSessionId,
+            ...(flagStr(flags, "alias") ? { alias: flagStr(flags, "alias") } : {}),
+            ...(flagStr(flags, "title") ? { title: flagStr(flags, "title") } : {}),
+            ...(flagStr(flags, "cwd") ? { cwd: resolve(flagStr(flags, "cwd")!) } : {}),
+            ...(flagStr(flags, "role") ? { role: flagStr(flags, "role") } : {}),
+            ...(flagStr(flags, "project-id") ? { projectId: flagStr(flags, "project-id") } : {}),
+          },
+        );
+        break;
+      }
+      case "rename-member": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        const oldAlias = flagStr(flags, "alias") ?? positional[3];
+        const newAlias = flagStr(flags, "new-alias") ?? positional[4];
+        const role = flagStr(flags, "role");
+        if (!groupId || !oldAlias || !newAlias) {
+          throw new Error("group rename-member requires <groupId> <oldAlias> <newAlias>");
+        }
+        result = await apiRequest(
+          target,
+          "PATCH",
+          `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(oldAlias)}`,
+          {
+            alias: newAlias,
+            ...(role !== undefined ? { role } : {}),
+          },
+        );
+        break;
+      }
+      case "remove": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        const alias = flagStr(flags, "alias") ?? positional[3];
+        if (!groupId || !alias) throw new Error("group remove requires <groupId> <alias>");
+        result = await apiRequest(
+          target,
+          "DELETE",
+          `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(alias)}`,
+        );
+        break;
+      }
+      case "post": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group post requires <groupId> <message>");
+        const body = readPromptInput(positional.slice(3), flags);
+        if (!body) throw new Error("group post requires a message body");
+        const fromAlias = flagStr(flags, "from");
+        result = await apiRequest(
+          target,
+          "POST",
+          `/api/groups/${encodeURIComponent(groupId)}/messages`,
+          {
+            channel: flagStr(flags, "channel") ?? "main",
+            fromKind: flagStr(flags, "from-kind") ?? (fromAlias ? "member" : "user"),
+            ...(fromAlias ? { fromAlias } : {}),
+            body,
+          },
+        );
+        break;
+      }
+      case "read": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group read requires <groupId>");
+        const qs = new URLSearchParams();
+        if (flagStr(flags, "after-seq")) qs.set("afterSeq", flagStr(flags, "after-seq")!);
+        if (flagStr(flags, "channel")) qs.set("channel", flagStr(flags, "channel")!);
+        if (flagStr(flags, "limit")) qs.set("limit", flagStr(flags, "limit")!);
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        result = await apiRequest(
+          target,
+          "GET",
+          `/api/groups/${encodeURIComponent(groupId)}/messages${suffix}`,
+        );
+        break;
+      }
+      case "wait": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group wait requires <groupId>");
+        const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        result = await apiRequest(
+          target,
+          "POST",
+          `/api/groups/${encodeURIComponent(groupId)}/wait`,
+          {
+            ...(flagStr(flags, "alias") ? { alias: flagStr(flags, "alias") } : {}),
+            ...(flagStr(flags, "channel") ? { channel: flagStr(flags, "channel") } : {}),
+            ...(flagStr(flags, "since-seq") ? { sinceSeq: Number(flagStr(flags, "since-seq")) } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+        );
+        break;
+      }
+      case "pause": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group pause requires <groupId>");
+        result = await apiRequest(target, "POST", `/api/groups/${encodeURIComponent(groupId)}/pause`, {});
+        break;
+      }
+      case "resume": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group resume requires <groupId>");
+        result = await apiRequest(target, "POST", `/api/groups/${encodeURIComponent(groupId)}/resume`, {});
+        break;
+      }
+      case "channel": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        const op = flagStr(flags, "op") ?? positional[3] ?? "create";
+        const channel = flagStr(flags, "channel") ?? positional[4];
+        if (!groupId || !channel) throw new Error("group channel requires <groupId> <op> <channel>");
+        result = await apiRequest(
+          target,
+          "POST",
+          `/api/groups/${encodeURIComponent(groupId)}/channels`,
+          {
+            op,
+            channel,
+            ...(flagStr(flags, "topic") ? { topic: flagStr(flags, "topic") } : {}),
+            ...(flagStr(flags, "alias") ? { alias: flagStr(flags, "alias") } : {}),
+          },
+        );
+        break;
+      }
+      case "dispatch-card": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        const cardId = flagStr(flags, "card") ?? positional[3];
+        const memberAlias = flagStr(flags, "member") ?? flagStr(flags, "alias") ?? positional[4];
+        if (!groupId || !cardId || !memberAlias) {
+          throw new Error("group dispatch-card requires <groupId> <cardId> <memberAlias>");
+        }
+        result = await apiRequest(
+          target,
+          "POST",
+          `/api/groups/${encodeURIComponent(groupId)}/dispatch-card`,
+          { cardId, memberAlias, ...(flagStr(flags, "note") ? { note: flagStr(flags, "note") } : {}) },
+        );
+        break;
+      }
+      case "reset-guard": {
+        const groupId = flagStr(flags, "group") ?? positional[2];
+        if (!groupId) throw new Error("group reset-guard requires <groupId>");
+        result = await apiRequest(
+          target,
+          "POST",
+          `/api/groups/${encodeURIComponent(groupId)}/loop-guard/reset`,
+          {},
+        );
+        break;
+      }
+      default:
+        throw new Error(`Unknown group subcommand: ${action}`);
     }
   } else if (group === "team") {
     switch (action) {

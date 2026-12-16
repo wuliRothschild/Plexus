@@ -18,7 +18,7 @@ afterEach(async () => {
 });
 
 describe("@plexus/mcp thin MCP server contract", () => {
-  it("stays strictly <= 300 lines with exact 7 tools, SEP-1865 UI resources, and forwards cleanly to Daemon", async () => {
+  it("stays strictly <= 300 lines with exact 9 tools, SEP-1865 UI resources, and forwards cleanly to Daemon", async () => {
     const srcPath = join(dirname(fileURLToPath(import.meta.url)), "../src/index.ts");
     const lines = readFileSync(srcPath, "utf8").split(/\r?\n/);
     expect(lines.length).toBeLessThanOrEqual(300);
@@ -55,6 +55,8 @@ describe("@plexus/mcp thin MCP server contract", () => {
     const names = listedTools.tools.map((t) => t.name).sort();
     expect(names).toEqual([
       "plexus_artifact",
+      "plexus_bridge",
+      "plexus_group",
       "plexus_kanban",
       "plexus_message",
       "plexus_providers",
@@ -67,6 +69,9 @@ describe("@plexus/mcp thin MCP server contract", () => {
     expect((wfTool._meta as { ui?: { resourceUri?: string } })?.ui?.resourceUri).toBe(
       "ui://plexus/workflow-card",
     );
+    const bridgeTool = listedTools.tools.find((t) => t.name === "plexus_bridge")!;
+    expect(bridgeTool.description).toContain("native mode");
+    expect(bridgeTool.description).not.toMatch(/^Default subagent delegation tool/i);
 
     const listedResources = await client.listResources();
     expect(listedResources.resources.map((r) => r.uri).sort()).toEqual([
@@ -210,5 +215,107 @@ describe("@plexus/mcp thin MCP server contract", () => {
       holeSiteId: "hole#abc",
       title: "选择方案",
     });
+
+    const bridgeSpawn = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "spawn",
+        harnessId: "codex",
+        name: "reviewer",
+        tier: "read",
+        prompt: "Audit diff",
+        caller: "claude:sess-9",
+      },
+    });
+    expect(bridgeSpawn.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/spawn");
+    const spawnPayload = JSON.parse(seenRequests.at(-1)!.body) as Record<string, unknown>;
+    expect(spawnPayload).toMatchObject({
+      harnessId: "codex",
+      name: "reviewer",
+      tier: "read",
+      prompt: "Audit diff",
+      caller: "claude:sess-9",
+    });
+    expect(spawnPayload.cwd).toBeUndefined();
+
+    const bridgeWait = await client.callTool({
+      name: "plexus_bridge",
+      arguments: { action: "wait", caller: "claude:sess-9", timeoutMs: 500 },
+    });
+    expect(bridgeWait.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/wait");
+
+    const bridgeInbox = await client.callTool({
+      name: "plexus_bridge",
+      arguments: { action: "inbox", caller: "claude:sess-9", maxTokens: 4096 },
+    });
+    expect(bridgeInbox.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/inbox");
+
+    const groupDisc = await client.callTool({
+      name: "plexus_group",
+      arguments: { action: "discover_native", harnessId: "codex" },
+    });
+    expect(groupDisc.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/groups/native-sessions?harnessId=codex");
+
+    const groupCreate = await client.callTool({
+      name: "plexus_group",
+      arguments: {
+        action: "create",
+        name: "Multi-Runtime Room",
+        cwd: ".",
+        members: [{ harnessId: "codex", nativeSessionId: "thread-1", alias: "codex-1" }],
+      },
+    });
+    expect(groupCreate.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/groups");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      name: "Multi-Runtime Room",
+      members: [{ harnessId: "codex", nativeSessionId: "thread-1", alias: "codex-1" }],
+    });
+
+    const groupRenameMember = await client.callTool({
+      name: "plexus_group",
+      arguments: {
+        action: "rename_member",
+        groupId: "grp_1",
+        alias: "codex-1",
+        newAlias: "architect",
+        role: "Lead",
+      },
+    });
+    expect(groupRenameMember.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.method).toBe("PATCH");
+    expect(seenRequests.at(-1)!.url).toBe("/api/groups/grp_1/members/codex-1");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toEqual({
+      alias: "architect",
+      role: "Lead",
+    });
+
+    const groupRemoveMember = await client.callTool({
+      name: "plexus_group",
+      arguments: {
+        action: "remove_member",
+        groupId: "grp_1",
+        alias: "architect",
+      },
+    });
+    expect(groupRemoveMember.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.method).toBe("DELETE");
+    expect(seenRequests.at(-1)!.url).toBe("/api/groups/grp_1/members/architect");
+
+    const groupDispatch = await client.callTool({
+      name: "plexus_group",
+      arguments: {
+        action: "dispatch_card",
+        groupId: "grp_1",
+        cardId: "card_1",
+        memberAlias: "codex-1",
+      },
+    });
+    expect(groupDispatch.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/groups/grp_1/dispatch-card");
   });
 });

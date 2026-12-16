@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  SubagentRoutingPolicySchema,
+  defaultSubagentRoutingPolicy,
+} from "./bridge.js";
 import { truncateUtf8Bytes } from "./kernel.js";
 
 export const DEFAULT_HANDOFF_BUDGET_RATIO = 0.25;
@@ -33,6 +37,7 @@ export const PersistedAppSettingsSchema = z
       mode: "ratio",
       ratio: DEFAULT_HANDOFF_BUDGET_RATIO,
     }),
+    subagentRouting: SubagentRoutingPolicySchema.default(defaultSubagentRoutingPolicy()),
   })
   .strict();
 export type PersistedAppSettings = z.infer<typeof PersistedAppSettingsSchema>;
@@ -43,6 +48,7 @@ export function defaultPersistedAppSettings(): PersistedAppSettings {
       mode: "ratio",
       ratio: DEFAULT_HANDOFF_BUDGET_RATIO,
     },
+    subagentRouting: defaultSubagentRoutingPolicy(),
   };
 }
 

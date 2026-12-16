@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolvePlexusPaths } from "../src/config/paths.js";
 import { PlexusDaemon } from "../src/daemon/index.js";
+import { resolveOwningAdapterAndTarget } from "../src/modes/workflow/driver.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -160,5 +161,158 @@ describe("Embedded ModelGateway routing, translation & secret isolation", () => 
     expect(oaiViaAnthJson.usage.prompt_tokens).toBe(10);
     expect(oaiViaAnthJson.usage.completion_tokens).toBe(4);
     expect(upstream.seen[2]?.headers["x-api-key"]).toBe("sk-real-secret-anth-8888");
+  });
+
+  it("propagates per-model contextWindow, maxOutputTokens, modalities, ordered reasoningLevels, and reasoningParamMapping end-to-end", async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), "plexus-gw-modelcfg-"));
+    cleanups.push(() => rmSync(homeDir, { recursive: true, force: true }));
+
+    const upstream = await startMockUpstream();
+    const daemon = new PlexusDaemon({
+      paths: resolvePlexusPaths({ plexusHome: homeDir }),
+      port: 0,
+      enableLock: false,
+    });
+    cleanups.push(() => daemon.stop());
+
+    daemon.providers.upsert({
+      id: "custom-anth",
+      displayName: "Custom Anthropic",
+      protocol: "anthropic",
+      baseUrl: upstream.baseUrl,
+      apiKey: "sk-modelcfg-secret",
+      defaultModel: "m-custom",
+      vision: false,
+      models: [
+        {
+          id: "m-custom",
+          enabled: true,
+          contextWindow: 1_048_576,
+          maxOutputTokens: 131_072,
+          vision: true,
+          inputModalities: ["text", "image", "video", "pdf"],
+          capabilities: {
+            structuredOutput: true,
+            nativeWebSearch: true,
+            midConversationSystem: false,
+          },
+          reasoningLevels: ["low", "high", "max", "deep"],
+          reasoningParamMapping: {
+            output_config: {
+              effort: "{{reasoningLevel}}",
+            },
+          },
+        },
+      ],
+    });
+    daemon.harnesses.upsert({
+      id: "ext-runner",
+      displayName: "Ext Runner",
+      transport: "acp-stdio",
+      command: "echo",
+      args: [],
+      modelInjection: { mode: "anthropic-env" },
+      permissionPolicy: "auto-edit",
+      advertiseFsWrite: false,
+      injectPlexusMcp: true,
+      enabled: true,
+      defaultForExternalModels: true,
+    });
+    await daemon.syncConfiguredHarnesses();
+
+    const conn = await daemon.start();
+
+    // 1. Catalog preserves exact user reasoningLevels order and per-model metadata
+    const catalog = await daemon.modelCatalog.getCatalog({ refresh: true });
+    const runnerEntry = catalog.runtimes.find((r) => r.harnessId === "ext-runner");
+    const catModel = runnerEntry?.models.find((m) => m.modelId === "m-custom");
+    expect(catModel?.reasoningLevels).toEqual(["low", "high", "max", "deep"]);
+    expect(catModel?.contextWindow).toBe(1_048_576);
+    expect(catModel?.maxOutputTokens).toBe(131_072);
+    expect(catModel?.inputModalities).toEqual(["text", "image", "video", "pdf"]);
+    expect(catModel?.capabilities).toEqual({
+      structuredOutput: true,
+      nativeWebSearch: true,
+      midConversationSystem: false,
+    });
+
+    // 2. Workflow target resolution inherits per-model contextWindow/maxOutputTokens/modalities/custom effort
+    const fakeAdapter = {
+      capabilities: async () => ({
+        harnessId: "ext-runner",
+        displayName: "Ext Runner",
+        tiers: ["L1"] as const,
+        nativeRuntimeAvailable: true,
+        nativeUiPushAvailable: false,
+        supportsNativeDeepLink: false,
+        ownedModelPrefixes: ["custom-anth"],
+      }),
+      runtime: {
+        harnessId: "ext-runner",
+        tier: "L1" as const,
+        isAvailable: async () => true,
+        ownsModel: () => true,
+        spawnSession: async () => {
+          throw new Error("unused");
+        },
+        sendTurn: async () => ({ status: "completed" as const, text: "" }),
+        cancelSession: async () => {},
+        getSessionStatus: async () => undefined,
+      },
+    };
+    const resolved = await resolveOwningAdapterAndTarget({
+      candidateModel: "ext-runner:custom-anth/m-custom$deep",
+      adapters: [fakeAdapter],
+      providers: daemon.providers,
+    });
+    expect(resolved.target.contextWindow).toBe(1_048_576);
+    expect(resolved.target.maxOutputTokens).toBe(131_072);
+    expect(resolved.target.vision).toBe(true);
+    expect(resolved.target.inputModalities).toEqual(["text", "image", "video", "pdf"]);
+    expect(resolved.target.thinking).toEqual({ mode: "effort", effort: "deep" });
+
+    // 3. Gateway /v1/models advertises metadata and /v1/messages injects max_tokens + reasoningParamMapping
+    const tok = daemon.gateway.issueSessionToken({
+      sessionId: "s-custom",
+      providerId: "custom-anth",
+      modelId: "m-custom",
+      reasoningEffort: "deep",
+    });
+
+    const modelsRes = await fetch(`${conn.url}/gateway/custom-anth/v1/models`, {
+      headers: { "x-api-key": tok },
+    });
+    expect(modelsRes.status).toBe(200);
+    const modelsJson = (await modelsRes.json()) as {
+      data: Array<{
+        id: string;
+        context_window?: number;
+        max_output_tokens?: number;
+        input_modalities?: string[];
+        reasoning_levels?: string[];
+      }>;
+    };
+    expect(modelsJson.data[0]).toMatchObject({
+      id: "m-custom",
+      context_window: 1_048_576,
+      max_output_tokens: 131_072,
+      input_modalities: ["text", "image", "video", "pdf"],
+      reasoning_levels: ["low", "high", "max", "deep"],
+    });
+
+    const msgRes = await fetch(`${conn.url}/gateway/custom-anth/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-api-key": tok },
+      body: JSON.stringify({
+        model: "default",
+        messages: [{ role: "user", content: "reason deeply" }],
+      }),
+    });
+    expect(msgRes.status).toBe(200);
+    expect(upstream.seen[0]?.body).toMatchObject({
+      model: "m-custom",
+      max_tokens: 131_072,
+      output_config: { effort: "deep" },
+    });
   });
 });

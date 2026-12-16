@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { KanbanBoard, SessionRecord, TeamRun } from "@plexus/protocol";
+import type { GroupRoom, KanbanBoard, SessionRecord, TeamRun } from "@plexus/protocol";
 import type { WorkflowRunState } from "@plexus/workflow-engine/projections";
 import {
   ChevronDown,
@@ -41,6 +41,7 @@ export type WorkbenchTabId =
   | "workflow"
   | "inbox"
   | "kanban"
+  | "groups"
   | "teamwork"
   | "sessions"
   | "providers"
@@ -52,6 +53,7 @@ export interface WorkbenchSidebarProps {
   navItems: Array<{ id: WorkbenchTabId; label: string; icon: React.ReactNode }>;
   selectedRunId?: string;
   selectedBoardId?: string;
+  selectedGroupId?: string;
   selectedTeamId?: string;
   selectedSessionId?: string;
   selectedProjectCwd: string | null;
@@ -60,14 +62,21 @@ export interface WorkbenchSidebarProps {
   workflowRuns: WorkflowRunState[];
   workflowMeta: Record<string, WorkflowMetaItem>;
   kanbanBoards: KanbanBoard[];
+  groups?: GroupRoom[];
   teamRuns: TeamRun[];
   sessions: SessionRecord[];
   busyRunActions: Record<string, "pause" | "resume">;
   confirmDeleteSidebarRunId?: string;
   onNavigateTab: (tab: WorkbenchTabId) => void;
   onNewWorkflow: () => void;
+  onNewGroup?: () => void;
   onSelectRun: (runId: string) => void;
   onSelectBoard: (boardId: string) => void;
+  onSelectGroup?: (groupId: string) => void;
+  onRenameGroup?: (groupId: string, name: string) => void;
+  onPauseGroup?: (groupId: string) => void;
+  onResumeGroup?: (groupId: string) => void;
+  onDeleteGroup?: (groupId: string) => void;
   onSelectTeam: (teamId: string) => void;
   onSelectSession: (sessionId: string) => void;
   onSelectProjectCwd: (cwd: string | null) => void;
@@ -133,6 +142,7 @@ export function WorkbenchSidebar({
   navItems,
   selectedRunId,
   selectedBoardId,
+  selectedGroupId,
   selectedTeamId,
   selectedSessionId,
   selectedProjectCwd,
@@ -141,14 +151,21 @@ export function WorkbenchSidebar({
   workflowRuns,
   workflowMeta,
   kanbanBoards,
+  groups = [],
   teamRuns,
   sessions,
   busyRunActions,
   confirmDeleteSidebarRunId,
   onNavigateTab,
   onNewWorkflow,
+  onNewGroup,
   onSelectRun,
   onSelectBoard,
+  onSelectGroup,
+  onRenameGroup,
+  onPauseGroup,
+  onResumeGroup,
+  onDeleteGroup,
   onSelectTeam,
   onSelectSession,
   onSelectProjectCwd,
@@ -172,6 +189,13 @@ export function WorkbenchSidebar({
   const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [contextMenu, setContextMenu] = useState<{ runId: string; x: number; y: number } | null>(null);
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [groupRenameDraft, setGroupRenameDraft] = useState("");
+  const [groupContextMenu, setGroupContextMenu] = useState<{
+    groupId: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const { preview, schedulePreview, hidePreview } = useDelayedHoverPreview();
 
   const getBoardId = useCallback((b: KanbanBoard) => b.id, []);
@@ -180,6 +204,15 @@ export function WorkbenchSidebar({
     scope: "sidebar-kanban-boards",
     ids: useMemo(() => orderedBoards.map((b) => b.id), [orderedBoards]),
     onReorder: (nextIds) => setBoardOrder(nextIds),
+  });
+
+  const getGroupId = useCallback((g: GroupRoom) => g.id, []);
+  const [orderedGroups, setGroupOrder] = usePersistedOrder("plexus-groups", groups, getGroupId);
+  const groupSortable = useSortableList({
+    scope: "sidebar-plexus-groups",
+    ids: useMemo(() => orderedGroups.map((g) => g.id), [orderedGroups]),
+    disabled: renamingGroupId !== null,
+    onReorder: (nextIds) => setGroupOrder(nextIds),
   });
 
   const getTeamId = useCallback((t: TeamRun) => t.id, []);
@@ -270,6 +303,7 @@ export function WorkbenchSidebar({
           let countBadge: number | undefined;
           if (item.id === "workflow" && activeWorkflowCount > 0) countBadge = activeWorkflowCount;
           if (item.id === "inbox" && inboxPendingCount > 0) countBadge = inboxPendingCount;
+          if (item.id === "groups" && groups.length > 0) countBadge = groups.length;
           if (item.id === "sessions" && sessions.length > 0) countBadge = sessions.length;
 
           return (
@@ -650,6 +684,135 @@ export function WorkbenchSidebar({
             ))}
           </div>
         </div>
+      ) : activeTab === "groups" ? (
+        <div className="plexus-agy-sidebar-section" data-testid="sidebar-groups-context">
+          <div className="plexus-agy-sidebar-section-head">
+            <span>{msg.group.title}</span>
+            <div className="plexus-row-gap" style={{ gap: 4 }}>
+              <span className="plexus-badge">{orderedGroups.length}</span>
+              {onNewGroup ? (
+                <button
+                  type="button"
+                  className="plexus-btn-xs"
+                  title={msg.group.newGroupBtn}
+                  data-testid="sidebar-new-group"
+                  onClick={onNewGroup}
+                >
+                  <Plus size={11} />
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <div className="plexus-agy-sidebar-list" onScroll={hidePreview}>
+            {orderedGroups.length === 0 ? (
+              <div className="plexus-mono-muted" style={{ padding: "10px 8px", fontSize: 11.5 }}>
+                {msg.group.emptyTitle}
+              </div>
+            ) : (
+              orderedGroups.map((grp) => {
+                const workingCount = grp.members.filter((m) => m.state === "working").length;
+                const isRenaming = renamingGroupId === grp.id;
+                const grpItemProps = groupSortable.getItemProps(grp.id);
+                return (
+                  <div
+                    key={grp.id}
+                    role="button"
+                    tabIndex={0}
+                    className="plexus-run-item plexus-sortable-item"
+                    aria-current={selectedGroupId === grp.id ? "true" : undefined}
+                    {...grpItemProps}
+                    onClick={() => {
+                      if (!isRenaming) onSelectGroup?.(grp.id);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      hidePreview();
+                      setGroupContextMenu({ groupId: grp.id, x: e.clientX, y: e.clientY });
+                    }}
+                    onKeyDown={(e) => {
+                      grpItemProps.onKeyDown(e);
+                      if (e.defaultPrevented) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        const t = e.target as HTMLElement;
+                        if (t.tagName === "INPUT" || t.tagName === "BUTTON") return;
+                        e.preventDefault();
+                        onSelectGroup?.(grp.id);
+                      }
+                    }}
+                    onMouseEnter={(e) => {
+                      if (isRenaming) return;
+                      const el = e.currentTarget;
+                      schedulePreview(el, () => ({
+                        title: grp.name,
+                        badge: grp.paused
+                          ? msg.group.pausedBadge
+                          : workingCount > 0
+                            ? `${workingCount} ${msg.group.memberStates.working}`
+                            : `${grp.members.length} ${msg.group.membersUnit}`,
+                        badgeStatus: grp.paused ? "stopped" : workingCount > 0 ? "running" : "completed",
+                        subtitle: grp.cwd,
+                        rows: [
+                          {
+                            label: msg.group.dockMembersTab,
+                            value: grp.members.map((m) => `@${m.alias}`).join(", ") || "—",
+                          },
+                          {
+                            label: msg.group.channelsTitle,
+                            value: grp.channels.map((c) => `#${c.name}`).join(" "),
+                          },
+                        ],
+                        footer: msg.app.contextMenuHint,
+                      }));
+                    }}
+                    onMouseLeave={hidePreview}
+                  >
+                    <div className="plexus-row-between" style={{ gap: 6, minWidth: 0 }}>
+                      <span className="plexus-row-nowrap" style={{ flex: 1 }}>
+                        <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                        <span
+                          className="plexus-status-dot"
+                          data-status={grp.paused ? "stopped" : workingCount > 0 ? "running" : "completed"}
+                          data-running={!grp.paused && workingCount > 0 ? "true" : "false"}
+                          aria-hidden="true"
+                        />
+                        {isRenaming ? (
+                          <InlineRenameInput
+                            value={groupRenameDraft}
+                            placeholder={msg.app.renamePlaceholder}
+                            ariaLabel={msg.group.renameAction}
+                            onChange={setGroupRenameDraft}
+                            onCommit={() => {
+                              const trimmed = groupRenameDraft.trim();
+                              setRenamingGroupId(null);
+                              if (trimmed && trimmed !== grp.name) {
+                                onRenameGroup?.(grp.id, trimmed);
+                              }
+                            }}
+                            onCancel={() => setRenamingGroupId(null)}
+                          />
+                        ) : (
+                          <span
+                            className="plexus-row-title-ellipsis"
+                            style={{ fontSize: 12.5, fontWeight: 500 }}
+                          >
+                            {grp.name}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <span
+                      className="plexus-mono-muted plexus-row-title-ellipsis"
+                      style={{ fontSize: 10.5, paddingLeft: 16 }}
+                    >
+                      {grp.members.length} {msg.group.membersUnit} · {grp.channels.length} #
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
       ) : activeTab === "teamwork" ? (
         <div className="plexus-agy-sidebar-section" data-testid="sidebar-teamwork-context">
           <div className="plexus-agy-sidebar-section-head">
@@ -748,6 +911,46 @@ export function WorkbenchSidebar({
               onCopyId: onCopyRunId ? () => onCopyRunId(target.runId) : undefined,
               onRequestDelete: () => onRequestDeleteRun(target.runId),
             })}
+          />
+        );
+      })() : null}
+      {groupContextMenu ? (() => {
+        const target = groups.find((g) => g.id === groupContextMenu.groupId);
+        if (!target) return null;
+        return (
+          <ContextMenu
+            open
+            x={groupContextMenu.x}
+            y={groupContextMenu.y}
+            ariaLabel={target.name}
+            onClose={() => setGroupContextMenu(null)}
+            items={[
+              {
+                id: "rename",
+                label: msg.group.renameAction,
+                onSelect: () => {
+                  setRenamingGroupId(target.id);
+                  setGroupRenameDraft(target.name);
+                },
+              },
+              target.paused
+                ? {
+                    id: "resume",
+                    label: msg.group.resumeBtn,
+                    onSelect: () => onResumeGroup?.(target.id),
+                  }
+                : {
+                    id: "pause",
+                    label: msg.group.pauseBtn,
+                    onSelect: () => onPauseGroup?.(target.id),
+                  },
+              {
+                id: "delete",
+                label: msg.group.deleteAction,
+                danger: true,
+                onSelect: () => onDeleteGroup?.(target.id),
+              },
+            ]}
           />
         );
       })() : null}

@@ -15,6 +15,7 @@ import {
   type HandoffPolicy,
   type InteractionStatus,
   type PermissionPolicy,
+  type SubagentRoutingPolicy,
   ProviderProfileSchema,
   type HarnessAdapter,
   type HarnessId,
@@ -27,6 +28,11 @@ import { PLEXUS_CORE_VERSION } from "../version.js";
 import { MessageBroker } from "../bus/message-broker.js";
 import { HarnessRegistryStore } from "../config/harnesses.js";
 import { detectHostPermissionPolicy } from "../config/host-permissions.js";
+import {
+  disableHostIntegrations,
+  inspectHostIntegrations,
+  syncHostIntegrations,
+} from "../config/host-integrations.js";
 import { scanHostMcpConfigs } from "../config/mcp-importer.js";
 import { resolvePlexusPaths, type PlexusPaths } from "../config/paths.js";
 import { ProviderRegistryStore } from "../config/providers.js";
@@ -49,6 +55,8 @@ import { acquireDaemonLock, ensureDaemonToken } from "./lock.js";
 import { registerSessionRoutes } from "./session-routes.js";
 import { SessionRegistryStore } from "./session-store.js";
 import { SessionTranscriptStore } from "./session-transcript-store.js";
+import { BridgeService } from "../modes/bridge/bridge-service.js";
+import { registerBridgeRoutes } from "../modes/bridge/bridge-routes.js";
 
 export interface DaemonRouteContext {
   req: IncomingMessage;
@@ -101,7 +109,7 @@ function parseBearerFromRequest(req: IncomingMessage, url: URL): string | undefi
   return queryToken?.trim() || undefined;
 }
 
-function readJsonBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<unknown> {
+function readJsonBody(req: IncomingMessage, maxBytes = 24 * 1024 * 1024): Promise<unknown> {
   return new Promise((resolveBody, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -189,6 +197,7 @@ export class PlexusDaemon {
   readonly lanes: SessionLaneRegistry;
   readonly pools: ResourcePoolRegistry;
   readonly transports: TransportRegistry;
+  readonly bridge: BridgeService;
 
   private readonly requestedPort: number;
   private readonly enableLock: boolean;
@@ -264,6 +273,7 @@ export class PlexusDaemon {
       turnRollback: this.turnRollback,
       interactions: this.interactions,
       bus: this.bus,
+      harnessStateDir: this.paths.harnessStateDir,
     });
     this.modelCatalog = new RuntimeModelCatalogService({
       harnesses: this.harnesses,
@@ -302,6 +312,8 @@ export class PlexusDaemon {
       }
     });
     registerSessionRoutes(this);
+    this.bridge = new BridgeService(this);
+    registerBridgeRoutes(this, this.bridge);
   }
 
   /** Drains pending outbox entries (wakeups and checkpoints) serially by lane key. */
@@ -371,6 +383,7 @@ export class PlexusDaemon {
         hostPull: this.hostPull,
         getGatewayBaseUrl: () => (this.boundPort > 0 ? this.url : undefined),
         dataDir: this.paths.homeDir,
+        harnessStateDir: this.paths.harnessStateDir,
         onBeforeFileWrite: (sessionId, absPath) => {
           this.turnRollback.recordBeforeWrite(sessionId, absPath);
         },
@@ -403,7 +416,11 @@ export class PlexusDaemon {
           };
         },
         onPermissionRequest: async (req, signal) => {
-          const rec = this.sessions.get(req.sessionId);
+          const meta = this.sessions.getWithMetadata(req.sessionId);
+          if (meta?.mode === "bridge" && typeof meta.metadata.bridgeTaskId === "string") {
+            return this.bridge.routePermissionRequest(meta.metadata.bridgeTaskId, req, signal);
+          }
+          const rec = meta?.session ?? this.sessions.get(req.sessionId);
           const resolvedParent = req.parentSessionId ?? rec?.parentSessionId;
           const scope = resolvedParent ? `session:${resolvedParent}` : `session:${req.sessionId}`;
           const raised = this.interactions.raise({
@@ -486,9 +503,25 @@ export class PlexusDaemon {
     return entries[0]?.conversationId;
   }
 
-  getInheritedHostPermissionPolicy(): PermissionPolicy | undefined {
+  getLatestHostWorkspaceCwd(hostHint?: string): string | undefined {
+    const entries = this.listHostContexts().filter((e) => Boolean(e.cwd?.trim()));
+    if (entries.length === 0) return undefined;
+    const normalizedHint = hostHint?.trim().toLowerCase();
+    if (normalizedHint) {
+      const alias = normalizedHint === "agy" ? "antigravity" : normalizedHint === "kimi" ? "kimi-code" : normalizedHint;
+      const matched = entries.find((e) => {
+        const h = e.harnessId.trim().toLowerCase();
+        return h === normalizedHint || h === alias;
+      });
+      if (matched?.cwd?.trim()) return matched.cwd.trim();
+    }
+    return entries[0]?.cwd?.trim();
+  }
+
+  getInheritedHostPermissionPolicy(hostHint?: string): PermissionPolicy | undefined {
     if (!this.inheritHostPermissions) return undefined;
-    return detectHostPermissionPolicy();
+    const effectiveHost = hostHint?.trim() || this.listHostContexts()[0]?.harnessId;
+    return detectHostPermissionPolicy({ ...(effectiveHost ? { host: effectiveHost } : {}) });
   }
 
   /** Allows mode services (workflow/kanban/teamwork/workspace) to attach HTTP endpoints. */
@@ -676,6 +709,7 @@ export class PlexusDaemon {
     for (const hook of this.beforeStopHooks) {
       await Promise.resolve(hook()).catch(() => {});
     }
+    await this.bridge.dispose().catch(() => {});
 
     // Allow final workflow.notification / session.updated SSE frames emitted by stop hooks to flush over loopback TCP before closing sockets.
     if (this.sseCleanups.size > 0) {
@@ -797,7 +831,10 @@ export class PlexusDaemon {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
     }
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Authorization, Content-Type, Last-Event-ID, X-Plexus-Caller",
+    );
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   }
 
@@ -861,6 +898,18 @@ export class PlexusDaemon {
       }
 
       if (pathname === "/api/shutdown" && method === "POST") {
+        const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+        const candidateToken = parseBearerFromRequest(req, url);
+        if (
+          callerHeader.startsWith("task:") ||
+          (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+        ) {
+          sendJson(res, 403, {
+            ok: false,
+            error: "Bridged subagent or scoped session callers are not allowed to stop PlexusDaemon",
+          });
+          return;
+        }
         const ifIdle =
           url.searchParams.get("ifIdle") === "1" || url.searchParams.get("ifIdle") === "true";
         const activeRuns = this.getActiveWorkCount();
@@ -1309,6 +1358,84 @@ export class PlexusDaemon {
       return true;
     }
 
+    if (pathname === "/api/settings/subagent-routing" && method === "GET") {
+      sendJson(res, 200, { subagentRouting: this.settings.get().subagentRouting });
+      return true;
+    }
+    if (pathname === "/api/settings/subagent-routing" && method === "PUT") {
+      const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+      const candidateToken = parseBearerFromRequest(req, url);
+      if (
+        callerHeader.startsWith("task:") ||
+        (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+      ) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Bridged subagent or scoped session callers are not allowed to modify subagent routing",
+        });
+        return true;
+      }
+      const body = (await readJsonBody(req)) as SubagentRoutingPolicy;
+      try {
+        const subagentRouting = this.settings.updateSubagentRouting(body);
+        sendJson(res, 200, { subagentRouting });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    if (pathname === "/api/settings/host-integrations" && method === "GET") {
+      sendJson(res, 200, { hosts: inspectHostIntegrations() });
+      return true;
+    }
+    if (pathname === "/api/settings/host-integrations/sync" && method === "POST") {
+      const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+      const candidateToken = parseBearerFromRequest(req, url);
+      if (
+        callerHeader.startsWith("task:") ||
+        (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+      ) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Bridged subagent or scoped session callers are not allowed to modify host integrations",
+        });
+        return true;
+      }
+      const body = (await readJsonBody(req)) as { target?: string; cliEntry?: string };
+      try {
+        const resSync = syncHostIntegrations(body.target ?? "all", {
+          ...(body.cliEntry ? { cliEntry: body.cliEntry } : {}),
+        });
+        sendJson(res, 200, { ok: true, ...resSync });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+    if (pathname === "/api/settings/host-integrations/disable" && method === "POST") {
+      const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+      const candidateToken = parseBearerFromRequest(req, url);
+      if (
+        callerHeader.startsWith("task:") ||
+        (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+      ) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Bridged subagent or scoped session callers are not allowed to modify host integrations",
+        });
+        return true;
+      }
+      const body = (await readJsonBody(req)) as { target?: string };
+      try {
+        const resDisable = disableHostIntegrations(body.target ?? "all");
+        sendJson(res, 200, { ok: true, ...resDisable });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
     if (pathname === "/api/harnesses" && method === "GET") {
       sendJson(res, 200, {
         harnesses: this.harnesses.list(),
@@ -1335,7 +1462,10 @@ export class PlexusDaemon {
         stored && Object.keys(body).length === 0
           ? stored
           : HarnessProfileSchema.parse({ ...(stored ?? {}), ...body, id });
-      const result = await this.transports.probe(candidate, { dataDir: this.paths.homeDir });
+      const result = await this.transports.probe(candidate, {
+        dataDir: this.paths.homeDir,
+        harnessStateDir: this.paths.harnessStateDir,
+      });
       sendJson(res, 200, { result });
       return true;
     }

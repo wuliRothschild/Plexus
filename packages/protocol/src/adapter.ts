@@ -19,10 +19,33 @@ export const DirectApiProtocolSchema = z.enum([
 ]);
 export type DirectApiProtocol = z.infer<typeof DirectApiProtocolSchema>;
 
+export const MODEL_INPUT_MODALITIES = ["text", "image", "video", "pdf"] as const;
+export const ModelInputModalitySchema = z.enum(MODEL_INPUT_MODALITIES);
+export type ModelInputModality = z.infer<typeof ModelInputModalitySchema>;
+
+export const ModelCapabilitiesSchema = z
+  .object({
+    structuredOutput: z.boolean().default(false),
+    nativeWebSearch: z.boolean().default(false),
+    midConversationSystem: z.boolean().default(false),
+  })
+  .strict();
+export type ModelCapabilities = z.infer<typeof ModelCapabilitiesSchema>;
+
+export const ReasoningLevelTokenSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32)
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, "Reasoning level must be alphanumeric (._- allowed)");
+
+export const ReasoningParamMappingSchema = z.record(z.string(), z.unknown());
+export type ReasoningParamMapping = z.infer<typeof ReasoningParamMappingSchema>;
+
 export const ThinkingConfigSchema = z
   .object({
     mode: z.enum(["none", "effort", "budget", "enabled"]).default("none"),
-    effort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+    effort: ReasoningLevelTokenSchema.optional(),
     budgetTokens: z.number().int().nonnegative().optional(),
   })
   .strict();
@@ -37,6 +60,8 @@ export const ModelTargetSchema = z
     maxOutputTokens: z.number().int().positive().optional(),
     contextWindow: z.number().int().positive().optional(),
     vision: z.boolean().optional(),
+    inputModalities: z.array(ModelInputModalitySchema).optional(),
+    capabilities: ModelCapabilitiesSchema.optional(),
   })
   .strict();
 export type ModelTarget = z.infer<typeof ModelTargetSchema>;
@@ -48,7 +73,10 @@ export const ProviderModelEntrySchema = z
     contextWindow: z.number().int().positive().optional(),
     maxOutputTokens: z.number().int().positive().optional(),
     vision: z.boolean().default(false),
-    reasoningLevels: z.array(z.string()).optional(),
+    inputModalities: z.array(ModelInputModalitySchema).optional(),
+    capabilities: ModelCapabilitiesSchema.optional(),
+    reasoningLevels: z.array(ReasoningLevelTokenSchema).optional(),
+    reasoningParamMapping: ReasoningParamMappingSchema.optional(),
   })
   .strict();
 export type ProviderModelEntry = z.infer<typeof ProviderModelEntrySchema>;
@@ -78,7 +106,13 @@ export type PermissionCeiling = z.infer<typeof PermissionCeilingSchema>;
 export const PermissionPolicySchema = z.enum(["ask", "auto-edit", "full-auto", "read-only"]);
 export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>;
 
-export const HarnessTransportSchema = z.enum(["acp-stdio", "zcode-app-server", "host-mcp-pull"]);
+export const HarnessTransportSchema = z.enum([
+  "acp-stdio",
+  "zcode-app-server",
+  "host-mcp-pull",
+  "claude-stream-json",
+  "codex-app-server",
+]);
 export type HarnessTransport = z.infer<typeof HarnessTransportSchema>;
 
 export const SessionRecordSchema = z
@@ -121,6 +155,8 @@ export interface SpawnSessionInput {
   disallowedTools?: readonly string[];
   parentSessionId?: string;
   role?: string;
+  /** Additional sanitized environment variables injected into the spawned child process. */
+  envOverrides?: Record<string, string>;
 }
 
 export interface ResumeSessionInput {
@@ -132,6 +168,14 @@ export interface ResumeSessionInput {
   permissionPolicy?: PermissionPolicy;
   parentSessionId?: string;
   role?: string;
+  /** Additional sanitized environment variables injected into the resumed child process. */
+  envOverrides?: Record<string, string>;
+  /**
+   * When true (strictly for native Agent Harness sessions participating in `plexus-group`),
+   * the adapter MUST skip Plexus session isolation and MUST NOT impose any permission policy,
+   * sandbox downgrade, or tool denylist onto the native session.
+   */
+  nativeUnrestricted?: boolean;
 }
 
 export interface SendTurnAttachmentFile {
@@ -140,6 +184,7 @@ export interface SendTurnAttachmentFile {
   size?: number;
   path?: string;
   textContent?: string;
+  base64Data?: string;
 }
 
 export interface SendTurnInput {
@@ -215,7 +260,11 @@ export const RuntimeCatalogModelSchema = z
     providerLabel: z.string().max(128).optional(),
     modelId: z.string().min(1).max(256),
     label: z.string().min(1).max(256),
-    reasoningLevels: z.array(z.string().min(1).max(32)).optional(),
+    contextWindow: z.number().int().positive().optional(),
+    maxOutputTokens: z.number().int().positive().optional(),
+    inputModalities: z.array(ModelInputModalitySchema).optional(),
+    capabilities: ModelCapabilitiesSchema.optional(),
+    reasoningLevels: z.array(ReasoningLevelTokenSchema).optional(),
     source: z.enum(["native", "provider", "observed"]),
   })
   .strict();
@@ -347,7 +396,234 @@ export interface ParsedModelRef {
   canonical: string;
 }
 
-const MODEL_EFFORT_SUFFIX_RE = /\$(off|minimal|low|medium|high|xhigh|max)$/i;
+const MODEL_EFFORT_SUFFIX_RE = /\$([a-zA-Z0-9][a-zA-Z0-9._-]{0,31})$/;
+
+const STANDARD_REASONING_KEYS = new Set([
+  "off",
+  "disabled",
+  "enabled",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "*",
+  "default",
+]);
+
+const FORBIDDEN_MERGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Normalizes model input modalities so `"text"` is always included first and `"image"` stays
+ * synchronized with legacy `vision: true` declarations when `inputModalities` is absent.
+ */
+export function normalizeModelInputModalities(input?: {
+  inputModalities?: readonly ModelInputModality[];
+  vision?: boolean;
+}): ModelInputModality[] {
+  const present = new Set<ModelInputModality>(["text"]);
+  if (input?.inputModalities && input.inputModalities.length > 0) {
+    for (const mod of input.inputModalities) {
+      if ((MODEL_INPUT_MODALITIES as readonly string[]).includes(mod)) {
+        present.add(mod);
+      }
+    }
+  } else if (input?.vision) {
+    present.add("image");
+  }
+  return MODEL_INPUT_MODALITIES.filter((mod) => present.has(mod));
+}
+
+/**
+ * Deduplicates reasoning levels case-insensitively while strictly preserving user-defined
+ * low-to-high ordering.
+ */
+export function normalizeOrderedReasoningLevels(
+  levels?: readonly string[],
+): string[] | undefined {
+  if (!levels || levels.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of levels) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export interface ResolvedProviderModelConfig {
+  id: string;
+  enabled: boolean;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  inputModalities: ModelInputModality[];
+  vision: boolean;
+  capabilities: ModelCapabilities;
+  reasoningLevels?: string[];
+  reasoningParamMapping?: ReasoningParamMapping;
+}
+
+/**
+ * Resolves effective per-model configuration by overlaying a matching `ProviderModelEntry`
+ * onto provider-level defaults.
+ */
+export function resolveProviderModelConfig(
+  profile: ProviderProfile | undefined,
+  modelId: string,
+): ResolvedProviderModelConfig | undefined {
+  if (!profile) return undefined;
+  const targetId = modelId.trim();
+  const entry = profile.models?.find(
+    (m) => m.id === targetId || `${profile.id}/${m.id}` === targetId,
+  );
+  const inputModalities = normalizeModelInputModalities(
+    entry
+      ? { inputModalities: entry.inputModalities, vision: entry.vision }
+      : { vision: profile.vision },
+  );
+  const reasoningLevels = normalizeOrderedReasoningLevels(entry?.reasoningLevels);
+  const contextWindow = entry?.contextWindow ?? profile.contextWindow;
+  const maxOutputTokens = entry?.maxOutputTokens ?? profile.maxOutputTokens;
+  const capabilities: ModelCapabilities = {
+    structuredOutput: entry?.capabilities?.structuredOutput ?? false,
+    nativeWebSearch: entry?.capabilities?.nativeWebSearch ?? false,
+    midConversationSystem: entry?.capabilities?.midConversationSystem ?? false,
+  };
+  return {
+    id: entry?.id ?? (targetId || profile.defaultModel),
+    enabled: entry?.enabled ?? true,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    inputModalities,
+    vision: inputModalities.includes("image"),
+    capabilities,
+    ...(reasoningLevels ? { reasoningLevels } : {}),
+    ...(entry?.reasoningParamMapping
+      ? { reasoningParamMapping: entry.reasoningParamMapping }
+      : {}),
+  };
+}
+
+function substituteReasoningTemplate(value: unknown, level: string): unknown {
+  if (typeof value === "string") {
+    return value.replace(/\{\{\s*(?:reasoningLevel|level)\s*\}\}/g, level);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => substituteReasoningTemplate(item, level));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (FORBIDDEN_MERGE_KEYS.has(k)) continue;
+      out[k] = substituteReasoningTemplate(v, level);
+    }
+    return out;
+  }
+  return value;
+}
+
+function containsReasoningPlaceholder(value: unknown): boolean {
+  if (typeof value === "string") {
+    return /\{\{\s*(?:reasoningLevel|level)\s*\}\}/.test(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsReasoningPlaceholder);
+  }
+  if (isPlainObject(value)) {
+    return Object.values(value).some(containsReasoningPlaceholder);
+  }
+  return false;
+}
+
+/**
+ * Pure, zero-eval resolver for declarative `reasoningParamMapping` JSON objects.
+ * Supports both per-level keyed objects (`{ "low": {...}, "max": {...}, "*": {...} }`)
+ * and direct payload templates (`{ "output_config": { "effort": "{{reasoningLevel}}" } }`).
+ */
+export function resolveReasoningRequestParams(
+  mapping: ReasoningParamMapping | undefined,
+  level: string | undefined,
+  configuredLevels?: readonly string[],
+): Record<string, unknown> | undefined {
+  if (!mapping || !isPlainObject(mapping)) return undefined;
+  const entries = Object.entries(mapping).filter(([k]) => !FORBIDDEN_MERGE_KEYS.has(k));
+  if (entries.length === 0) return undefined;
+  const rawLevel = level?.trim();
+  if (!rawLevel) return undefined;
+  const normalizedLevel = rawLevel.toLowerCase();
+
+  // 1. Direct level-keyed match (case-insensitive)
+  for (const [key, val] of entries) {
+    if (key.toLowerCase() === normalizedLevel && isPlainObject(val)) {
+      return substituteReasoningTemplate(val, rawLevel) as Record<string, unknown>;
+    }
+  }
+
+  // 2. Wildcard / default branch inside a level-keyed map
+  for (const fallbackKey of ["*", "default"]) {
+    const found = entries.find(([k, v]) => k.toLowerCase() === fallbackKey && isPlainObject(v));
+    if (found) {
+      return substituteReasoningTemplate(found[1], rawLevel) as Record<string, unknown>;
+    }
+  }
+
+  // 3. Detect level-keyed maps so unmatched levels never leak level keys into API payloads
+  const configuredSet = new Set(
+    (configuredLevels ?? []).map((lvl) => lvl.trim().toLowerCase()).filter(Boolean),
+  );
+  const looksLikeLevelMap = entries.every(
+    ([k, v]) =>
+      isPlainObject(v) &&
+      (STANDARD_REASONING_KEYS.has(k.toLowerCase()) || configuredSet.has(k.toLowerCase())),
+  );
+  if (looksLikeLevelMap) {
+    return undefined;
+  }
+
+  // 4. Direct payload or template object (omit when explicitly turned off)
+  if (normalizedLevel === "off" || normalizedLevel === "disabled") {
+    return undefined;
+  }
+  if (containsReasoningPlaceholder(mapping) || entries.length > 0) {
+    return substituteReasoningTemplate(mapping, rawLevel) as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+/**
+ * Immutable prototype-safe deep merge for plain JSON objects.
+ */
+export function deepMergePlainObjects(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, val] of Object.entries(patch)) {
+    if (FORBIDDEN_MERGE_KEYS.has(key)) continue;
+    const prev = out[key];
+    if (isPlainObject(prev) && isPlainObject(val)) {
+      out[key] = deepMergePlainObjects(prev, val);
+    } else if (Array.isArray(val)) {
+      out[key] = [...val];
+    } else if (isPlainObject(val)) {
+      out[key] = deepMergePlainObjects({}, val);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
 
 export function formatModelRef(parts: {
   harnessId?: string;

@@ -761,6 +761,37 @@ export class SqliteJournalStore implements JournalStorePort {
     return out;
   }
 
+  listDriverSessions(runId: string): DriverSessionRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT run_id, site_id, ordinal, session_id, harness_id, resolved_model, status, updated_at
+         FROM dwf_driver_session WHERE run_id = ?`,
+      )
+      .all(runId) as unknown as Array<{
+      run_id: string;
+      site_id: string;
+      ordinal: number;
+      session_id: string;
+      harness_id: string;
+      resolved_model: string | null;
+      status: string;
+      updated_at: number;
+    }>;
+    return rows.map((row) => {
+      const out: DriverSessionRow = {
+        runId: row.run_id,
+        siteId: row.site_id,
+        ordinal: row.ordinal,
+        sessionId: row.session_id,
+        harnessId: row.harness_id,
+        status: row.status,
+        updatedAt: row.updated_at,
+      };
+      if (row.resolved_model !== null) out.resolvedModel = row.resolved_model;
+      return out;
+    });
+  }
+
   /**
    * Lists ordered workspace (`world-read` / `world-run`) nodes without serialized bodies
    * for the WorkflowWorkspaceSidePane logbook.

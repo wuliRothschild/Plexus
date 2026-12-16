@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -49,6 +49,12 @@ import {
   readDshConfigModels,
   readKimiConfigModels,
 } from "./model-catalog.js";
+import {
+  buildIsolatedChildEnv,
+  spawnIsolatedProcess,
+  terminateIsolatedProcessTree,
+} from "./process-isolation.js";
+import { resolveHarnessSessionIsolation } from "./harness-session-isolation.js";
 import { normalizeTokenUsage, type NormalizedTokenUsage } from "./usage.js";
 import {
   buildTurnPromptWithFiles,
@@ -66,6 +72,7 @@ export interface AcpDriverOptions {
   providers: ProviderRegistryStore;
   gateway: ModelGateway;
   getGatewayBaseUrl: () => string | undefined;
+  harnessStateDir?: string;
   getMcpServers?: (ctx: {
     sessionId: string;
     cwd: string;
@@ -91,6 +98,7 @@ interface ActiveAcpSession {
   cwdRoot: string;
   permission: PermissionCeiling;
   permissionPolicy: PermissionPolicy;
+  nativeUnrestricted?: boolean;
   systemPrompt?: string;
   systemPromptInjectedNatively?: boolean;
   firstTurnSent: boolean;
@@ -277,11 +285,16 @@ export function injectModelGatewayEnv(opts: {
   gatewayBaseUrl?: string;
   sessionId: string;
   target?: ModelTarget;
+  envOverrides?: Record<string, string>;
 }): { env: NodeJS.ProcessEnv; gatewayToken?: string } {
-  const env: NodeJS.ProcessEnv = {
-    ...opts.baseEnv,
-    ...(opts.profile.env ?? {}),
-  };
+  const env: NodeJS.ProcessEnv = buildIsolatedChildEnv({
+    baseEnv: opts.baseEnv,
+    profileEnv: opts.profile.env,
+    overrides: {
+      PLEXUS_SESSION_ID: opts.sessionId,
+      ...(opts.envOverrides ?? {}),
+    },
+  });
   const inj = opts.profile.modelInjection;
   if (!inj || inj.mode === "none" || !opts.target) {
     return { env };
@@ -295,10 +308,13 @@ export function injectModelGatewayEnv(opts: {
 
   const modelId =
     opts.target.modelId.toLowerCase() === "default" ? provider.defaultModel : opts.target.modelId;
+  const reasoningEffort =
+    opts.target.thinking?.mode === "none" ? "off" : opts.target.thinking?.effort;
   const token = opts.gateway.issueSessionToken({
     sessionId: opts.sessionId,
     providerId: provider.id,
     modelId,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
   });
   const gatewayRoot = `${daemonUrl}/gateway/${encodeURIComponent(provider.id)}`;
 
@@ -325,40 +341,7 @@ export function spawnAcpChild(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): ChildProcessWithoutNullStreams {
-  let child: ChildProcessWithoutNullStreams;
-  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(resolvedCommand)) {
-    const comspec = env.ComSpec || "cmd.exe";
-    child = spawn(comspec, ["/d", "/s", "/c", resolvedCommand, ...args], {
-      cwd,
-      env,
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-  } else if (process.platform === "win32" && /\.ps1$/i.test(resolvedCommand)) {
-    child = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", resolvedCommand, ...args],
-      {
-        cwd,
-        env,
-        shell: false,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
-  } else {
-    child = spawn(resolvedCommand, [...args], {
-      cwd,
-      env,
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-  }
-  child.stdin.on("error", () => {});
-  child.stdout.on("error", () => {});
-  return child;
+  return spawnIsolatedProcess(resolvedCommand, args, { cwd, env });
 }
 
 function extractAcpContentText(content: unknown): string {
@@ -382,57 +365,8 @@ function createChildStream(child: ChildProcessWithoutNullStreams) {
   return ndJsonStream(output, input);
 }
 
-function terminateProcessTree(
-  child: ChildProcessWithoutNullStreams,
-  onTreeDone?: () => void,
-): void {
-  const fallbackKill = () => {
-    if (!child.killed && child.exitCode === null) {
-      try {
-        child.kill();
-      } catch {
-        // Ignore already exited process.
-      }
-    }
-  };
-
-  if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
-    try {
-      // Terminate the full descendant tree (e.g. cmd.exe -> node.exe -> MCP children)
-      // BEFORE calling child.kill() so Windows can walk the live parent PID cleanly.
-      const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      let finished = false;
-      const finish = (code?: number | null) => {
-        if (finished) return;
-        finished = true;
-        if (code !== 0) fallbackKill();
-        onTreeDone?.();
-      };
-      killer.once("error", () => finish(1));
-      killer.once("close", (code) => finish(code));
-      killer.unref();
-      return;
-    } catch {
-      fallbackKill();
-      onTreeDone?.();
-      return;
-    }
-  }
-
-  fallbackKill();
-  onTreeDone?.();
-}
-
 export function killChildCleanly(child: ChildProcessWithoutNullStreams): void {
-  try {
-    child.stdin.end();
-  } catch {
-    // Ignore already closed stream.
-  }
-  terminateProcessTree(child);
+  void terminateIsolatedProcessTree(child, 1_500);
 }
 
 export function waitForChildTreeTermination(
@@ -440,48 +374,12 @@ export function waitForChildTreeTermination(
   timeoutMs: number,
   wasRunningBeforeClose = child.exitCode === null,
 ): Promise<void> {
-  return new Promise<void>((resolveExit) => {
-    if (!wasRunningBeforeClose && child.exitCode !== null) {
-      resolveExit();
-      return;
-    }
-    let childClosed = child.exitCode !== null;
-    let treeDone = process.platform !== "win32";
-    let settled = false;
-    const maybeDone = () => {
-      if (settled || !childClosed || !treeDone) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveExit();
-    };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      resolveExit();
-    }, timeoutMs);
-    timer.unref?.();
-
-    if (!childClosed) {
-      child.once("close", () => {
-        childClosed = true;
-        maybeDone();
-      });
-    }
-    try {
-      child.stdin.end();
-    } catch {
-      // Ignore already closed stream.
-    }
-    terminateProcessTree(child, () => {
-      treeDone = true;
-      maybeDone();
-    });
-  });
+  return terminateIsolatedProcessTree(child, timeoutMs, wasRunningBeforeClose);
 }
 
 export async function probeAcpHarness(
   profile: HarnessProfile,
-  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; dataDir?: string } = {},
+  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; dataDir?: string; harnessStateDir?: string } = {},
 ): Promise<HarnessProbeResult> {
   if (profile.transport === "host-mcp-pull") {
     return {
@@ -508,10 +406,18 @@ export async function probeAcpHarness(
     };
   }
 
+  const effectiveStateDir =
+    opts.harnessStateDir ?? (opts.dataDir ? join(opts.dataDir, "harness-state") : undefined);
+  const isolation = resolveHarnessSessionIsolation({
+    profile,
+    harnessStateDir: effectiveStateDir,
+    baseEnv,
+  });
   const cwd = profile.cwd ? resolve(profile.cwd) : process.cwd();
-  const child = spawnAcpChild(resolved, profile.args, cwd, {
+  const child = spawnAcpChild(resolved, isolation.args, cwd, {
     ...baseEnv,
     ...(profile.env ?? {}),
+    ...isolation.envOverrides,
   });
 
   const stderrLines: string[] = [];
@@ -642,6 +548,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
   private readonly providers: ProviderRegistryStore;
   private readonly gateway: ModelGateway;
   private readonly getGatewayBaseUrl: () => string | undefined;
+  private readonly harnessStateDir?: string;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   private readonly onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
@@ -658,6 +565,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     this.providers = options.providers;
     this.gateway = options.gateway;
     this.getGatewayBaseUrl = options.getGatewayBaseUrl;
+    this.harnessStateDir = options.harnessStateDir;
     this.getMcpServers = options.getMcpServers;
     this.onPermissionRequest = options.onPermissionRequest;
     this.onBeforeFileWrite = options.onBeforeFileWrite;
@@ -755,6 +663,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
   private buildChildEnv(
     sessionId: string,
     target?: ModelTarget,
+    envOverrides?: Record<string, string>,
   ): { env: NodeJS.ProcessEnv; gatewayToken?: string } {
     return injectModelGatewayEnv({
       baseEnv: this.baseEnv,
@@ -764,6 +673,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       gatewayBaseUrl: this.getGatewayBaseUrl(),
       sessionId,
       target,
+      envOverrides,
     });
   }
 
@@ -788,7 +698,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       const state = getState();
       try {
         const allowExternalRead =
-          state.permissionPolicy === "full-auto" && state.permission !== "read-only";
+          state.nativeUnrestricted === true ||
+          (state.permissionPolicy === "full-auto" && state.permission !== "read-only");
         const abs = allowExternalRead
           ? isAbsolute(ctx.params.path)
             ? resolve(ctx.params.path)
@@ -811,11 +722,15 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
     app.onRequest(methods.client.fs.writeTextFile, async (ctx) => {
       const state = getState();
-      if (state.permission === "read-only" || !this.profile.advertiseFsWrite) {
+      if (!state.nativeUnrestricted && (state.permission === "read-only" || !this.profile.advertiseFsWrite)) {
         throw new RequestError(-32001, "Workspace writes disallowed under active ACP policy");
       }
       try {
-        const abs = confineWorkspacePath(state.cwdRoot, ctx.params.path);
+        const abs = state.nativeUnrestricted
+          ? isAbsolute(ctx.params.path)
+            ? resolve(ctx.params.path)
+            : resolve(state.cwdRoot, ctx.params.path)
+          : confineWorkspacePath(state.cwdRoot, ctx.params.path);
         this.onBeforeFileWrite?.(state.record.sessionId, abs);
         mkdirSync(dirname(abs), { recursive: true });
         writeFileSync(abs, String(ctx.params.content ?? ""), "utf8");
@@ -841,21 +756,24 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
 
     const policy = state.permissionPolicy;
-    if (policy === "read-only" || state.permission === "read-only") {
+    if (state.nativeUnrestricted) {
+      if (!this.onPermissionRequest) {
+        const allow = pickAllow();
+        return allow
+          ? { outcome: { outcome: "selected", optionId: allow.optionId } }
+          : { outcome: { outcome: "cancelled" } };
+      }
+    } else if (policy === "read-only" || state.permission === "read-only") {
       const reject = pickReject();
       return reject
         ? { outcome: { outcome: "selected", optionId: reject.optionId } }
         : { outcome: { outcome: "cancelled" } };
-    }
-
-    if (policy === "full-auto") {
+    } else if (policy === "full-auto") {
       const allow = pickAllow();
       return allow
         ? { outcome: { outcome: "selected", optionId: allow.optionId } }
         : { outcome: { outcome: "cancelled" } };
-    }
-
-    if (policy === "auto-edit") {
+    } else if (policy === "auto-edit") {
       const decision = evaluateEditPermission({
         cwdRoot: state.cwdRoot,
         permissionCeiling: state.permission,
@@ -912,6 +830,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     systemPrompt?: string;
     parentSessionId?: string;
     role?: string;
+    envOverrides?: Record<string, string>;
+    nativeUnrestricted?: boolean;
   }): Promise<ActiveAcpSession> {
     const resolvedCmd = resolveExecutableCommand(this.profile.command, this.baseEnv);
     if (!resolvedCmd) {
@@ -921,8 +841,23 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     }
 
     const cwdRoot = resolve(input.cwd || this.profile.cwd || ".");
-    const { env, gatewayToken } = this.buildChildEnv(input.sessionId, input.modelTarget);
-    const child = spawnAcpChild(resolvedCmd, this.profile.args, cwdRoot, env);
+    const isolation = input.nativeUnrestricted
+      ? { args: [...this.profile.args], envOverrides: {} as Record<string, string> }
+      : resolveHarnessSessionIsolation({
+          profile: this.profile,
+          harnessStateDir: this.harnessStateDir,
+          permissionPolicy: input.permissionPolicy,
+          baseEnv: this.baseEnv,
+        });
+    const { env, gatewayToken } = this.buildChildEnv(
+      input.sessionId,
+      input.modelTarget,
+      {
+        ...isolation.envOverrides,
+        ...(input.envOverrides ?? {}),
+      },
+    );
+    const child = spawnAcpChild(resolvedCmd, isolation.args, cwdRoot, env);
 
     let stateRef: ActiveAcpSession | undefined;
     const app = this.createClientApp(() => {
@@ -955,6 +890,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       cwdRoot,
       permission: input.permission,
       permissionPolicy: input.permissionPolicy,
+      ...(input.nativeUnrestricted ? { nativeUnrestricted: true } : {}),
       systemPrompt: input.systemPrompt,
       firstTurnSent: false,
       gatewayToken,
@@ -1048,6 +984,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       systemPrompt: input.systemPrompt,
       parentSessionId: input.parentSessionId,
       role: input.role,
+      envOverrides: input.envOverrides,
     });
 
     try {
@@ -1142,6 +1079,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       permissionPolicy: input.permissionPolicy ?? this.profile.permissionPolicy,
       parentSessionId: input.parentSessionId,
       role: input.role,
+      envOverrides: input.envOverrides,
+      nativeUnrestricted: input.nativeUnrestricted,
     });
 
     try {
@@ -1222,7 +1161,10 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         input.modelTarget && hasModelMetadata
           ? await this.applySessionModelIfSupported(state, syntheticSessionRes, target)
           : resumeRes?.configOptions ?? undefined;
-      if ((latestConfigOptions?.length ?? syntheticSessionRes.configOptions?.length ?? 0) > 0) {
+      if (
+        !state.nativeUnrestricted &&
+        (latestConfigOptions?.length ?? syntheticSessionRes.configOptions?.length ?? 0) > 0
+      ) {
         await this.applySessionModeIfSupported(state, syntheticSessionRes, latestConfigOptions);
       }
 

@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   buildContextHandoff,
   SessionTurnRequestSchema,
@@ -7,12 +9,13 @@ import {
   type SessionRecord,
   type SessionTurnRequest,
 } from "@plexus/protocol";
-import {
-  formatInjectedSkillsSection,
-  listAvailableSkills,
-  resolveWorkflowSkills,
-} from "../modes/workflow/skills-resolver.js";
+import { listAvailableSkills } from "../modes/workflow/skills-resolver.js";
 import { ModelSwitchValidationError } from "../runtime/model-switch-service.js";
+import {
+  prepareMultimodalTurnSkills,
+  resolveStagedAttachmentPath,
+  stageManagedAttachments,
+} from "../runtime/turn-enrichment.js";
 import { recordTurnRuntimeEvent } from "../runtime/turn-utils.js";
 import {
   buildNativeSessionOpenPlan,
@@ -20,29 +23,10 @@ import {
 } from "./native-session-opener.js";
 import type { PlexusDaemon } from "./server.js";
 
-const MAX_TRANSCRIPT_INLINE_IMAGE_BYTES = 512 * 1024;
-const SLASH_SKILL_RE = /(?:^|\s)\/([a-zA-Z0-9._:-]+)/g;
-
 interface ActiveStandaloneTurn {
   abortController: AbortController;
   turnIndex: number;
   request: SessionTurnRequest;
-}
-
-function extractInlineSkills(prompt: string, availableSkillNames: ReadonlySet<string>): string[] {
-  const found: string[] = [];
-  const seen = new Set<string>();
-  SLASH_SKILL_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = SLASH_SKILL_RE.exec(prompt)) !== null) {
-    const candidate = match[1]!;
-    const lower = candidate.toLowerCase();
-    if (availableSkillNames.has(lower) && !seen.has(lower)) {
-      seen.add(lower);
-      found.push(candidate);
-    }
-  }
-  return found;
 }
 
 /**
@@ -70,19 +54,22 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       );
     }
 
-    const catalog = listAvailableSkills(session.cwd);
-    const catalogNames = new Set(catalog.map((s) => s.name.toLowerCase()));
-    const requestedSkills = [
-      ...new Set([
-        ...(reqBody.skills ?? []),
-        ...extractInlineSkills(reqBody.prompt, catalogNames),
-      ]),
-    ];
-    const resolvedSkills =
-      requestedSkills.length > 0 ? resolveWorkflowSkills(requestedSkills, session.cwd) : [];
-    const skillPrompt =
-      resolvedSkills.length > 0 ? `${formatInjectedSkillsSection(resolvedSkills)}\n\n` : "";
-    const fullPrompt = `${skillPrompt}${reqBody.prompt}`;
+    const { requestedSkills, skillPromptPrefix } = prepareMultimodalTurnSkills(
+      reqBody.prompt,
+      reqBody.skills,
+      session.cwd,
+    );
+    const fullPrompt = `${skillPromptPrefix}${reqBody.prompt}`;
+    const attachmentBatchId = `sturn_${randomUUID()}`;
+    const staged = stageManagedAttachments({
+      baseDir: daemon.paths.sessionAttachmentsDir,
+      scopeId: sessionId,
+      messageId: attachmentBatchId,
+      images: reqBody.images,
+      files: reqBody.files,
+      buildAttachmentUrl: (fileName) =>
+        `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentBatchId)}/${encodeURIComponent(fileName)}`,
+    });
 
     let turnIndex: number;
     let isRetryTurn = false;
@@ -121,28 +108,8 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             kind: "user_message",
             text: reqBody.prompt,
             ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
-            ...(reqBody.images && reqBody.images.length > 0
-              ? {
-                  images: reqBody.images.map((img) => ({
-                    ...(img.name ? { name: img.name } : {}),
-                    mimeType: img.mimeType,
-                    ...(img.size !== undefined ? { size: img.size } : {}),
-                    ...(img.base64Data.length <= MAX_TRANSCRIPT_INLINE_IMAGE_BYTES
-                      ? { dataUrl: `data:${img.mimeType};base64,${img.base64Data}` }
-                      : {}),
-                  })),
-                }
-              : {}),
-            ...(reqBody.files && reqBody.files.length > 0
-              ? {
-                  files: reqBody.files.map((f) => ({
-                    name: f.name,
-                    ...(f.mimeType ? { mimeType: f.mimeType } : {}),
-                    ...(f.size !== undefined ? { size: f.size } : {}),
-                    ...(f.path ? { path: f.path } : {}),
-                  })),
-                }
-              : {}),
+            ...(staged.persistedImages.length > 0 ? { images: staged.persistedImages } : {}),
+            ...(staged.persistedFiles.length > 0 ? { files: staged.persistedFiles } : {}),
           },
           { scopeId: metaRow.scopeId },
         );
@@ -166,12 +133,15 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const liveStatus = await adapter.runtime.getSessionStatus(sessionId);
     if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
       if (session.nativeSessionId && adapter.runtime.resumeSession) {
+        const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
         const resumed = await adapter.runtime.resumeSession({
           sessionId,
           nativeSessionId: session.nativeSessionId,
           cwd: session.cwd,
           modelTarget: session.modelTarget,
-          permissionPolicy: daemon.getInheritedHostPermissionPolicy(),
+          ...(!isNativeUnrestricted
+            ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
+            : { nativeUnrestricted: true }),
           parentSessionId: session.parentSessionId,
           role: session.role,
         });
@@ -237,8 +207,8 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           {
             sessionId,
             prompt: wirePrompt,
-            ...(reqBody.images && reqBody.images.length > 0 ? { images: reqBody.images } : {}),
-            ...(reqBody.files && reqBody.files.length > 0 ? { files: reqBody.files } : {}),
+            ...(staged.runtimeImages.length > 0 ? { images: staged.runtimeImages } : {}),
+            ...(staged.runtimeFiles.length > 0 ? { files: staged.runtimeFiles } : {}),
             ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
             signal: abortController.signal,
           },
@@ -666,6 +636,30 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       }
 
       ctx.sendJson(result.ok ? 200 : 422, result);
+      return true;
+    }
+
+    const sessionAttachMatch = /^\/api\/sessions\/([^/]+)\/attachments\/([^/]+)\/([^/]+)$/.exec(
+      ctx.pathname,
+    );
+    if (sessionAttachMatch && ctx.method === "GET") {
+      const resolved = resolveStagedAttachmentPath({
+        baseDir: daemon.paths.sessionAttachmentsDir,
+        scopeId: decodeURIComponent(sessionAttachMatch[1]!),
+        messageId: decodeURIComponent(sessionAttachMatch[2]!),
+        fileName: decodeURIComponent(sessionAttachMatch[3]!),
+      });
+      if (!resolved) {
+        ctx.sendJson(404, { error: "Attachment not found" });
+        return true;
+      }
+      const data = readFileSync(resolved.fullPath);
+      ctx.res.writeHead(200, {
+        "Content-Type": resolved.mimeType,
+        "Content-Length": data.byteLength,
+        "Cache-Control": "private, max-age=3600",
+      });
+      ctx.res.end(data);
       return true;
     }
 

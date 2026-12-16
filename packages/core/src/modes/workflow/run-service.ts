@@ -33,6 +33,7 @@ import {
 import { runWorkflowScript } from "@plexus/workflow-sandbox";
 import type { PlexusDaemon } from "../../daemon/server.js";
 import { holeInteractionId } from "../../bus/interactions.js";
+import { cleanupPlexusOwnedNativeSessionArtifacts } from "../../runtime/model-switch-service.js";
 import type { SqliteJournalStore } from "../../storage/sqlite-journal-store.js";
 import { compileHolePatch, compileWorkflowOnce, sha256Hex, type CompiledWorkflowArtifact } from "./compile.js";
 import {
@@ -875,6 +876,28 @@ export class WorkflowRunService {
     }
     if (this.daemon.db.isOpen) {
       this.daemon.interactions.cancelOpenForRun(runId, "Workflow run deleted");
+      const sessionIds = new Set<string>();
+      for (const rec of this.daemon.sessions.list({ scopeId: `run:${runId}` })) {
+        sessionIds.add(rec.sessionId);
+      }
+      for (const driverRow of this.daemon.journal.listDriverSessions(runId)) {
+        sessionIds.add(driverRow.sessionId);
+      }
+      for (const sessionId of sessionIds) {
+        const meta = this.daemon.sessions.getWithMetadata(sessionId);
+        if (!meta) continue;
+        const adapter = this.daemon.getAdapter(meta.session.harnessId);
+        if (adapter?.runtime.terminateSession) {
+          await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
+        }
+        cleanupPlexusOwnedNativeSessionArtifacts({
+          harnessId: meta.session.harnessId,
+          nativeSessionId: meta.session.nativeSessionId,
+          plexusOwnedNativeSession: meta.metadata.plexusOwnedNativeSession === true,
+          harnessStateDir: this.daemon.paths.harnessStateDir,
+        });
+        this.daemon.sessions.clearNativeSession(sessionId);
+      }
     }
     const deleted = this.daemon.journal.deleteRun(runId);
     if (!deleted) return false;

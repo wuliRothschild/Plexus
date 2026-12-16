@@ -1,0 +1,14 @@
+{
+  "name": "plexus-local",
+  "owner": {
+    "name": "Plexus"
+  },
+  "plugins": [
+    {
+      "name": "plexus",
+      "source": "./plugins/plexus",
+      "version": "0.1.4",
+      "description": "Coordinate native agents with Plexus and verify the local bridge, workflows, groups, boards and teams."
+    }
+  ]
+}

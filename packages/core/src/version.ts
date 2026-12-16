@@ -1,1 +1,3 @@
-export const PLEXUS_CORE_VERSION = "0.1.2";
+import { PLEXUS_VERSION } from "@plexus/protocol";
+
+export const PLEXUS_CORE_VERSION = PLEXUS_VERSION;

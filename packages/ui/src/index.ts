@@ -82,6 +82,8 @@ export {
 export {
   usePlexusStore,
   type EscalationItem,
+  type GroupMemberLiveStream,
+  type GroupMemberLiveStreamTool,
   type PendingConfirmWorkflow,
   type PlexusUiState,
   type SavedWorkflowHubItem,
@@ -167,6 +169,15 @@ export {
   type KanbanBoardViewProps,
 } from "./components/kanban/KanbanBoardView.js";
 export {
+  GroupView,
+  type GroupPostMessageInput,
+  type GroupViewProps,
+} from "./components/group/GroupView.js";
+export {
+  NativeSessionPickerModal,
+  type NativeSessionPickerModalProps,
+} from "./components/group/NativeSessionPickerModal.js";
+export {
   TeamworkView,
   type TeamworkViewProps,
 } from "./components/teamwork/TeamworkView.js";
@@ -186,11 +197,24 @@ export {
   MarkdownBlocks,
 } from "./components/sessions/MarkdownBlocks.js";
 export {
+  AttachmentDisplayStrip,
+  CopyTextButton,
+  ImageLightbox,
+  ReasoningBlock,
+  ToolCallCard,
+  isLongPrompt,
+  resolvePersistedImageSrc,
+  type AttachmentDisplayStripProps,
+  type MergedToolCallItem,
+} from "./components/sessions/TranscriptPrimitives.js";
+export {
   SessionTranscriptList,
   type SessionTranscriptListProps,
 } from "./components/sessions/SessionTranscriptList.js";
 export {
   SessionComposer,
+  type ComposerMentionOption,
+  type ComposerQuickMention,
   type SessionComposerProps,
 } from "./components/sessions/SessionComposer.js";
 export {
@@ -211,7 +235,14 @@ export {
   type SessionUsageSummary,
 } from "./components/sessions/session-usage.js";
 export {
+  ModelConfigModal,
+  formatTokenCountCompact,
+  type ModelConfigModalProps,
+  type ModelConfigModalSavePayload,
+} from "./components/providers/ModelConfigModal.js";
+export {
   ProvidersView,
+  type HostIntegrationStatusItem,
   type HostMcpImportPreview,
   type HostMcpServerPreview,
   type ProvidersViewProps,

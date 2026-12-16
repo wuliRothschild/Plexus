@@ -46,6 +46,7 @@ import {
   type AcpDriverOptions,
 } from "./acp-driver.js";
 import { readZCodeConfigModels } from "./model-catalog.js";
+import { resolveHarnessSessionIsolation } from "./harness-session-isolation.js";
 import { normalizeTokenUsage, type NormalizedTokenUsage } from "./usage.js";
 import {
   buildTurnPromptWithFiles,
@@ -89,6 +90,7 @@ interface ActiveZCodeSession {
   cwdRoot: string;
   permission: PermissionCeiling;
   permissionPolicy: PermissionPolicy;
+  nativeUnrestricted?: boolean;
   systemPrompt?: string;
   firstTurnSent: boolean;
   subscribed: boolean;
@@ -367,10 +369,11 @@ function pickReasoningLevel(
       const offMatch = ["disabled", "off"].find((c) => allowedValues.includes(c));
       if (offMatch) return offMatch;
     } else if (targetThinking.effort) {
-      const effortPreferences: Record<
-        NonNullable<NonNullable<ModelTarget["thinking"]>["effort"]>,
-        readonly string[]
-      > = {
+      const exactMatch = allowedValues.find(
+        (c) => c.toLowerCase() === targetThinking.effort!.toLowerCase(),
+      );
+      if (exactMatch) return exactMatch;
+      const effortPreferences: Record<string, readonly string[]> = {
         minimal: ["low", "enabled"],
         low: ["low", "enabled"],
         medium: ["medium", "enabled"],
@@ -378,9 +381,8 @@ function pickReasoningLevel(
         xhigh: ["xhigh", "max", "high", "enabled"],
         max: ["max", "xhigh", "high", "enabled"],
       };
-      const match = effortPreferences[targetThinking.effort].find((c) =>
-        allowedValues.includes(c),
-      );
+      const prefs = effortPreferences[targetThinking.effort.toLowerCase()];
+      const match = prefs?.find((c) => allowedValues.includes(c));
       if (match) return match;
     } else if (targetThinking.mode === "enabled" || targetThinking.mode === "budget") {
       const enabledMatch = ["enabled", "high", "max", "medium"].find((c) =>
@@ -576,7 +578,7 @@ function extractUsageTokens(usage: unknown, tokenCount?: unknown): NormalizedTok
 
 export async function probeZCodeAppServerHarness(
   profile: HarnessProfile,
-  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; dataDir?: string } = {},
+  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; dataDir?: string; harnessStateDir?: string } = {},
 ): Promise<HarnessProbeResult> {
   const baseEnv = opts.env ?? process.env;
   const resolved = resolveExecutableCommand(profile.command, baseEnv);
@@ -590,15 +592,22 @@ export async function probeZCodeAppServerHarness(
     };
   }
 
+  const effectiveStateDir =
+    opts.harnessStateDir ?? (opts.dataDir ? join(opts.dataDir, "harness-state") : undefined);
+  const isolation = resolveHarnessSessionIsolation({
+    profile,
+    harnessStateDir: effectiveStateDir,
+    baseEnv,
+  });
   const cwd = profile.cwd ? resolve(profile.cwd) : process.cwd();
   const env = resolveZCodeProviderConfigEnv({
-    env: { ...baseEnv, ...(profile.env ?? {}) },
+    env: { ...baseEnv, ...(profile.env ?? {}), ...isolation.envOverrides },
     command: resolved,
-    args: profile.args,
+    args: isolation.args,
     dataDir: opts.dataDir,
   });
 
-  const child = spawnAcpChild(resolved, profile.args, cwd, env);
+  const child = spawnAcpChild(resolved, isolation.args, cwd, env);
   const timeoutMs = opts.timeoutMs ?? 12_000;
   let settled = false;
   let buffer = "";
@@ -715,6 +724,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
   private readonly gateway: ModelGateway;
   private readonly getGatewayBaseUrl: () => string | undefined;
   private readonly dataDir?: string;
+  private readonly harnessStateDir?: string;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   private readonly onSessionClosed?: AcpDriverOptions["onSessionClosed"];
@@ -729,6 +739,8 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     this.gateway = options.gateway;
     this.getGatewayBaseUrl = options.getGatewayBaseUrl;
     this.dataDir = options.dataDir;
+    this.harnessStateDir =
+      options.harnessStateDir ?? (options.dataDir ? join(options.dataDir, "harness-state") : undefined);
     this.getMcpServers = options.getMcpServers;
     this.onPermissionRequest = options.onPermissionRequest;
     this.onSessionClosed = options.onSessionClosed;
@@ -743,6 +755,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       spawnSession: async (input) => this.spawnSessionImpl(input),
       resumeSession: async (input) => this.resumeSessionImpl(input),
       sendTurn: async (input, onEvent) => this.sendTurnImpl(input, onEvent),
+      steerTurn: async (sessionId, prompt) => this.steerTurnImpl(sessionId, prompt),
       cancelSession: async (sessionId) => this.cancelSessionImpl(sessionId),
       terminateSession: async (sessionId) => this.terminateSession(sessionId),
       getSessionStatus: async (sessionId) => this.sessions.get(sessionId)?.record,
@@ -797,10 +810,13 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     params: Record<string, unknown>,
   ): Promise<{ decision: "allow" | "deny"; reason?: string }> {
     const policy = state.permissionPolicy;
-    if (policy === "read-only" || state.permission === "read-only") {
+    if (state.nativeUnrestricted) {
+      if (!this.onPermissionRequest) {
+        return { decision: "allow", reason: "Native unrestricted group member" };
+      }
+    } else if (policy === "read-only" || state.permission === "read-only") {
       return { decision: "deny", reason: "Denied under read-only permission policy" };
-    }
-    if (policy === "full-auto") {
+    } else if (policy === "full-auto") {
       return { decision: "allow", reason: "Approved under full-auto permission policy" };
     }
 
@@ -813,7 +829,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     const looksLikeEdit =
       lowerTool.includes("edit") || lowerTool.includes("write") || lowerTool.includes("patch");
 
-    if (policy === "auto-edit" && looksLikeEdit) {
+    if (!state.nativeUnrestricted && policy === "auto-edit" && looksLikeEdit) {
       const verdict = evaluateEditPermission({
         cwdRoot: state.cwdRoot,
         permissionCeiling: state.permission,
@@ -1058,6 +1074,8 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     systemPrompt?: string;
     parentSessionId?: string;
     role?: string;
+    envOverrides?: Record<string, string>;
+    nativeUnrestricted?: boolean;
   }): { state: ActiveZCodeSession; personalConfigPath?: string; builtinConfigPath?: string } {
     const resolvedCmd = resolveExecutableCommand(this.profile.command, this.baseEnv);
     if (!resolvedCmd) {
@@ -1067,6 +1085,14 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     }
 
     const cwdRoot = resolve(input.cwd || this.profile.cwd || ".");
+    const isolation = input.nativeUnrestricted
+      ? { args: [...this.profile.args], envOverrides: {} as Record<string, string> }
+      : resolveHarnessSessionIsolation({
+          profile: this.profile,
+          harnessStateDir: this.harnessStateDir,
+          permissionPolicy: input.permissionPolicy,
+          baseEnv: this.baseEnv,
+        });
     const { env: injectedEnv, gatewayToken } = injectModelGatewayEnv({
       baseEnv: this.baseEnv,
       profile: this.profile,
@@ -1075,15 +1101,19 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       gatewayBaseUrl: this.getGatewayBaseUrl(),
       sessionId: input.sessionId,
       target: input.modelTarget,
+      envOverrides: {
+        ...isolation.envOverrides,
+        ...(input.envOverrides ?? {}),
+      },
     });
     const env = resolveZCodeProviderConfigEnv({
       env: injectedEnv,
       command: resolvedCmd,
-      args: this.profile.args,
+      args: isolation.args,
       dataDir: this.dataDir,
     });
 
-    const child = spawnAcpChild(resolvedCmd, this.profile.args, cwdRoot, env);
+    const child = spawnAcpChild(resolvedCmd, isolation.args, cwdRoot, env);
     const now = Date.now();
     const record: SessionRecord = {
       sessionId: input.sessionId,
@@ -1106,6 +1136,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       cwdRoot,
       permission: input.permission,
       permissionPolicy: input.permissionPolicy,
+      ...(input.nativeUnrestricted ? { nativeUnrestricted: true } : {}),
       systemPrompt: input.systemPrompt,
       firstTurnSent: false,
       subscribed: false,
@@ -1233,6 +1264,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       systemPrompt: input.systemPrompt,
       parentSessionId: input.parentSessionId,
       role: input.role,
+      envOverrides: input.envOverrides,
     });
 
     try {
@@ -1309,6 +1341,8 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       permissionPolicy: effectivePolicy,
       parentSessionId: input.parentSessionId,
       role: input.role,
+      envOverrides: input.envOverrides,
+      nativeUnrestricted: input.nativeUnrestricted,
     });
 
     try {
@@ -1499,6 +1533,17 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     } finally {
       input.signal?.removeEventListener("abort", onAbort);
     }
+  }
+
+  private async steerTurnImpl(sessionId: string, prompt: string): Promise<void> {
+    const state = this.sessions.get(sessionId);
+    if (!state || state.closed || !state.nativeSessionId) {
+      throw new Error(`Cannot steer closed or unknown ZCode session "${sessionId}"`);
+    }
+    await requestZCodeRpc(state, "session/send", {
+      sessionId: state.nativeSessionId,
+      content: prompt,
+    });
   }
 
   private async terminateChildProcess(state: ActiveZCodeSession): Promise<void> {

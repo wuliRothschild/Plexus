@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRightLeft, Check, Globe, LayoutGrid, Palette, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { ArrowRightLeft, Check, Globe, LayoutGrid, Palette, RotateCcw, Settings } from "lucide-react";
 import {
   DEFAULT_HANDOFF_BUDGET_RATIO,
   MAX_HANDOFF_BUDGET_RATIO,
@@ -155,10 +155,7 @@ export function SettingsView({
 
   return (
     <div className="plexus-stage-root plexus-settings-layout plexus-view-enter">
-      <WorkbenchViewHeader
-        icon={<SlidersHorizontal size={15} />}
-        title={msg.title}
-      />
+      <WorkbenchViewHeader icon={<Settings size={15} />} title={msg.title} accent="slate" />
 
       {/* 1. Appearance: Live Theme Swatches + Live Animated Motion Comparison Lab */}
       <CollapsiblePanel

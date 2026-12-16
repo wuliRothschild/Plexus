@@ -1,0 +1,82 @@
+import type { SubagentRoutingPolicy } from "@plexus/protocol";
+
+const HOST_CADENCE: Record<string, string> = {
+  agy: "Run `plexus wait` as a background command while subagents run. When it exits with code 0, run `plexus inbox`, then start `plexus wait` again if tasks remain.",
+  antigravity:
+    "Run `plexus wait` as a background command while subagents run. When it exits with code 0, run `plexus inbox`, then start `plexus wait` again if tasks remain.",
+  claude:
+    "Run `plexus wait` as a background command. When it exits with code 0, run `plexus inbox` and restart `plexus wait` while tasks remain active.",
+  codex:
+    "Run `plexus wait` in a background shell session while tasks run, then collect delivered items once with `plexus inbox`.",
+  zcode:
+    "Keep one background command running `plexus wait` while tasks are active. Collect unread results with `plexus inbox` and restart `plexus wait` until exit code 4.",
+  dsh: "Use `plexus wait` to block without consuming cursors, then run `plexus inbox` once when exit code 0 is returned.",
+  "kimi-code":
+    "Use `plexus wait` to block without consuming cursors, then collect exact-once updates via `plexus inbox`.",
+  hermes:
+    "Use `plexus wait` to block without consuming cursors, then collect exact-once updates via `plexus inbox`.",
+  opencode:
+    "Use `plexus wait` to block without consuming cursors, then collect exact-once updates via `plexus inbox`.",
+};
+
+/**
+ * Renders the concise on-demand bridge guide for `plexus guide --host <host>`.
+ */
+export function renderBridgeGuide(
+  rawHost: string | undefined,
+  policy: SubagentRoutingPolicy,
+): string {
+  const host = (rawHost?.trim().toLowerCase() || "generic").replace(/^kimi$/, "kimi-code");
+  const cadence =
+    HOST_CADENCE[host] ??
+    "Run `plexus wait` to block until actionable events arrive, then run `plexus inbox` to collect them exact-once.";
+
+  const exemptList = policy.exemptBuiltins.length > 0 ? policy.exemptBuiltins.join(", ") : "(none)";
+  const defaultSummary =
+    policy.mode === "native"
+      ? `Routing mode: native | Built-in subagents stay native with zero interception; pass <harness> or --model explicitly when invoking Plexus Bridge (omitted targets are rejected).`
+      : policy.mode === "plexus_only"
+        ? `Routing mode: plexus_only | Default target: ${policy.defaultTarget ?? "(unset)"} | Default tier: ${policy.defaultTier} | Exempt built-ins: ${exemptList} | All non-exempt subagents route through Plexus.`
+        : `Routing mode: plexus_default | Default target: ${policy.defaultTarget ?? "(unset)"} | Default tier: ${policy.defaultTier} | Exempt built-ins: ${exemptList} | Unspecified subagents route through Plexus; explicit host-native model/runtime requests stay native.`;
+
+  const dispatchLines =
+    policy.mode === "native"
+      ? [
+          '  plexus spawn <harness> "Review auth diff." --tier read --name rev',
+          '  plexus spawn --model <harness:provider/model$effort> "Inspect parser edge cases."',
+          "  plexus spawn <harness> -f task.md                    # read prompt from file (`-` for stdin)",
+        ]
+      : [
+          '  plexus spawn "Inspect parser edge cases."            # routes to configured default target',
+          '  plexus spawn <harness> "Review auth diff." --tier read --name rev',
+          "  plexus spawn -f task.md                              # read prompt from file (`-` for stdin)",
+        ];
+
+  return [
+    "plexus bridge: delegate subagent tasks over the shared local PlexusDaemon.",
+    defaultSummary,
+    "",
+    "Dispatch",
+    ...dispatchLines,
+    "  Options: --harness, --model, --effort, --tier <read|work|full>, --name, --role, --cwd, --timeout 30m",
+    "  plexus models [--refresh]                            # list configured harnesses and models",
+    "",
+    "Wait and collect",
+    "  plexus wait [--timeout 5m] [--task <id|alias>]       # blocks without consuming cursors",
+    "  plexus inbox [--max-tokens 4500] [--task <id|alias>] # collects unread events exact-once",
+    `  Host cadence (${host}): ${cadence}`,
+    "  Exit codes: 0 ready/success, 1 error, 3 wait timed out, 4 nothing unread and nothing running.",
+    "",
+    "Steer, resume, message, and approve",
+    '  plexus send <id|alias> "Also update tests."          # live steer, queue, or native resume',
+    "  plexus send <id|alias> --tier work                   # change tier when idle",
+    '  plexus reply <qid> "Use WAL mode."                   # answer a subagent question',
+    '  plexus tell <sibling> "Schema updated."              # sibling note (quiet parent CC)',
+    "  plexus approve <reqId> | plexus deny <reqId>         # single-use tool approval",
+    "  plexus status [id|alias] | plexus result <id|alias> | plexus cancel <id|alias>",
+    "",
+    "Identity and safety",
+    "  Host session env vars identify your caller automatically; pass `--caller <host>:<id>` over ssh/containers.",
+    "  Bridged subagents receive PLEXUS_BRIDGE_TASK_ID automatically and cannot escalate permissions or stop the daemon.",
+  ].join("\n");
+}

@@ -45,6 +45,7 @@ const WAKEUP_EVENT_KINDS = [
   "workflow.notification",
   "workflow.approval_resolved",
   "interaction.human_responded",
+  "group.native_wakeup",
 ] as const;
 
 const WAKEUP_EVENT_KIND_SET: ReadonlySet<string> = new Set(WAKEUP_EVENT_KINDS);
@@ -424,6 +425,70 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
       summary,
       `请据此继续执行。`,
       `</interaction-decision>`,
+    ].join("\n");
+  }
+
+  if (envelope.type === "group.native_wakeup") {
+    const groupId = typeof payload.groupId === "string" ? payload.groupId.trim() : "";
+    const groupName = typeof payload.groupName === "string" && payload.groupName ? payload.groupName : groupId;
+    const boardId = typeof payload.boardId === "string" ? payload.boardId.trim() : "";
+    const channel = typeof payload.channel === "string" && payload.channel ? payload.channel : "main";
+    const seq = typeof payload.seq === "number" ? payload.seq : 0;
+    const fromAlias = typeof payload.fromAlias === "string" && payload.fromAlias ? payload.fromAlias : "用户";
+    const targetAlias = typeof payload.targetAlias === "string" && payload.targetAlias ? payload.targetAlias : "member";
+    const body = typeof payload.body === "string" ? payload.body : "";
+    const roster = Array.isArray(payload.roster)
+      ? payload.roster.filter((item): item is string => typeof item === "string")
+      : [];
+    const skills = Array.isArray(payload.skills)
+      ? payload.skills.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      : [];
+    const images = Array.isArray(payload.images)
+      ? payload.images.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      : [];
+    const files = Array.isArray(payload.files)
+      ? payload.files.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      : [];
+    if (!groupId || (!body.trim() && images.length === 0 && files.length === 0)) return undefined;
+
+    const attachmentLines: string[] = [];
+    if (skills.length > 0) {
+      attachmentLines.push(`调用 Skill：${skills.map((s) => `/${s}`).join("、")}`);
+    }
+    if (images.length > 0) {
+      attachmentLines.push(
+        `附带图片（可用 read_file 直接查看）：`,
+        ...images.map((img, i) => {
+          const name = typeof img.name === "string" ? img.name : `image-${i + 1}`;
+          const mime = typeof img.mimeType === "string" ? img.mimeType : "image/*";
+          const filePath = typeof img.path === "string" ? img.path : "";
+          return `  - ${name} (${mime})${filePath ? ` -> ${filePath}` : ""}`;
+        }),
+      );
+    }
+    if (files.length > 0) {
+      attachmentLines.push(
+        `附带文件（可用 read_file 直接查看）：`,
+        ...files.map((f, i) => {
+          const name = typeof f.name === "string" ? f.name : `file-${i + 1}`;
+          const mime = typeof f.mimeType === "string" ? f.mimeType : "";
+          const filePath = typeof f.path === "string" ? f.path : "";
+          return `  - ${name}${mime ? ` (${mime})` : ""}${filePath ? ` -> ${filePath}` : ""}`;
+        }),
+      );
+    }
+
+    return [
+      `<plexus-group-message group_id="${groupId}" group_name="${groupName}"${boardId ? ` board_id="${boardId}"` : ""} channel="${channel}" seq="${seq}" from="${fromAlias}" to="@${targetAlias}">`,
+      ...(roster.length > 0 ? [`群成员：${roster.join("、")}`] : []),
+      ...(boardId ? [`共享看板：${boardId}（可用 plexus_kanban 读写任务卡片；需要拆分并行子任务时可用 plexus_bridge 派发隔离子代理）`] : []),
+      "",
+      `来自 ${fromAlias} 的群消息（#${seq} · #${channel}）：`,
+      body.trim() ? body : "（仅附件消息）",
+      ...(attachmentLines.length > 0 ? ["", ...attachmentLines] : []),
+      "",
+      `你完整保留当前会话的全部原生权限与能力。请直接协作处理后，通过 plexus_group(action: "post", groupId: "${groupId}", channel: "${channel}", fromKind: "member", fromAlias: "${targetAlias}", body: "...") 在群内回复（支持 @成员、@全体 或 @#频道 继续协同）。`,
+      `</plexus-group-message>`,
     ].join("\n");
   }
 
@@ -1290,6 +1355,11 @@ export async function startPlexusSidecarServer(
 
   const resolveWakeTarget = (envelope: BusEventEnvelope): string => {
     const payload = envelope.payload ?? {};
+    const explicitTargetConv =
+      typeof payload.targetConversationId === "string" ? payload.targetConversationId.trim() : "";
+    if (explicitTargetConv) {
+      return explicitTargetConv;
+    }
     const interaction =
       typeof payload.interaction === "object" && payload.interaction !== null
         ? (payload.interaction as Record<string, unknown>)
@@ -1345,10 +1415,15 @@ export async function startPlexusSidecarServer(
       }
       attempts += 1;
       try {
+        const envelopeProjectId =
+          typeof envelope.payload?.projectId === "string" && envelope.payload.projectId.trim()
+            ? envelope.payload.projectId.trim()
+            : undefined;
+        const resolvedProjectId = envelopeProjectId ?? activeProjectId;
         await wakeHandler({
           conversationId: targetConvId,
           message,
-          ...(activeProjectId ? { projectId: activeProjectId } : {}),
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
         });
         pendingFailedWakeups.delete(seq);
         markDeliveredSeq(seq);

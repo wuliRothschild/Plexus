@@ -279,16 +279,28 @@ pub fn resolve_cli_entrypoint() -> Option<PathBuf> {
         }
     }
 
-    let dev_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("packages")
-        .join("cli")
-        .join("dist")
-        .join("index.js");
-    if dev_candidate.exists() {
-        return Some(dev_candidate);
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate = ancestor.join("packages").join("cli").join("dist").join("index.js");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let dev_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("packages")
+            .join("cli")
+            .join("dist")
+            .join("index.js");
+        if dev_candidate.exists() {
+            return Some(dev_candidate);
+        }
     }
 
     None

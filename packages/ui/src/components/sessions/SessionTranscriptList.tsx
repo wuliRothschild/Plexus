@@ -1,45 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  ArrowDown,
-  Brain,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  Copy,
-  FileCode2,
-  Loader2,
-  Terminal,
-  X,
-  XCircle,
-} from "lucide-react";
+import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight } from "lucide-react";
 import type { SessionTranscriptEntry } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
-import { ResizableViewport } from "../layout/ResizableViewport.js";
 import { MarkdownBlocks } from "./MarkdownBlocks.js";
+import {
+  AttachmentDisplayStrip,
+  ImageLightbox,
+  ReasoningBlock,
+  ToolCallCard,
+  isLongPrompt,
+  type MergedToolCallItem,
+} from "./TranscriptPrimitives.js";
 
 export interface SessionTranscriptListProps {
   entries: SessionTranscriptEntry[];
   fallbackStreamText?: string;
   isRunning?: boolean;
-}
-
-interface MergedToolCallItem {
-  kind: "merged_tool";
-  id: string;
-  callId: string;
-  toolName: string;
-  title?: string;
-  toolKind?: string;
-  target?: string;
-  arguments?: unknown;
-  status: "running" | "completed" | "failed";
-  output?: string;
-  error?: string;
-  durationMs?: number;
 }
 
 type DisplayTranscriptItem = SessionTranscriptEntry | MergedToolCallItem;
@@ -106,222 +83,6 @@ function mergeToolCalls(entries: SessionTranscriptEntry[]): DisplayTranscriptIte
   return out;
 }
 
-function isLongPrompt(text: string): boolean {
-  if (text.length > 480) return true;
-  let lineCount = 1;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 10) {
-      lineCount += 1;
-      if (lineCount > 8) return true;
-    }
-  }
-  return false;
-}
-
-function CopyTextButton({
-  value,
-  copyLabel,
-  copiedLabel,
-}: {
-  value: string;
-  copyLabel: string;
-  copiedLabel: string;
-}) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(value).catch(() => {});
-    }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
-
-  return (
-    <button
-      type="button"
-      className="sc-copy-mini"
-      onClick={handleCopy}
-      title={copied ? copiedLabel : copyLabel}
-    >
-      {copied ? <Check size={11} /> : <Copy size={11} />}
-      <span>{copied ? copiedLabel : copyLabel}</span>
-    </button>
-  );
-}
-
-function ToolCallCard({ item }: { item: MergedToolCallItem }) {
-  const locale = usePlexusStore((s) => s.locale);
-  const msg = getMessages(locale).sessions;
-  const [open, setOpen] = useState(item.status === "failed");
-
-  const statusIcon =
-    item.status === "running" ? (
-      <Loader2 size={12} className="plexus-spin" style={{ color: "var(--plexus-accent)" }} />
-    ) : item.status === "completed" ? (
-      <CheckCircle2 size={12} style={{ color: "var(--plexus-green, #7aae66)" }} />
-    ) : (
-      <XCircle size={12} style={{ color: "var(--plexus-red, #e06c75)" }} />
-    );
-
-  const formattedArgs = useMemo(() => {
-    if (item.arguments === undefined) return undefined;
-    try {
-      return typeof item.arguments === "string"
-        ? item.arguments
-        : JSON.stringify(item.arguments, null, 2);
-    } catch {
-      return String(item.arguments);
-    }
-  }, [item.arguments]);
-
-  return (
-    <div
-      className={`sc-tool-card ${item.status === "running" ? "is-running" : ""}`}
-      data-testid="session-tool-card"
-      data-tool-status={item.status}
-    >
-      {item.status === "running" ? <span className="sc-tool-progress" aria-hidden="true" /> : null}
-      <button
-        type="button"
-        className="sc-tool-head"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="plexus-row-gap" style={{ gap: 7, minWidth: 0 }}>
-          {statusIcon}
-          <Terminal size={12} style={{ color: "var(--plexus-muted)", flexShrink: 0 }} />
-          <strong style={{ fontSize: 12 }}>{item.title || item.toolName}</strong>
-          {item.target ? (
-            <code
-              className="plexus-path-trunc"
-              style={{ maxWidth: 340, fontSize: 11, color: "var(--plexus-muted)" }}
-            >
-              {item.target}
-            </code>
-          ) : null}
-        </span>
-        <span className="plexus-row-gap" style={{ gap: 6, flexShrink: 0 }}>
-          {item.durationMs !== undefined ? (
-            <span className="plexus-mono-muted" style={{ fontSize: 11 }}>
-              <Clock size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
-              {item.durationMs}ms
-            </span>
-          ) : null}
-          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-        </span>
-      </button>
-
-      {open ? (
-        <div className="sc-tool-body">
-          {formattedArgs ? (
-            <div className="sc-tool-section">
-              <div className="plexus-row-between" style={{ gap: 8 }}>
-                <span className="plexus-section-label">{msg.argsLabel}</span>
-                <CopyTextButton
-                  value={formattedArgs}
-                  copyLabel={msg.copyCodeBtn}
-                  copiedLabel={msg.copiedCodeBtn}
-                />
-              </div>
-              <ResizableViewport
-                storageKey="session-tool-args"
-                defaultHeight={280}
-                minHeight={110}
-                className="sc-tool-viewport"
-              >
-                <pre className="sc-tool-pre">
-                  <code>{formattedArgs}</code>
-                </pre>
-              </ResizableViewport>
-            </div>
-          ) : null}
-          {item.output ? (
-            <div className="sc-tool-section">
-              <div className="plexus-row-between" style={{ gap: 8 }}>
-                <span className="plexus-section-label">{msg.outputLabel}</span>
-                <CopyTextButton
-                  value={item.output}
-                  copyLabel={msg.copyCodeBtn}
-                  copiedLabel={msg.copiedCodeBtn}
-                />
-              </div>
-              <ResizableViewport
-                storageKey="session-tool-output"
-                defaultHeight={300}
-                minHeight={110}
-                className="sc-tool-viewport"
-              >
-                <pre className="sc-tool-pre is-wrap">
-                  <code>{item.output}</code>
-                </pre>
-              </ResizableViewport>
-            </div>
-          ) : null}
-          {item.error ? (
-            <div className="sc-tool-section">
-              <div className="plexus-row-between" style={{ gap: 8 }}>
-                <span className="plexus-section-label" style={{ color: "var(--plexus-red, #e06c75)" }}>
-                  {msg.errorLabel}
-                </span>
-                <CopyTextButton
-                  value={item.error}
-                  copyLabel={msg.copyCodeBtn}
-                  copiedLabel={msg.copiedCodeBtn}
-                />
-              </div>
-              <ResizableViewport
-                storageKey="session-tool-error"
-                defaultHeight={260}
-                minHeight={110}
-                className="sc-tool-viewport"
-              >
-                <pre className="sc-tool-pre is-wrap is-error">
-                  <code>{item.error}</code>
-                </pre>
-              </ResizableViewport>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function ReasoningBlock({ text }: { text: string }) {
-  const locale = usePlexusStore((s) => s.locale);
-  const msg = getMessages(locale).sessions;
-  const [open, setOpen] = useState(false);
-
-  return (
-    <div className="sc-thinking-box" data-testid="session-thinking-block">
-      <button
-        type="button"
-        className="sc-thinking-toggle"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="plexus-row-gap" style={{ gap: 6 }}>
-          <Brain size={12} style={{ color: "var(--plexus-accent)" }} />
-          <span>{msg.thinkingTitle}</span>
-          <span className="plexus-mono-muted">({text.length} chars)</span>
-        </span>
-        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-      </button>
-      {open ? (
-        <ResizableViewport
-          storageKey="session-thinking"
-          defaultHeight={280}
-          minHeight={110}
-          className="sc-thinking-viewport"
-        >
-          <div className="sc-thinking-body">{text}</div>
-        </ResizableViewport>
-      ) : null}
-    </div>
-  );
-}
-
 function UserMessageCard({
   item,
   expandLabel,
@@ -357,9 +118,11 @@ function UserMessageCard({
           ) : null}
         </div>
       ) : null}
-      <div className={`sc-user-text ${long && !expanded ? "is-collapsed" : ""}`}>
-        {item.text}
-      </div>
+      {item.text ? (
+        <div className={`sc-user-text ${long && !expanded ? "is-collapsed" : ""}`}>
+          {item.text}
+        </div>
+      ) : null}
       {long ? (
         <button
           type="button"
@@ -372,47 +135,20 @@ function UserMessageCard({
           {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
         </button>
       ) : null}
-      {item.images && item.images.length > 0 ? (
-        <div className="sc-attach-strip" style={{ marginTop: 8 }}>
-          {item.images.map((img, i) => {
-            const name = img.name ?? `image.${img.mimeType.split("/")[1] ?? "png"}`;
-            return img.dataUrl ? (
-              <button
-                key={i}
-                type="button"
-                className="sc-attach-chip is-clickable"
-                onClick={() => onPreviewImage(img.dataUrl!, name)}
-              >
-                <img className="sc-attach-thumb" src={img.dataUrl} alt={name} />
-                <span>{name}</span>
-              </button>
-            ) : (
-              <span key={i} className="sc-attach-chip">
-                <span>{name}</span>
-              </span>
-            );
-          })}
-        </div>
-      ) : null}
-      {item.files && item.files.length > 0 ? (
-        <div className="sc-attach-strip" style={{ marginTop: 8 }}>
-          {item.files.map((f, i) => (
-            <span key={i} className="sc-attach-chip">
-              <FileCode2 size={12} />
-              <span>{f.name}</span>
-            </span>
-          ))}
-        </div>
-      ) : null}
+      <AttachmentDisplayStrip
+        images={item.images}
+        files={item.files}
+        showSkills={false}
+        onPreviewImage={onPreviewImage}
+      />
     </div>
   );
 }
 
 /**
- * Structured ZCode-faithful session conversation view rendering centered reading-width
- * user prompt cards (with collapsible long prompts & image lightbox), collapsible thinking
- * blocks, merged tool call cards with copper progress sweep, Markdown responses, compact
- * token usage pills, system notices, and sticky bottom auto-scroll.
+ * Structured session conversation view rendering centered reading-width user prompt cards
+ * (with collapsible long prompts & image lightbox), collapsible thinking blocks, merged tool
+ * call cards with copper progress sweep, Markdown responses, system notices, and sticky bottom auto-scroll.
  */
 export function SessionTranscriptList({
   entries,
@@ -441,15 +177,6 @@ export function SessionTranscriptList({
     if (!el || !nearBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
   }, [displayItems.length, fallbackStreamText]);
-
-  useEffect(() => {
-    if (!lightboxImage || typeof window === "undefined") return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightboxImage(null);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxImage]);
 
   const scrollToBottom = () => {
     const el = scrollRef.current;
@@ -555,31 +282,11 @@ export function SessionTranscriptList({
         </button>
       ) : null}
 
-      {lightboxImage ? (
-        <div
-          className="sc-lightbox-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={lightboxImage.alt}
-          onClick={() => setLightboxImage(null)}
-        >
-          <div className="sc-lightbox-card" onClick={(e) => e.stopPropagation()}>
-            <div className="plexus-row-between" style={{ gap: 10 }}>
-              <span className="plexus-mono-muted">{lightboxImage.alt}</span>
-              <button
-                type="button"
-                className="plexus-btn-xs"
-                aria-label={msg.closeLightbox}
-                onClick={() => setLightboxImage(null)}
-              >
-                <X size={12} />
-                <span>{msg.closeLightbox}</span>
-              </button>
-            </div>
-            <img className="sc-lightbox-img" src={lightboxImage.src} alt={lightboxImage.alt} />
-          </div>
-        </div>
-      ) : null}
+      <ImageLightbox
+        image={lightboxImage}
+        closeLabel={msg.closeLightbox}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 }

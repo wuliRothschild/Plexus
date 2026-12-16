@@ -5,8 +5,10 @@ import {
   defaultPersistedAppSettings,
   HandoffPolicySchema,
   PersistedAppSettingsSchema,
+  SubagentRoutingPolicySchema,
   type HandoffPolicy,
   type PersistedAppSettings,
+  type SubagentRoutingPolicy,
 } from "@plexus/protocol";
 
 export { PersistedAppSettingsSchema, defaultPersistedAppSettings, type PersistedAppSettings };
@@ -52,6 +54,13 @@ export class AppSettingsStore {
   updateHandoff(policy: HandoffPolicy): HandoffPolicy {
     const validated = HandoffPolicySchema.parse(policy);
     this.current = { ...this.current, handoff: validated };
+    this.persist();
+    return validated;
+  }
+
+  updateSubagentRouting(policy: SubagentRoutingPolicy): SubagentRoutingPolicy {
+    const validated = SubagentRoutingPolicySchema.parse(policy);
+    this.current = { ...this.current, subagentRouting: validated };
     this.persist();
     return validated;
   }

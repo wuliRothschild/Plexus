@@ -287,5 +287,25 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
       'class="plexus-status-dot" data-running="false" style="background-color:var(--plexus-green)"',
     );
     expect(connectedIdleHtml).not.toContain("plexus-shimmer-text");
+
+    // In Tauri desktop shell, topbar NEVER renders manual token input box even while reconnecting
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = {
+        location: { search: "", origin: "http://tauri.localhost" },
+        localStorage: { getItem: () => null, setItem: () => {} },
+        __TAURI__: { core: { invoke: async () => ({ url: "http://127.0.0.1:4242", token: "t" }) } },
+      };
+      usePlexusStore.setState({ connected: false, locale: "zh-CN" });
+      const tauriHtml = renderToString(React.createElement(App, { initialTab: "groups" }));
+      expect(tauriHtml).toContain('data-testid="topbar-connection-pill"');
+      expect(tauriHtml).not.toContain('type="password"');
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });

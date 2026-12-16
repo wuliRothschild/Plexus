@@ -4,3 +4,6 @@ export * from "./harnesses.js";
 export * from "./settings.js";
 export * from "./mcp-importer.js";
 export * from "./host-permissions.js";
+export * from "./routing-hook.js";
+export * from "./host-integrations.js";
+export * from "./host-registration.js";
