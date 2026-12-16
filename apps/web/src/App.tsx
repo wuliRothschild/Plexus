@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type {
   AdapterCapabilities,
   AppearanceSettings,
+  BridgeRuntimeSettings,
+  GatewayTimeoutSettings,
   HandoffPolicy,
   HarnessProfile,
   RuntimeModelCatalogEntry,
@@ -430,6 +432,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [gatewayBaseUrl, setGatewayBaseUrl] = useState<string>("");
   const [handoffPolicy, setHandoffPolicy] = useState<HandoffPolicy | undefined>();
+  const [bridgeSettings, setBridgeSettings] = useState<BridgeRuntimeSettings | undefined>();
+  const [gatewaySettings, setGatewaySettings] = useState<GatewayTimeoutSettings | undefined>();
   const [subagentRouting, setSubagentRouting] = useState<SubagentRoutingPolicy | undefined>();
   const [hostIntegrations, setHostIntegrations] = useState<HostIntegrationStatusItem[]>([]);
   const [mcpPreview, setMcpPreview] = useState<HostMcpImportPreview | undefined>();
@@ -564,6 +568,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     setHarnesses(snap.harnesses.harnesses ?? []);
     if (snap.harnesses.gatewayBaseUrl) setGatewayBaseUrl(snap.harnesses.gatewayBaseUrl);
     setHandoffPolicy(snap.handoff.handoff);
+    setBridgeSettings(snap.bridgeSettings.bridge);
+    setGatewaySettings(snap.gatewaySettings.gateway);
     setSubagentRouting(snap.subagentRouting.subagentRouting);
     setHostIntegrations(snap.hostIntegrations.hosts ?? []);
     setMcpPreview(snap.mcp);
@@ -1298,6 +1304,31 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               }
               onSelectTeam={(teamId) => setSelectedTeamId(teamId)}
               onSelectSession={(sessionId) => setSelectedSessionId(sessionId)}
+              onCancelSession={(sessionId) =>
+                void client
+                  .cancelSession(sessionId)
+                  .then(() => hydrateAll())
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+              }
+              onDeleteSession={(sessionId) =>
+                void client
+                  .deleteSession(sessionId)
+                  .then(() => {
+                    const remaining = usePlexusStore
+                      .getState()
+                      .sessions.filter((s) => s.sessionId !== sessionId);
+                    usePlexusStore.getState().removeSession(sessionId);
+                    setSelectedSessionId((prev) =>
+                      prev === sessionId ? remaining[0]?.sessionId : prev,
+                    );
+                    setStatusNote(msg.sessions.deletedNotice);
+                  })
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+              }
+              onCopySessionId={(sessionId) => {
+                void navigator.clipboard?.writeText(sessionId).catch(() => {});
+                setStatusNote(msg.sessions.copiedSessionId);
+              }}
               onSelectProjectCwd={(cwd) => store.setSelectedProjectCwd(cwd)}
               onChangeSearch={(q) => store.setWorkflowSearch(q)}
               onStopRun={(runId) => void handleStopRun(runId)}
@@ -1880,6 +1911,21 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   onCancelSession={(sid) =>
                     void client.cancelSession(sid).then(() => hydrateAll())
                   }
+                  onDeleteSession={async (sid) => {
+                    try {
+                      await client.deleteSession(sid);
+                      const remaining = usePlexusStore
+                        .getState()
+                        .sessions.filter((s) => s.sessionId !== sid);
+                      usePlexusStore.getState().removeSession(sid);
+                      setSelectedSessionId((prev) =>
+                        prev === sid ? remaining[0]?.sessionId : prev,
+                      );
+                      setStatusNote(msg.sessions.deletedNotice);
+                    } catch (err) {
+                      setStatusNote(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
                   onSendMessage={(to, body) =>
                     void client.sendMessage(to, body).then(() => hydrateAll())
                   }
@@ -1962,6 +2008,16 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   onSaveHandoffPolicy={async (policy) => {
                     const res = await client.saveHandoffPolicy(policy);
                     setHandoffPolicy(res.handoff);
+                  }}
+                  bridgeSettings={bridgeSettings}
+                  onSaveBridgeSettings={async (next) => {
+                    const res = await client.saveBridgeSettings(next);
+                    setBridgeSettings(res.bridge);
+                  }}
+                  gatewaySettings={gatewaySettings}
+                  onSaveGatewaySettings={async (next) => {
+                    const res = await client.saveGatewaySettings(next);
+                    setGatewaySettings(res.gateway);
                   }}
                   onResetLayout={() => {
                     setLayout(DEFAULT_LAYOUT);

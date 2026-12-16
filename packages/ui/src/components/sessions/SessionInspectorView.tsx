@@ -1,5 +1,5 @@
-import React, { useCallback, useMemo, useState } from "react";
-import { Activity, Cpu, ExternalLink, Folder, GripVertical, Square, Terminal } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Activity, Cpu, ExternalLink, Folder, GripVertical, Square, Terminal, Trash2 } from "lucide-react";
 import type {
   AgentMessage,
   RuntimeModelCatalogEntry,
@@ -10,6 +10,7 @@ import type {
 } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ContextMenu } from "../layout/ContextMenu.js";
 import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
 import { ModelSwitchModal } from "./ModelSwitchModal.js";
@@ -34,6 +35,7 @@ export interface SessionInspectorViewProps {
   onOpenNativeSession?: (nativeSessionId: string, harnessId: string) => void;
   onOpenSessionNative?: (session: SessionRecord) => Promise<void> | void;
   onCancelSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => Promise<void> | void;
   onSendMessage?: (toSessionId: string, body: string) => void;
   onSendTurn?: (sessionId: string, req: SessionTurnRequest) => Promise<void> | void;
   onSwitchModel?: (sessionId: string, targetModel: string) => Promise<void> | void;
@@ -96,6 +98,7 @@ export function SessionInspectorView({
   onOpenNativeSession,
   onOpenSessionNative,
   onCancelSession,
+  onDeleteSession,
   onSendMessage,
   onSendTurn,
   onSwitchModel,
@@ -103,6 +106,12 @@ export function SessionInspectorView({
   const locale = usePlexusStore((s) => s.locale);
   const msg = getMessages(locale).sessions;
   const [switchModalOpen, setSwitchModalOpen] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [railMenu, setRailMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    setConfirmDeleteId(null);
+  }, [activeSessionId]);
 
   const getSessionId = useCallback((s: SessionRecord) => s.sessionId, []);
   const [orderedSessions, setOrderedSessionIds] = usePersistedOrder(
@@ -188,6 +197,11 @@ export function SessionInspectorView({
                     className={`sc-session-item plexus-sortable-item ${isSelected ? "is-active" : ""}`}
                     {...railSortable.getItemProps(s.sessionId)}
                     onClick={() => onSelectSession?.(s.sessionId)}
+                    onContextMenu={(e) => {
+                      if (!onDeleteSession && !onCancelSession) return;
+                      e.preventDefault();
+                      setRailMenu({ sessionId: s.sessionId, x: e.clientX, y: e.clientY });
+                    }}
                   >
                     <div className="plexus-row-between" style={{ gap: 6 }}>
                       <span className="plexus-row-nowrap" style={{ gap: 4, flex: 1 }}>
@@ -336,6 +350,48 @@ export function SessionInspectorView({
                       <span>{msg.cancelBtn}</span>
                     </button>
                   ) : null}
+                  {onDeleteSession ? (
+                    confirmDeleteId === selected.sessionId ? (
+                      <>
+                        <button
+                          type="button"
+                          className="plexus-btn-danger-xs"
+                          data-testid="session-confirm-delete-btn"
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            void onDeleteSession(selected.sessionId);
+                          }}
+                        >
+                          <Trash2 size={11} />
+                          <span>
+                            {selected.status === "running"
+                              ? msg.stopAndDeleteBtn
+                              : msg.confirmDeleteBtn}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="plexus-btn-xs"
+                          aria-label="Cancel delete"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          ×
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="plexus-btn-xs"
+                        data-testid="session-delete-btn"
+                        aria-label={msg.deleteBtn}
+                        title={msg.deleteBtn}
+                        onClick={() => setConfirmDeleteId(selected.sessionId)}
+                      >
+                        <Trash2 size={11} />
+                        <span>{msg.deleteBtn}</span>
+                      </button>
+                    )
+                  ) : null}
                 </div>
               </div>
 
@@ -388,6 +444,44 @@ export function SessionInspectorView({
           onClose={() => setSwitchModalOpen(false)}
         />
       ) : null}
+
+      {railMenu
+        ? (() => {
+            const target = orderedSessions.find((s) => s.sessionId === railMenu.sessionId);
+            if (!target) return null;
+            return (
+              <ContextMenu
+                open
+                x={railMenu.x}
+                y={railMenu.y}
+                ariaLabel={target.role || target.sessionId}
+                onClose={() => setRailMenu(null)}
+                items={[
+                  ...(target.status === "running" && onCancelSession
+                    ? [
+                        {
+                          id: "cancel",
+                          label: msg.cancelBtn,
+                          onSelect: () => onCancelSession(target.sessionId),
+                        },
+                      ]
+                    : []),
+                  ...(onDeleteSession
+                    ? [
+                        {
+                          id: "delete",
+                          label:
+                            target.status === "running" ? msg.stopAndDeleteBtn : msg.deleteBtn,
+                          danger: true,
+                          onSelect: () => void onDeleteSession(target.sessionId),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            );
+          })()
+        : null}
     </section>
   );
 }

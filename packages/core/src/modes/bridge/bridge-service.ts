@@ -13,22 +13,28 @@ import {
   BridgeWaitRequestSchema,
   bridgeTierToPermissions,
   canDelegateBridgeTier,
+  DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
+  DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
   packBridgeInboxItems,
   parseCallerIdentity,
   parseModelRef,
   type BridgeEventKind,
   type BridgeEventRecord,
   type BridgePermissionTier,
+  type BridgeRuntimeSettings,
   type BridgeTaskRecord,
   type BridgeTaskStatus,
   type ModelTarget,
   type PackedInboxItem,
+  type PermissionCeiling,
+  type PermissionPolicy,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
   type SessionRecord,
 } from "@plexus/protocol";
 import { permissionPolicyToBridgeTier } from "../../config/host-permissions.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
+import { parseNonNegativeIntEnv } from "../../gateway/timeout-policy.js";
 import { cleanupPlexusOwnedNativeSessionArtifacts } from "../../runtime/model-switch-service.js";
 import { recordTurnRuntimeEvent } from "../../runtime/turn-utils.js";
 import {
@@ -39,9 +45,30 @@ import {
 
 export interface BridgeServiceOptions {
   maxDepth?: number;
+  /** Optional explicit override for accepted queued+running tasks per caller (`0` = unlimited). */
   maxConcurrentPerCaller?: number;
+  /** Optional explicit override for simultaneously executing tasks per caller (`0` = unlimited). */
+  maxActivePerCaller?: number;
   defaultTimeoutMs?: number;
   stallTimeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface PendingBridgeSlot {
+  taskId: string;
+  sessionId: string;
+  caller: string;
+  harnessId: string;
+  prompt: string;
+  timeoutMs: number;
+  cwd: string;
+  modelTarget: ModelTarget;
+  permission: PermissionCeiling;
+  permissionPolicy: PermissionPolicy;
+  effectiveTier: BridgePermissionTier;
+  systemPrompt?: string;
+  parentSessionId?: string;
+  role: string;
 }
 
 interface RawBridgeTaskRow {
@@ -281,12 +308,16 @@ function decodeEventRow(row: RawBridgeEventRow): BridgeEventRecord {
  */
 export class BridgeService {
   readonly maxDepth: number;
-  readonly maxConcurrentPerCaller: number;
   readonly defaultTimeoutMs: number;
   readonly stallTimeoutMs: number;
   readonly notifiers = new HostNotifierRegistry();
 
+  private readonly maxConcurrentOverride?: number;
+  private readonly maxActiveOverride?: number;
+  private readonly env: NodeJS.ProcessEnv;
   private readonly activeRuns = new Map<string, ActiveBridgeRun>();
+  private readonly activeSlotCallers = new Map<string, string>();
+  private readonly pendingSlotQueue = new Map<string, PendingBridgeSlot>();
   private readonly activeLoops = new Set<Promise<void>>();
   private readonly pendingApprovals = new Map<string, PendingBridgeApproval>();
   private readonly waiters = new Map<string, Set<() => void>>();
@@ -297,7 +328,9 @@ export class BridgeService {
     opts: BridgeServiceOptions = {},
   ) {
     this.maxDepth = opts.maxDepth ?? 4;
-    this.maxConcurrentPerCaller = opts.maxConcurrentPerCaller ?? 8;
+    this.maxConcurrentOverride = opts.maxConcurrentPerCaller;
+    this.maxActiveOverride = opts.maxActivePerCaller;
+    this.env = opts.env ?? process.env;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30 * 60_000;
     this.stallTimeoutMs = opts.stallTimeoutMs ?? 120_000;
 
@@ -317,7 +350,47 @@ export class BridgeService {
     });
 
     this.recoverInterruptedTasksOnStartup();
-    this.daemon.registerActiveWorkCounter(() => this.activeRuns.size);
+    this.daemon.registerActiveWorkCounter(() => this.activeSlotCallers.size + this.pendingSlotQueue.size);
+  }
+
+  /** Resolves live per-caller concurrency limits (constructor override > env > settings.json > default). */
+  getEffectiveLimits(): BridgeRuntimeSettings {
+    const persisted = this.daemon.settings.get().bridge;
+    const envMaxConcurrent = parseNonNegativeIntEnv(this.env.PLEXUS_BRIDGE_MAX_CONCURRENT);
+    const envMaxActive = parseNonNegativeIntEnv(this.env.PLEXUS_BRIDGE_MAX_ACTIVE);
+    return {
+      maxConcurrentPerCaller:
+        this.maxConcurrentOverride ??
+        envMaxConcurrent ??
+        persisted?.maxConcurrentPerCaller ??
+        DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
+      maxActivePerCaller:
+        this.maxActiveOverride ??
+        envMaxActive ??
+        persisted?.maxActivePerCaller ??
+        DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
+    };
+  }
+
+  get maxConcurrentPerCaller(): number {
+    return this.getEffectiveLimits().maxConcurrentPerCaller;
+  }
+
+  get maxActivePerCaller(): number {
+    return this.getEffectiveLimits().maxActivePerCaller;
+  }
+
+  /** Called after hot-reloading `settings.json` bridge limits to immediately start eligible queued tasks. */
+  onLimitsUpdated(): void {
+    this.drainPendingSlotQueue();
+  }
+
+  private countActiveSlotsForCaller(caller: string): number {
+    let count = 0;
+    for (const c of this.activeSlotCallers.values()) {
+      if (c === caller) count += 1;
+    }
+    return count;
   }
 
   /** Transitions any persisted in-flight tasks from a previous daemon lifetime to resumable `interrupted`. */
@@ -578,15 +651,19 @@ export class BridgeService {
       );
     }
 
+    const limits = this.getEffectiveLimits();
     const activeCountRow = this.daemon.db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM plexus_bridge_tasks WHERE caller = ? AND status IN ('queued', 'running')`,
       )
       .get(caller) as { cnt: number };
-    if (Number(activeCountRow.cnt) >= this.maxConcurrentPerCaller) {
+    if (
+      limits.maxConcurrentPerCaller > 0 &&
+      Number(activeCountRow.cnt) >= limits.maxConcurrentPerCaller
+    ) {
       throw new BridgeError(
         429,
-        `Caller "${caller}" reached active bridge concurrency limit (${this.maxConcurrentPerCaller})`,
+        `Caller "${caller}" reached active bridge concurrency limit (${limits.maxConcurrentPerCaller})`,
       );
     }
 
@@ -670,34 +747,73 @@ export class BridgeService {
       wakesWait: false,
     });
 
-    const spawned = await adapter.runtime.spawnSession({
+    const slotSpec: PendingBridgeSlot = {
+      taskId,
       sessionId,
+      caller,
+      harnessId: resolvedHarnessId,
+      prompt: input.prompt,
+      timeoutMs,
       cwd: resolvedCwd,
       modelTarget,
       permission,
       permissionPolicy,
+      effectiveTier,
       ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
       ...(parentTask ? { parentSessionId: parentTask.sessionId } : {}),
       role: displayRole,
-      envOverrides: {
-        PLEXUS_BRIDGE_TASK_ID: taskId,
-        PLEXUS_HOME: this.daemon.paths.homeDir,
-      },
-    });
+    };
 
-    this.daemon.sessions.upsert(spawned, {
-      mode: "bridge",
-      scopeId: `bridge:${taskId}`,
-      metadata: {
-        bridgeTaskId: taskId,
-        bridgeCaller: caller,
-        bridgeTier: effectiveTier,
-        plexusOwnedNativeSession: true,
-      },
-    });
+    const currentActiveForCaller = this.countActiveSlotsForCaller(caller);
+    if (limits.maxActivePerCaller > 0 && currentActiveForCaller >= limits.maxActivePerCaller) {
+      this.pendingSlotQueue.set(taskId, slotSpec);
+      return decodeTaskRow(this.getTaskRow(taskId)!);
+    }
+
+    this.activeSlotCallers.set(taskId, caller);
+    try {
+      const spawned = await adapter.runtime.spawnSession({
+        sessionId,
+        cwd: resolvedCwd,
+        modelTarget,
+        permission,
+        permissionPolicy,
+        ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+        ...(parentTask ? { parentSessionId: parentTask.sessionId } : {}),
+        role: displayRole,
+        envOverrides: {
+          PLEXUS_BRIDGE_TASK_ID: taskId,
+          PLEXUS_HOME: this.daemon.paths.homeDir,
+        },
+      });
+
+      this.daemon.sessions.upsert(spawned, {
+        mode: "bridge",
+        scopeId: `bridge:${taskId}`,
+        metadata: {
+          bridgeTaskId: taskId,
+          bridgeCaller: caller,
+          bridgeTier: effectiveTier,
+          plexusOwnedNativeSession: true,
+        },
+      });
+    } catch (err) {
+      this.activeSlotCallers.delete(taskId);
+      const failAt = Date.now();
+      const errText = err instanceof Error ? err.message : String(err);
+      this.daemon.db.run(
+        `UPDATE plexus_bridge_tasks SET status = 'failed', last_error = ?, updated_at = ? WHERE task_id = ?`,
+        errText,
+        failAt,
+        taskId,
+      );
+      this.daemon.sessions.updateStatus(sessionId, "failed", failAt);
+      this.drainPendingSlotQueue();
+      throw err;
+    }
 
     // Launch initial turn asynchronously without blocking caller spawn receipt.
-    this.launchTurnLoop(taskId, input.prompt, timeoutMs);
+    this.launchTurnLoop(taskId, input.prompt, timeoutMs, caller);
 
     return decodeTaskRow(this.getTaskRow(taskId)!);
   }
@@ -766,6 +882,17 @@ export class BridgeService {
       const adapter = this.daemon.getAdapter(fresh.harnessId);
       if (!adapter || !(await adapter.runtime.isAvailable())) {
         throw new BridgeError(400, `Harness "${fresh.harnessId}" is unavailable`);
+      }
+
+      if (this.pendingSlotQueue.has(fresh.taskId)) {
+        const nextQueue = [...queued, prompt];
+        this.daemon.db.run(
+          `UPDATE plexus_bridge_tasks SET queued_json = ?, updated_at = ? WHERE task_id = ?`,
+          JSON.stringify(nextQueue),
+          Date.now(),
+          fresh.taskId,
+        );
+        return { task: decodeTaskRow(this.getTaskRow(fresh.taskId)!), delivery: "queued" };
       }
 
       const active = this.activeRuns.get(fresh.taskId);
@@ -859,16 +986,130 @@ export class BridgeService {
         updated.taskId,
         prompt,
         input.timeoutMs ?? updated.timeoutMs ?? this.defaultTimeoutMs,
+        updated.caller,
       );
       return { task: decodeTaskRow(this.getTaskRow(updated.taskId)!), delivery: "resumed" };
     });
   }
 
-  private launchTurnLoop(taskId: string, initialPrompt: string, timeoutMs: number): void {
+  private launchTurnLoop(
+    taskId: string,
+    initialPrompt: string,
+    timeoutMs: number,
+    caller: string,
+  ): void {
+    this.activeSlotCallers.set(taskId, caller);
     const loop = this.executeTurnLoop(taskId, initialPrompt, timeoutMs).finally(() => {
       this.activeLoops.delete(loop);
+      this.activeSlotCallers.delete(taskId);
+      this.drainPendingSlotQueue();
     });
     this.activeLoops.add(loop);
+  }
+
+  private drainPendingSlotQueue(): void {
+    if (this.disposed || !this.daemon.db.isOpen || this.pendingSlotQueue.size === 0) return;
+    const { maxActivePerCaller } = this.getEffectiveLimits();
+    for (const [taskId, slot] of [...this.pendingSlotQueue.entries()]) {
+      if (maxActivePerCaller > 0 && this.countActiveSlotsForCaller(slot.caller) >= maxActivePerCaller) {
+        continue;
+      }
+      this.pendingSlotQueue.delete(taskId);
+      this.activeSlotCallers.set(taskId, slot.caller);
+      const loop = this.startQueuedSlot(slot).finally(() => {
+        this.activeLoops.delete(loop);
+        this.activeSlotCallers.delete(taskId);
+        this.drainPendingSlotQueue();
+      });
+      this.activeLoops.add(loop);
+    }
+  }
+
+  private async startQueuedSlot(slot: PendingBridgeSlot): Promise<void> {
+    if (this.disposed || !this.daemon.db.isOpen) return;
+    const row = this.getTaskRow(slot.taskId);
+    if (!row || row.status !== "queued") return;
+    const adapter = this.daemon.getAdapter(slot.harnessId);
+    if (!adapter || !(await adapter.runtime.isAvailable())) {
+      const failAt = Date.now();
+      const errText = `Harness "${slot.harnessId}" is not registered or unavailable`;
+      this.daemon.db.run(
+        `UPDATE plexus_bridge_tasks SET status = 'failed', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
+        errText,
+        failAt,
+        slot.taskId,
+      );
+      this.daemon.sessions.updateStatus(slot.sessionId, "failed", failAt);
+      this.recordEvent({
+        taskId: slot.taskId,
+        kind: "failed",
+        recipient: slot.caller,
+        summary: errText,
+        body: errText,
+        wakesWait: true,
+      });
+      this.notifyWaiters(slot.caller);
+      return;
+    }
+
+    try {
+      const spawned = await adapter.runtime.spawnSession({
+        sessionId: slot.sessionId,
+        cwd: slot.cwd,
+        modelTarget: slot.modelTarget,
+        permission: slot.permission,
+        permissionPolicy: slot.permissionPolicy,
+        ...(slot.systemPrompt ? { systemPrompt: slot.systemPrompt } : {}),
+        ...(slot.parentSessionId ? { parentSessionId: slot.parentSessionId } : {}),
+        role: slot.role,
+        envOverrides: {
+          PLEXUS_BRIDGE_TASK_ID: slot.taskId,
+          PLEXUS_HOME: this.daemon.paths.homeDir,
+        },
+      });
+      if (this.disposed || !this.daemon.db.isOpen) {
+        await adapter.runtime.cancelSession(slot.sessionId).catch(() => {});
+        return;
+      }
+      const postSpawnRow = this.getTaskRow(slot.taskId);
+      if (!postSpawnRow || postSpawnRow.status !== "queued") {
+        await adapter.runtime.cancelSession(slot.sessionId).catch(() => {});
+        return;
+      }
+      this.daemon.sessions.upsert(spawned, {
+        mode: "bridge",
+        scopeId: `bridge:${slot.taskId}`,
+        metadata: {
+          bridgeTaskId: slot.taskId,
+          bridgeCaller: slot.caller,
+          bridgeTier: slot.effectiveTier,
+          plexusOwnedNativeSession: true,
+        },
+      });
+    } catch (err) {
+      if (this.disposed || !this.daemon.db.isOpen) return;
+      const failAt = Date.now();
+      const errText = err instanceof Error ? err.message : String(err);
+      this.daemon.db.run(
+        `UPDATE plexus_bridge_tasks SET status = 'failed', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
+        errText,
+        failAt,
+        slot.taskId,
+      );
+      this.daemon.sessions.updateStatus(slot.sessionId, "failed", failAt);
+      this.recordEvent({
+        taskId: slot.taskId,
+        kind: "failed",
+        recipient: slot.caller,
+        summary: errText.slice(0, 180),
+        body: errText,
+        wakesWait: true,
+      });
+      this.notifyWaiters(slot.caller);
+      return;
+    }
+
+    await this.executeTurnLoop(slot.taskId, slot.prompt, slot.timeoutMs);
   }
 
   private async executeTurnLoop(
@@ -1819,6 +2060,7 @@ export class BridgeService {
     const now = Date.now();
     // Cancel leaves first up to root so descendants stop cleanly before parent returns.
     for (const node of [...subtree].reverse()) {
+      this.pendingSlotQueue.delete(node.taskId);
       const active = this.activeRuns.get(node.taskId);
       if (active) {
         active.abortController.abort();
@@ -1845,7 +2087,44 @@ export class BridgeService {
       cancelledIds.push(node.taskId);
     }
 
+    this.drainPendingSlotQueue();
     return { cancelled: cancelledIds };
+  }
+
+  /** Cancels any active bridge run and removes bridge SQLite state associated with a deleted session. */
+  async deleteTaskBySession(sessionId: string): Promise<boolean> {
+    const row = this.daemon.db
+      .prepare(`SELECT * FROM plexus_bridge_tasks WHERE session_id = ?`)
+      .get(sessionId) as RawBridgeTaskRow | undefined;
+    if (!row) return false;
+
+    const taskId = row.task_id;
+    this.pendingSlotQueue.delete(taskId);
+    const active = this.activeRuns.get(taskId);
+    if (active) {
+      if (active.turnTimer) clearTimeout(active.turnTimer);
+      if (active.stallTimer) clearTimeout(active.stallTimer);
+      active.abortController.abort();
+      this.activeRuns.delete(taskId);
+    }
+    this.activeSlotCallers.delete(taskId);
+
+    for (const [reqId, pending] of [...this.pendingApprovals.entries()]) {
+      if (pending.taskId === taskId && !pending.resolved) {
+        pending.resolved = true;
+        this.pendingApprovals.delete(reqId);
+        pending.resolve({ outcome: "cancelled" });
+      }
+    }
+
+    this.daemon.db.transaction(() => {
+      this.daemon.db.run(`DELETE FROM plexus_bridge_events WHERE task_id = ?`, taskId);
+      this.daemon.db.run(`DELETE FROM plexus_bridge_cursors WHERE task_id = ?`, taskId);
+      this.daemon.db.run(`DELETE FROM plexus_bridge_tasks WHERE task_id = ?`, taskId);
+    });
+    this.notifyWaiters(row.caller);
+    this.drainPendingSlotQueue();
+    return true;
   }
 
   /** Garbage-collects settled tasks with no active descendants and no pending approvals. */
@@ -1898,6 +2177,8 @@ export class BridgeService {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.pendingSlotQueue.clear();
+    this.activeSlotCallers.clear();
     for (const run of this.activeRuns.values()) {
       if (run.turnTimer) clearTimeout(run.turnTimer);
       if (run.stallTimer) clearTimeout(run.stallTimer);

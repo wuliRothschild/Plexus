@@ -5,11 +5,13 @@ import {
   parseModelRef,
   resolveProviderModelConfig,
   resolveReasoningRequestParams,
+  type GatewayTimeoutSettings,
   type ProviderProfile,
   type ResolvedProviderModelConfig,
 } from "@plexus/protocol";
 import { resolveProviderApiKey, type ProviderRegistryStore } from "../config/providers.js";
 import { normalizeTokenUsage, type NormalizedTokenUsage } from "../runtime/usage.js";
+import { normalizeTimerDelayMs, resolveGatewayTimeoutSettings } from "./timeout-policy.js";
 
 export interface GatewayTokenMeta {
   sessionId: string;
@@ -43,19 +45,20 @@ export interface ModelGatewayOptions {
   providers: ProviderRegistryStore;
   validateDaemonToken?: (candidate: string) => boolean;
   fetchImpl?: typeof fetch;
-  /** First-byte (TTFB) timeout for streaming requests before headers are flushed to the harness. */
+  /** Optional dynamic settings provider so live timeout updates apply without restarting the daemon. */
+  getTimeoutSettings?: () => GatewayTimeoutSettings | undefined;
+  /** Optional environment source for timeout overrides. */
+  env?: NodeJS.ProcessEnv;
+  /** First-byte (TTFB) timeout for streaming requests before headers are flushed (`0` = unlimited). */
   firstByteTimeoutMs?: number;
-  /** Total first-byte/response timeout for non-streaming requests. */
+  /** Total first-byte/response timeout for non-streaming requests (`0` = unlimited). */
   nonStreamTimeoutMs?: number;
-  /** Per-chunk idle timeout once streaming has begun. */
+  /** Per-chunk idle timeout once streaming has begun (`0` = unlimited). */
   streamIdleTimeoutMs?: number;
   /** Minimum interval between repeated `streaming` activity heartbeat emissions per request. */
   activityThrottleMs?: number;
 }
 
-const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 75_000;
-const DEFAULT_NON_STREAM_TIMEOUT_MS = 180_000;
-const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 const DEFAULT_ACTIVITY_THROTTLE_MS = 1_500;
 const MAX_NON_STREAM_USAGE_SNIFF_BYTES = 4 * 1024 * 1024;
 
@@ -632,7 +635,8 @@ async function readChunkWithTimeout(
   phase: "first_byte" | "stream_idle",
   onTimeout: () => void,
 ): ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+  const effectiveDelayMs = normalizeTimerDelayMs(timeoutMs);
+  if (effectiveDelayMs <= 0) {
     return reader.read();
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -643,7 +647,7 @@ async function readChunkWithTimeout(
         timer = setTimeout(() => {
           onTimeout();
           reject(new UpstreamWatchdogError(phase, timeoutMs));
-        }, timeoutMs);
+        }, effectiveDelayMs);
         timer.unref?.();
       }),
     ]);
@@ -869,9 +873,9 @@ export class ModelGateway {
   private readonly providers: ProviderRegistryStore;
   private readonly validateDaemonToken?: (candidate: string) => boolean;
   private readonly fetchImpl: typeof fetch;
-  private readonly firstByteTimeoutMs: number;
-  private readonly nonStreamTimeoutMs: number;
-  private readonly streamIdleTimeoutMs: number;
+  private readonly getTimeoutSettings?: () => GatewayTimeoutSettings | undefined;
+  private readonly env?: NodeJS.ProcessEnv;
+  private readonly timeoutOverrides: Partial<GatewayTimeoutSettings>;
   private readonly activityThrottleMs: number;
   private readonly sessionTokens = new Map<string, GatewayTokenMeta>();
   private readonly telemetryListeners = new Map<string, Set<GatewaySessionTelemetryListener>>();
@@ -880,10 +884,29 @@ export class ModelGateway {
     this.providers = options.providers;
     this.validateDaemonToken = options.validateDaemonToken;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.firstByteTimeoutMs = options.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS;
-    this.nonStreamTimeoutMs = options.nonStreamTimeoutMs ?? DEFAULT_NON_STREAM_TIMEOUT_MS;
-    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    this.getTimeoutSettings = options.getTimeoutSettings;
+    this.env = options.env;
+    this.timeoutOverrides = {
+      ...(options.firstByteTimeoutMs !== undefined
+        ? { firstByteTimeoutMs: options.firstByteTimeoutMs }
+        : {}),
+      ...(options.nonStreamTimeoutMs !== undefined
+        ? { nonStreamTimeoutMs: options.nonStreamTimeoutMs }
+        : {}),
+      ...(options.streamIdleTimeoutMs !== undefined
+        ? { streamIdleTimeoutMs: options.streamIdleTimeoutMs }
+        : {}),
+    };
     this.activityThrottleMs = options.activityThrottleMs ?? DEFAULT_ACTIVITY_THROTTLE_MS;
+  }
+
+  /** Resolves the live single-source timeout policy shared by ModelGateway and DSH projections. */
+  getEffectiveTimeouts(): GatewayTimeoutSettings {
+    return resolveGatewayTimeoutSettings({
+      overrides: this.timeoutOverrides,
+      settings: this.getTimeoutSettings?.(),
+      env: this.env,
+    });
   }
 
   subscribeSessionTelemetry(
@@ -1133,14 +1156,16 @@ export class ModelGateway {
       });
     }
 
-    const firstByteLimit = expectStream ? this.firstByteTimeoutMs : this.nonStreamTimeoutMs;
+    const timeouts = this.getEffectiveTimeouts();
+    const firstByteLimit = expectStream ? timeouts.firstByteTimeoutMs : timeouts.nonStreamTimeoutMs;
+    const firstByteTimerDelayMs = normalizeTimerDelayMs(firstByteLimit);
     let headerTimer: ReturnType<typeof setTimeout> | undefined;
     let firstByteTimedOut = false;
-    if (Number.isFinite(firstByteLimit) && firstByteLimit > 0) {
+    if (firstByteTimerDelayMs > 0) {
       headerTimer = setTimeout(() => {
         firstByteTimedOut = true;
         upstreamAc.abort(new UpstreamWatchdogError("first_byte", firstByteLimit));
-      }, firstByteLimit);
+      }, firstByteTimerDelayMs);
       headerTimer.unref?.();
     }
 
@@ -1276,12 +1301,13 @@ export class ModelGateway {
 
         if (!firstRead.done) {
           while (true) {
+            const streamIdleLimit = timeouts.streamIdleTimeoutMs;
             const nextRead = await readChunkWithTimeout(
               reader,
-              this.streamIdleTimeoutMs,
+              streamIdleLimit,
               "stream_idle",
               () => {
-                upstreamAc.abort(new UpstreamWatchdogError("stream_idle", this.streamIdleTimeoutMs));
+                upstreamAc.abort(new UpstreamWatchdogError("stream_idle", streamIdleLimit));
               },
             );
             if (nextRead.done) break;

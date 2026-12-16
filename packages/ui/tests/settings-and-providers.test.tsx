@@ -1,8 +1,12 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProviderProfile } from "@plexus/protocol";
-import { ProvidersView, SettingsView } from "../src/index.js";
+import {
+  DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
+  type ProviderProfile,
+  type SessionRecord,
+} from "@plexus/protocol";
+import { ProvidersView, SessionInspectorView, SettingsView, usePlexusStore } from "../src/index.js";
 
 afterEach(() => {
   cleanup();
@@ -309,5 +313,96 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
         },
       },
     ]);
+  });
+
+  it("renders and saves Bridge concurrency and Gateway timeout settings in SettingsView", async () => {
+    const onSaveBridgeSettings = vi.fn();
+    const onSaveGatewaySettings = vi.fn();
+
+    render(
+      <SettingsView
+        appearance={{ theme: "slate", motion: "full", density: "comfortable" }}
+        locale="zh-CN"
+        bridgeSettings={{
+          maxConcurrentPerCaller: DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
+          maxActivePerCaller: 0,
+        }}
+        gatewaySettings={{
+          firstByteTimeoutMs: 0,
+          streamIdleTimeoutMs: 0,
+          nonStreamTimeoutMs: 0,
+        }}
+        onSaveBridgeSettings={onSaveBridgeSettings}
+        onSaveGatewaySettings={onSaveGatewaySettings}
+      />,
+    );
+
+    const maxConcurrentInput = screen.getByLabelText(/Bridge 单调用方并发上限/) as HTMLInputElement;
+    expect(maxConcurrentInput.value).toBe("65535");
+    fireEvent.change(maxConcurrentInput, { target: { value: "128" } });
+    fireEvent.change(screen.getByLabelText(/Bridge 同时执行槽位上限/), {
+      target: { value: "16" },
+    });
+    fireEvent.change(screen.getByLabelText(/流式首字/), { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText(/流式传输中段空闲超时/), { target: { value: "600000" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "保存运行时限制" }));
+
+    await waitFor(() => {
+      expect(onSaveBridgeSettings).toHaveBeenCalledWith({
+        maxConcurrentPerCaller: 128,
+        maxActivePerCaller: 16,
+      });
+      expect(onSaveGatewaySettings).toHaveBeenCalledWith({
+        firstByteTimeoutMs: 0,
+        streamIdleTimeoutMs: 600_000,
+        nonStreamTimeoutMs: 0,
+      });
+    });
+  });
+
+  it("supports deleting a session from SessionInspectorView header and updates Zustand store on session.deleted", async () => {
+    const onDeleteSession = vi.fn();
+    const sess: SessionRecord = {
+      sessionId: "sess_del_ui_1",
+      harnessId: "antigravity",
+      runtimeTier: "L1",
+      modelTarget: {
+        harnessId: "antigravity",
+        providerId: "antigravity",
+        modelId: "gemini-4-neon-high",
+      },
+      cwd: ".",
+      workspaceMode: "inherit",
+      status: "idle",
+      role: "agy-1",
+      createdAt: 1,
+      updatedAt: 2,
+    };
+
+    usePlexusStore.getState().setSessions([sess]);
+    usePlexusStore.getState().setSessionTranscript(sess.sessionId, []);
+
+    render(
+      <SessionInspectorView
+        sessions={[sess]}
+        activeSessionId={sess.sessionId}
+        sessionStreams={{}}
+        onDeleteSession={onDeleteSession}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("session-delete-btn"));
+    fireEvent.click(screen.getByTestId("session-confirm-delete-btn"));
+    expect(onDeleteSession).toHaveBeenCalledWith("sess_del_ui_1");
+
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 99,
+      createdAt: Date.now(),
+      scope: "session:sess_del_ui_1",
+      type: "session.deleted",
+      payload: { sessionId: "sess_del_ui_1" },
+    });
+    expect(usePlexusStore.getState().sessions).toEqual([]);
   });
 });

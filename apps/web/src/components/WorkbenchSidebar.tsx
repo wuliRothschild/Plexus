@@ -79,6 +79,9 @@ export interface WorkbenchSidebarProps {
   onDeleteGroup?: (groupId: string) => void;
   onSelectTeam: (teamId: string) => void;
   onSelectSession: (sessionId: string) => void;
+  onCancelSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
+  onCopySessionId?: (sessionId: string) => void;
   onSelectProjectCwd: (cwd: string | null) => void;
   onChangeSearch: (q: string) => void;
   onStopRun: (runId: string) => void;
@@ -168,6 +171,9 @@ export function WorkbenchSidebar({
   onDeleteGroup,
   onSelectTeam,
   onSelectSession,
+  onCancelSession,
+  onDeleteSession,
+  onCopySessionId,
   onSelectProjectCwd,
   onChangeSearch,
   onStopRun,
@@ -855,6 +861,9 @@ export function WorkbenchSidebar({
           msg={msg}
           locale={locale}
           onSelectSession={onSelectSession}
+          onCancelSession={onCancelSession}
+          onDeleteSession={onDeleteSession}
+          onCopySessionId={onCopySessionId}
           schedulePreview={schedulePreview}
           hidePreview={hidePreview}
         />
@@ -964,6 +973,9 @@ function SidebarSessionsSection({
   msg,
   locale,
   onSelectSession,
+  onCancelSession,
+  onDeleteSession,
+  onCopySessionId,
   schedulePreview,
   hidePreview,
 }: {
@@ -972,6 +984,9 @@ function SidebarSessionsSection({
   msg: ReturnType<typeof getMessages>;
   locale: string;
   onSelectSession: (sessionId: string) => void;
+  onCancelSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
+  onCopySessionId?: (sessionId: string) => void;
   schedulePreview: (
     el: HTMLElement,
     build: (rect: DOMRect) => Omit<PreviewPayload, "anchorRect">,
@@ -980,6 +995,12 @@ function SidebarSessionsSection({
 }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "running" | "idle">("all");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [sessionContextMenu, setSessionContextMenu] = useState<{
+    sessionId: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const getSessionId = useCallback((s: SessionRecord) => s.sessionId, []);
   const [orderedSessions, setSessionOrder] = usePersistedOrder("sessions", sessions, getSessionId);
@@ -1071,85 +1092,206 @@ function SidebarSessionsSection({
         </div>
       </div>
       <div className="plexus-agy-sidebar-list" onScroll={hidePreview}>
-        {filteredSessions.map((sess) => (
-          <button
-            key={sess.sessionId}
-            type="button"
-            className="plexus-run-item plexus-sortable-item"
-            aria-current={selectedSessionId === sess.sessionId ? "true" : undefined}
-            {...sessionSortable.getItemProps(sess.sessionId)}
-            onClick={() => onSelectSession(sess.sessionId)}
-            onMouseEnter={(e) => {
-              const el = e.currentTarget;
-              schedulePreview(el, () => ({
-                title: sess.role || sess.harnessId,
-                badge: sessionStatusLabel(sess.status),
-                badgeStatus: sess.status,
-                subtitle: sess.cwd || sess.sessionId,
-                rows: [
-                  { label: "Harness", value: sess.harnessId },
-                  {
-                    label: msg.app.modelLabel,
-                    value: `${sess.modelTarget.providerId}/${sess.modelTarget.modelId}`,
-                  },
-                  {
-                    label: msg.app.sessionIdLabel,
-                    value: sess.sessionId.slice(0, 18),
-                  },
-                  {
-                    label: msg.app.updatedLabel,
-                    value: formatRelativeTimestamp(sess.updatedAt, msg),
-                  },
-                ],
-                footer: msg.sessions.reorderHint,
-              }));
-            }}
-            onMouseLeave={hidePreview}
-          >
-            <div className="plexus-row-between" style={{ gap: 6, minWidth: 0 }}>
-              <span className="plexus-row-nowrap" style={{ flex: 1 }}>
-                <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
-                <span
-                  className="plexus-status-dot"
-                  data-status={sess.status}
-                  data-running={sess.status === "running" ? "true" : "false"}
-                  aria-hidden="true"
-                />
-                <span
-                  className="plexus-row-title-ellipsis"
-                  style={{ fontSize: 12.2, fontWeight: 500 }}
-                >
-                  {sess.role || sess.harnessId}
+        {filteredSessions.map((sess) => {
+          const confirmingDelete = confirmDeleteId === sess.sessionId;
+          return (
+            <div
+              key={sess.sessionId}
+              role="button"
+              tabIndex={0}
+              className="plexus-run-item plexus-sortable-item"
+              aria-current={selectedSessionId === sess.sessionId ? "true" : undefined}
+              {...sessionSortable.getItemProps(sess.sessionId)}
+              onClick={() => onSelectSession(sess.sessionId)}
+              onKeyDown={(e) => {
+                sessionSortable.getItemProps(sess.sessionId).onKeyDown(e);
+                if (!e.defaultPrevented && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  onSelectSession(sess.sessionId);
+                }
+              }}
+              onContextMenu={(e) => {
+                if (!onDeleteSession && !onCancelSession && !onCopySessionId) return;
+                e.preventDefault();
+                hidePreview();
+                setSessionContextMenu({
+                  sessionId: sess.sessionId,
+                  x: e.clientX,
+                  y: e.clientY,
+                });
+              }}
+              onMouseEnter={(e) => {
+                const el = e.currentTarget;
+                schedulePreview(el, () => ({
+                  title: sess.role || sess.harnessId,
+                  badge: sessionStatusLabel(sess.status),
+                  badgeStatus: sess.status,
+                  subtitle: sess.cwd || sess.sessionId,
+                  rows: [
+                    { label: "Harness", value: sess.harnessId },
+                    {
+                      label: msg.app.modelLabel,
+                      value: `${sess.modelTarget.providerId}/${sess.modelTarget.modelId}`,
+                    },
+                    {
+                      label: msg.app.sessionIdLabel,
+                      value: sess.sessionId.slice(0, 18),
+                    },
+                    {
+                      label: msg.app.updatedLabel,
+                      value: formatRelativeTimestamp(sess.updatedAt, msg),
+                    },
+                  ],
+                  footer: msg.sessions.reorderHint,
+                }));
+              }}
+              onMouseLeave={hidePreview}
+            >
+              <div className="plexus-row-between" style={{ gap: 6, minWidth: 0 }}>
+                <span className="plexus-row-nowrap" style={{ flex: 1 }}>
+                  <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                  <span
+                    className="plexus-status-dot"
+                    data-status={sess.status}
+                    data-running={sess.status === "running" ? "true" : "false"}
+                    aria-hidden="true"
+                  />
+                  <span
+                    className="plexus-row-title-ellipsis"
+                    style={{ fontSize: 12.2, fontWeight: 500 }}
+                  >
+                    {sess.role || sess.harnessId}
+                  </span>
                 </span>
-              </span>
-              <span
-                className="plexus-badge"
-                data-status={sess.status}
-                style={{ fontSize: 10, padding: "1px 6px" }}
+                <span
+                  className="plexus-badge"
+                  data-status={sess.status}
+                  style={{ fontSize: 10, padding: "1px 6px" }}
+                >
+                  {sessionStatusLabel(sess.status)}
+                </span>
+              </div>
+              <div
+                className="plexus-row-between"
+                style={{ gap: 6, marginTop: 1, minHeight: 22 }}
               >
-                {sessionStatusLabel(sess.status)}
-              </span>
+                <span
+                  className="plexus-mono-muted plexus-row-title-ellipsis"
+                  style={{ fontSize: 10.5, paddingLeft: 16 }}
+                >
+                  {sess.modelTarget.modelId}
+                </span>
+                <div
+                  className="plexus-row-gap"
+                  style={{ gap: 4, flexShrink: 0 }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {!confirmingDelete ? (
+                    <span
+                      className="plexus-mono-muted"
+                      style={{ fontSize: 10, flexShrink: 0, whiteSpace: "nowrap" }}
+                    >
+                      {formatRelativeTimestamp(sess.updatedAt, msg)}
+                    </span>
+                  ) : null}
+                  {onDeleteSession ? (
+                    <div
+                      className={`plexus-run-actions${confirmingDelete ? " is-pinned" : ""}`}
+                    >
+                      {confirmingDelete ? (
+                        <>
+                          <button
+                            type="button"
+                            className="plexus-btn-danger-xs"
+                            style={{ padding: "1px 6px", fontSize: 10 }}
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              onDeleteSession(sess.sessionId);
+                            }}
+                          >
+                            {sess.status === "running"
+                              ? msg.sessions.stopAndDeleteBtn
+                              : msg.sessions.confirmDeleteBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="plexus-btn-xs"
+                            style={{ padding: "1px 5px", fontSize: 10 }}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            ×
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="plexus-run-action-btn is-danger"
+                          aria-label={msg.sessions.deleteBtn}
+                          title={msg.sessions.deleteBtn}
+                          onClick={() => setConfirmDeleteId(sess.sessionId)}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+              {sess.status === "running" ? (
+                <span className="plexus-run-shimmer" aria-hidden="true" />
+              ) : null}
             </div>
-            <div className="plexus-row-between" style={{ gap: 6, marginTop: 1 }}>
-              <span
-                className="plexus-mono-muted plexus-row-title-ellipsis"
-                style={{ fontSize: 10.5, paddingLeft: 16 }}
-              >
-                {sess.modelTarget.modelId}
-              </span>
-              <span
-                className="plexus-mono-muted"
-                style={{ fontSize: 10, flexShrink: 0, whiteSpace: "nowrap" }}
-              >
-                {formatRelativeTimestamp(sess.updatedAt, msg)}
-              </span>
-            </div>
-            {sess.status === "running" ? (
-              <span className="plexus-run-shimmer" aria-hidden="true" />
-            ) : null}
-          </button>
-        ))}
+          );
+        })}
       </div>
+      {sessionContextMenu
+        ? (() => {
+            const target = sessions.find((s) => s.sessionId === sessionContextMenu.sessionId);
+            if (!target) return null;
+            return (
+              <ContextMenu
+                open
+                x={sessionContextMenu.x}
+                y={sessionContextMenu.y}
+                ariaLabel={target.role || target.sessionId}
+                onClose={() => setSessionContextMenu(null)}
+                items={[
+                  ...(target.status === "running" && onCancelSession
+                    ? [
+                        {
+                          id: "cancel",
+                          label: msg.sessions.cancelBtn,
+                          onSelect: () => onCancelSession(target.sessionId),
+                        },
+                      ]
+                    : []),
+                  ...(onCopySessionId
+                    ? [
+                        {
+                          id: "copy-id",
+                          label: msg.sessions.copySessionId,
+                          onSelect: () => onCopySessionId(target.sessionId),
+                        },
+                      ]
+                    : []),
+                  ...(onDeleteSession
+                    ? [
+                        {
+                          id: "delete",
+                          label:
+                            target.status === "running"
+                              ? msg.sessions.stopAndDeleteBtn
+                              : msg.sessions.deleteBtn,
+                          danger: true,
+                          onSelect: () => setConfirmDeleteId(target.sessionId),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            );
+          })()
+        : null}
     </div>
   );
 }

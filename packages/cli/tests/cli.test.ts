@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,6 +11,7 @@ import {
   resolvePlexusPaths,
 } from "@plexus/core";
 import { runCli } from "../src/index.js";
+import { resolvePluginHostCommand } from "../src/native-plugins.js";
 
 const tempDirs: string[] = [];
 const daemons: PlexusDaemon[] = [];
@@ -141,5 +142,29 @@ describe("@plexus/cli smoke suite", () => {
       "plexus-kanban-swarm",
       "plexus-teamwork",
     ]);
+  });
+
+  it("resolves Windows Store OpenAI.Codex executable cleanly when codex is not on PATH", () => {
+    const dir = mkdtempSync(join(tmpdir(), "plexus-store-codex-"));
+    tempDirs.push(dir);
+    const winApps = join(dir, "WindowsApps");
+    const pkgBinDir = join(winApps, "OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0", "app", "resources");
+    mkdirSync(pkgBinDir, { recursive: true });
+    const codexExe = join(pkgBinDir, "codex.exe");
+    writeFileSync(codexExe, "store-codex");
+
+    const resolved = resolvePluginHostCommand(
+      "codex",
+      {
+        PATH: "",
+        PATHEXT: ".EXE;.CMD",
+        APPDATA: join(dir, "Roaming"),
+        LOCALAPPDATA: join(dir, "Local"),
+        USERPROFILE: dir,
+        PLEXUS_WINDOWS_APPS_DIR: winApps,
+      },
+      "win32",
+    );
+    expect(resolved).toEqual({ command: codexExe, prefixArgs: [] });
   });
 });

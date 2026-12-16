@@ -1,9 +1,25 @@
 import React, { useEffect, useState } from "react";
-import { ArrowRightLeft, Check, Globe, LayoutGrid, Palette, RotateCcw, Settings } from "lucide-react";
 import {
+  ArrowRightLeft,
+  Check,
+  Globe,
+  LayoutGrid,
+  Palette,
+  RotateCcw,
+  Settings,
+  SlidersHorizontal,
+} from "lucide-react";
+import {
+  DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
+  DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
+  DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS,
+  DEFAULT_GATEWAY_NON_STREAM_TIMEOUT_MS,
+  DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS,
   DEFAULT_HANDOFF_BUDGET_RATIO,
   MAX_HANDOFF_BUDGET_RATIO,
   type AppearanceSettings,
+  type BridgeRuntimeSettings,
+  type GatewayTimeoutSettings,
   type HandoffPolicy,
 } from "@plexus/protocol";
 import { getMessages, type Locale } from "../../i18n/messages.js";
@@ -19,6 +35,10 @@ export interface SettingsViewProps {
   onChangeLocale?: (next: Locale) => void;
   handoffPolicy?: HandoffPolicy;
   onSaveHandoffPolicy?: (policy: HandoffPolicy) => Promise<void> | void;
+  bridgeSettings?: BridgeRuntimeSettings;
+  onSaveBridgeSettings?: (next: BridgeRuntimeSettings) => Promise<void> | void;
+  gatewaySettings?: GatewayTimeoutSettings;
+  onSaveGatewaySettings?: (next: GatewayTimeoutSettings) => Promise<void> | void;
   onResetLayout?: () => void;
 }
 
@@ -56,6 +76,10 @@ export function SettingsView({
   onChangeLocale,
   handoffPolicy,
   onSaveHandoffPolicy,
+  bridgeSettings,
+  onSaveBridgeSettings,
+  gatewaySettings,
+  onSaveGatewaySettings,
   onResetLayout,
 }: SettingsViewProps) {
   const msg = getMessages(locale).settings;
@@ -69,6 +93,84 @@ export function SettingsView({
   );
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const [handoffSaved, setHandoffSaved] = useState(false);
+
+  const [bridgeMaxConcurrentText, setBridgeMaxConcurrentText] = useState<string>(() =>
+    String(bridgeSettings?.maxConcurrentPerCaller ?? DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER),
+  );
+  const [bridgeMaxActiveText, setBridgeMaxActiveText] = useState<string>(() =>
+    String(bridgeSettings?.maxActivePerCaller ?? DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER),
+  );
+  const [gatewayFirstByteText, setGatewayFirstByteText] = useState<string>(() =>
+    String(gatewaySettings?.firstByteTimeoutMs ?? DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS),
+  );
+  const [gatewayStreamIdleText, setGatewayStreamIdleText] = useState<string>(() =>
+    String(gatewaySettings?.streamIdleTimeoutMs ?? DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS),
+  );
+  const [gatewayNonStreamText, setGatewayNonStreamText] = useState<string>(() =>
+    String(gatewaySettings?.nonStreamTimeoutMs ?? DEFAULT_GATEWAY_NON_STREAM_TIMEOUT_MS),
+  );
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [runtimeSaved, setRuntimeSaved] = useState(false);
+
+  useEffect(() => {
+    if (!bridgeSettings) return;
+    setBridgeMaxConcurrentText(String(bridgeSettings.maxConcurrentPerCaller));
+    setBridgeMaxActiveText(String(bridgeSettings.maxActivePerCaller));
+  }, [bridgeSettings]);
+
+  useEffect(() => {
+    if (!gatewaySettings) return;
+    setGatewayFirstByteText(String(gatewaySettings.firstByteTimeoutMs));
+    setGatewayStreamIdleText(String(gatewaySettings.streamIdleTimeoutMs));
+    setGatewayNonStreamText(String(gatewaySettings.nonStreamTimeoutMs));
+  }, [gatewaySettings]);
+
+  const handleSaveRuntimeLimits = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRuntimeError(null);
+    setRuntimeSaved(false);
+
+    const parseNonNegInt = (raw: string): number | null => {
+      const n = Number(raw.trim());
+      if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) return null;
+      return n;
+    };
+
+    const maxConcurrentPerCaller = parseNonNegInt(bridgeMaxConcurrentText);
+    const maxActivePerCaller = parseNonNegInt(bridgeMaxActiveText);
+    const firstByteTimeoutMs = parseNonNegInt(gatewayFirstByteText);
+    const streamIdleTimeoutMs = parseNonNegInt(gatewayStreamIdleText);
+    const nonStreamTimeoutMs = parseNonNegInt(gatewayNonStreamText);
+
+    if (
+      maxConcurrentPerCaller === null ||
+      maxActivePerCaller === null ||
+      maxConcurrentPerCaller > 1_000_000 ||
+      maxActivePerCaller > 1_000_000 ||
+      firstByteTimeoutMs === null ||
+      streamIdleTimeoutMs === null ||
+      nonStreamTimeoutMs === null
+    ) {
+      setRuntimeError(msg.runtimeInvalidError);
+      return;
+    }
+
+    try {
+      if (onSaveBridgeSettings) {
+        await onSaveBridgeSettings({ maxConcurrentPerCaller, maxActivePerCaller });
+      }
+      if (onSaveGatewaySettings) {
+        await onSaveGatewaySettings({
+          firstByteTimeoutMs,
+          streamIdleTimeoutMs,
+          nonStreamTimeoutMs,
+        });
+      }
+      setRuntimeSaved(true);
+    } catch (err) {
+      setRuntimeError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     if (!handoffPolicy) return;
@@ -406,7 +508,134 @@ export function SettingsView({
         </CollapsiblePanel>
       ) : null}
 
-      {/* 4. Layout & Custom Drag Orders */}
+      {/* 4. Runtime Bridge Concurrency & Gateway Timeouts */}
+      {bridgeSettings || onSaveBridgeSettings || gatewaySettings || onSaveGatewaySettings ? (
+        <CollapsiblePanel
+          title={msg.runtimeLimitsTitle}
+          icon={<SlidersHorizontal size={14} style={{ color: "var(--plexus-accent)" }} />}
+          ariaLabel={msg.runtimeLimitsTitle}
+        >
+          <form onSubmit={(e) => void handleSaveRuntimeLimits(e)} className="plexus-form-grid">
+            <label className="plexus-field">
+              <span className="plexus-field-label">{msg.bridgeMaxConcurrentLabel}</span>
+              <input
+                aria-label={msg.bridgeMaxConcurrentLabel}
+                className="plexus-input"
+                type="number"
+                min="0"
+                max="1000000"
+                step="1"
+                value={bridgeMaxConcurrentText}
+                onChange={(e) => {
+                  setBridgeMaxConcurrentText(e.target.value);
+                  setRuntimeSaved(false);
+                  setRuntimeError(null);
+                }}
+              />
+            </label>
+
+            <label className="plexus-field">
+              <span className="plexus-field-label">{msg.bridgeMaxActiveLabel}</span>
+              <input
+                aria-label={msg.bridgeMaxActiveLabel}
+                className="plexus-input"
+                type="number"
+                min="0"
+                max="1000000"
+                step="1"
+                value={bridgeMaxActiveText}
+                onChange={(e) => {
+                  setBridgeMaxActiveText(e.target.value);
+                  setRuntimeSaved(false);
+                  setRuntimeError(null);
+                }}
+              />
+            </label>
+
+            <label className="plexus-field">
+              <span className="plexus-field-label">{msg.gatewayFirstByteTimeoutLabel}</span>
+              <input
+                aria-label={msg.gatewayFirstByteTimeoutLabel}
+                className="plexus-input"
+                type="number"
+                min="0"
+                step="1000"
+                value={gatewayFirstByteText}
+                onChange={(e) => {
+                  setGatewayFirstByteText(e.target.value);
+                  setRuntimeSaved(false);
+                  setRuntimeError(null);
+                }}
+              />
+            </label>
+
+            <label className="plexus-field">
+              <span className="plexus-field-label">{msg.gatewayStreamIdleTimeoutLabel}</span>
+              <input
+                aria-label={msg.gatewayStreamIdleTimeoutLabel}
+                className="plexus-input"
+                type="number"
+                min="0"
+                step="1000"
+                value={gatewayStreamIdleText}
+                onChange={(e) => {
+                  setGatewayStreamIdleText(e.target.value);
+                  setRuntimeSaved(false);
+                  setRuntimeError(null);
+                }}
+              />
+            </label>
+
+            <label className="plexus-field">
+              <span className="plexus-field-label">{msg.gatewayNonStreamTimeoutLabel}</span>
+              <input
+                aria-label={msg.gatewayNonStreamTimeoutLabel}
+                className="plexus-input"
+                type="number"
+                min="0"
+                step="1000"
+                value={gatewayNonStreamText}
+                onChange={(e) => {
+                  setGatewayNonStreamText(e.target.value);
+                  setRuntimeSaved(false);
+                  setRuntimeError(null);
+                }}
+              />
+            </label>
+
+            <div className="plexus-field-full">
+              <span className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+                {msg.runtimeUnlimitedHint}
+              </span>
+            </div>
+
+            {runtimeError ? (
+              <div
+                className="plexus-field-full"
+                role="alert"
+                style={{ color: "var(--plexus-red)", fontSize: 12 }}
+              >
+                {runtimeError}
+              </div>
+            ) : null}
+
+            {onSaveBridgeSettings || onSaveGatewaySettings ? (
+              <div className="plexus-field-full plexus-row-gap" style={{ gap: 10 }}>
+                <button type="submit" className="plexus-btn-primary">
+                  {msg.runtimeSaveBtn}
+                </button>
+                {runtimeSaved ? (
+                  <span style={{ color: "var(--plexus-green)", fontSize: 12 }}>
+                    {msg.runtimeSavedNote}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+          </form>
+        </CollapsiblePanel>
+      ) : null}
+
+      {/* 5. Layout & Custom Drag Orders */}
       {onResetLayout ? (
         <CollapsiblePanel
           title={msg.layoutTitle}

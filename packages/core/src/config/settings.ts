@@ -2,10 +2,14 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  BridgeRuntimeSettingsSchema,
   defaultPersistedAppSettings,
+  GatewayTimeoutSettingsSchema,
   HandoffPolicySchema,
   PersistedAppSettingsSchema,
   SubagentRoutingPolicySchema,
+  type BridgeRuntimeSettings,
+  type GatewayTimeoutSettings,
   type HandoffPolicy,
   type PersistedAppSettings,
   type SubagentRoutingPolicy,
@@ -61,6 +65,20 @@ export class AppSettingsStore {
   updateSubagentRouting(policy: SubagentRoutingPolicy): SubagentRoutingPolicy {
     const validated = SubagentRoutingPolicySchema.parse(policy);
     this.current = { ...this.current, subagentRouting: validated };
+    this.persist();
+    return validated;
+  }
+
+  updateBridge(policy: BridgeRuntimeSettings): BridgeRuntimeSettings {
+    const validated = BridgeRuntimeSettingsSchema.parse(policy);
+    this.current = { ...this.current, bridge: validated };
+    this.persist();
+    return validated;
+  }
+
+  updateGateway(policy: GatewayTimeoutSettings): GatewayTimeoutSettings {
+    const validated = GatewayTimeoutSettingsSchema.parse(policy);
+    this.current = { ...this.current, gateway: validated };
     this.persist();
     return validated;
   }

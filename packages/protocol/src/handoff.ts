@@ -8,6 +8,100 @@ import { truncateUtf8Bytes } from "./kernel.js";
 export const DEFAULT_HANDOFF_BUDGET_RATIO = 0.25;
 export const MAX_HANDOFF_BUDGET_RATIO = 0.8;
 
+/** Default accepted queued+running bridge tasks per caller (`0` = unlimited). */
+export const DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER = 65535;
+/** Default simultaneously executing bridge tasks per caller (`0` = unlimited active slots). */
+export const DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER = 0;
+
+/** Default gateway timeouts in milliseconds (`0` = unlimited / no premature cutoff). */
+export const DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS = 0;
+export const DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS = 0;
+export const DEFAULT_GATEWAY_NON_STREAM_TIMEOUT_MS = 0;
+/**
+ * Maximum 32-bit signed Node.js / `@deepseek-ai/dsh-timeout` timer delay (2^31 - 1 ms, ~24.85 days).
+ * Used when projecting Plexus's unlimited (`0`) timeout into DSH's finite-positive `streamIdleTimeoutMs`.
+ */
+export const DSH_MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+export const BridgeRuntimeSettingsSchema = z
+  .object({
+    /** Accepted queued + running tasks per caller (`0` = unlimited, default `65535`). */
+    maxConcurrentPerCaller: z
+      .number()
+      .int()
+      .min(0)
+      .max(1_000_000)
+      .default(DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER),
+    /** Active simultaneously running execution slots per caller (`0` = unlimited; excess accepted tasks queue FIFO). */
+    maxActivePerCaller: z
+      .number()
+      .int()
+      .min(0)
+      .max(1_000_000)
+      .default(DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER),
+  })
+  .strict();
+export type BridgeRuntimeSettings = z.infer<typeof BridgeRuntimeSettingsSchema>;
+
+export function defaultBridgeRuntimeSettings(): BridgeRuntimeSettings {
+  return {
+    maxConcurrentPerCaller: DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
+    maxActivePerCaller: DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
+  };
+}
+
+export const GatewayTimeoutSettingsSchema = z
+  .object({
+    /** Streaming first-byte (TTFB / prefill + deep reasoning) timeout in ms (`0` = unlimited). */
+    firstByteTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .default(DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS),
+    /** Mid-stream per-chunk idle timeout in ms (`0` = unlimited). */
+    streamIdleTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .default(DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS),
+    /** Non-streaming total response timeout in ms (`0` = unlimited). */
+    nonStreamTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .default(DEFAULT_GATEWAY_NON_STREAM_TIMEOUT_MS),
+  })
+  .strict();
+export type GatewayTimeoutSettings = z.infer<typeof GatewayTimeoutSettingsSchema>;
+
+export function defaultGatewayTimeoutSettings(): GatewayTimeoutSettings {
+  return {
+    firstByteTimeoutMs: DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS,
+    streamIdleTimeoutMs: DEFAULT_GATEWAY_STREAM_IDLE_TIMEOUT_MS,
+    nonStreamTimeoutMs: DEFAULT_GATEWAY_NON_STREAM_TIMEOUT_MS,
+  };
+}
+
+/**
+ * Projects Plexus gateway timeout settings onto DSH's finite positive `streamIdleTimeoutMs` contract:
+ * when either first-byte or mid-stream timeout is unlimited (`0`), maps to `DSH_MAX_TIMER_DELAY_MS`
+ * (`2147483647` ms) so DSH's pi-ai client never undercuts Plexus Gateway during long prefill/reasoning.
+ */
+export function resolveDshStreamIdleTimeoutMs(
+  settings: Pick<GatewayTimeoutSettings, "firstByteTimeoutMs" | "streamIdleTimeoutMs">,
+): number {
+  const firstByte = Number.isFinite(settings.firstByteTimeoutMs)
+    ? Math.max(0, Math.round(settings.firstByteTimeoutMs))
+    : 0;
+  const streamIdle = Number.isFinite(settings.streamIdleTimeoutMs)
+    ? Math.max(0, Math.round(settings.streamIdleTimeoutMs))
+    : 0;
+  if (firstByte === 0 || streamIdle === 0) {
+    return DSH_MAX_TIMER_DELAY_MS;
+  }
+  return Math.min(DSH_MAX_TIMER_DELAY_MS, Math.max(1_000, firstByte, streamIdle));
+}
+
 export const HandoffPolicySchema = z
   .object({
     mode: z.enum(["ratio", "fixed", "unlimited"]).default("ratio"),
@@ -38,6 +132,8 @@ export const PersistedAppSettingsSchema = z
       ratio: DEFAULT_HANDOFF_BUDGET_RATIO,
     }),
     subagentRouting: SubagentRoutingPolicySchema.default(defaultSubagentRoutingPolicy()),
+    bridge: BridgeRuntimeSettingsSchema.default(defaultBridgeRuntimeSettings()),
+    gateway: GatewayTimeoutSettingsSchema.default(defaultGatewayTimeoutSettings()),
   })
   .strict();
 export type PersistedAppSettings = z.infer<typeof PersistedAppSettingsSchema>;
@@ -49,6 +145,8 @@ export function defaultPersistedAppSettings(): PersistedAppSettings {
       ratio: DEFAULT_HANDOFF_BUDGET_RATIO,
     },
     subagentRouting: defaultSubagentRoutingPolicy(),
+    bridge: defaultBridgeRuntimeSettings(),
+    gateway: defaultGatewayTimeoutSettings(),
   };
 }
 

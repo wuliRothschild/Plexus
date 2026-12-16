@@ -19,6 +19,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+  DSH_MAX_TIMER_DELAY_MS,
   resolveProviderModelConfig,
   type HarnessProfile,
   type PermissionPolicy,
@@ -470,7 +471,6 @@ export function ensureDshSessionIsolationPatch(opts: {
 }
 
 export const PLEXUS_DSH_GATEWAY_API_KEY_ENV = "PLEXUS_GATEWAY_API_KEY";
-const DEFAULT_DSH_STREAM_IDLE_TIMEOUT_MS = 90_000;
 const DSH_VALID_MODALITIES = new Set(["text", "image"]);
 const DSH_STANDARD_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const DSH_GEMINI_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"] as const;
@@ -637,7 +637,11 @@ export function createDshRuntimeProviderPatch(
   const gatewayRoot = `${daemonBase}/gateway/${encodeURIComponent(opts.provider.id)}`;
   const { api, baseURL } = mapProtocolToDshPiAi(opts.provider.protocol, gatewayRoot);
   const apiKeyEnvVar = opts.apiKeyEnvVar?.trim() || PLEXUS_DSH_GATEWAY_API_KEY_ENV;
-  const streamIdleTimeoutMs = opts.streamIdleTimeoutMs ?? DEFAULT_DSH_STREAM_IDLE_TIMEOUT_MS;
+  const rawIdle = opts.streamIdleTimeoutMs;
+  const streamIdleTimeoutMs =
+    rawIdle === undefined || !Number.isFinite(rawIdle) || rawIdle <= 0
+      ? DSH_MAX_TIMER_DELAY_MS
+      : Math.min(DSH_MAX_TIMER_DELAY_MS, Math.max(1_000, Math.round(rawIdle)));
   const targetModelId =
     opts.targetModelId.trim().toLowerCase() === "default" || !opts.targetModelId.trim()
       ? opts.provider.defaultModel
@@ -682,7 +686,7 @@ export function createDshRuntimeProviderPatch(
     `        apiKeyEnv: ${JSON.stringify(apiKeyEnvVar)}`,
     `        api: ${JSON.stringify(api)}`,
     `        baseURL: ${JSON.stringify(baseURL)}`,
-    `        streamIdleTimeoutMs: ${Math.max(1_000, Math.round(streamIdleTimeoutMs))}`,
+    `        streamIdleTimeoutMs: ${streamIdleTimeoutMs}`,
   ];
 
   if (nativeCompatLines.length > 0) {

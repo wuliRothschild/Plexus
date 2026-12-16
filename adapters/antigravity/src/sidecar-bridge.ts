@@ -156,9 +156,9 @@ function readJsonRequestBody(req: IncomingMessage, maxBytes = 1024 * 1024): Prom
   });
 }
 
-function runAntigravityAgentApi(
+export function runAntigravityAgentApi(
   args: string[],
-  opts: { env: NodeJS.ProcessEnv; projectId?: string },
+  opts: { env: NodeJS.ProcessEnv; projectId?: string; signal?: AbortSignal },
 ): Promise<Record<string, unknown>> {
   const execEnv: NodeJS.ProcessEnv = { ...opts.env };
   if (opts.projectId) {
@@ -175,8 +175,9 @@ function runAntigravityAgentApi(
       {
         encoding: "utf8",
         env: execEnv,
+        signal: opts.signal,
         windowsHide: true,
-        timeout: 15_000,
+        timeout: 20_000,
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -1065,10 +1066,21 @@ export async function startPlexusSidecarServer(
           activeConversationId = convId;
           const args = ["send-message"];
           if (typeof data.title === "string" && data.title) args.push("--title", data.title);
+          if (data.asUser === true) {
+            args.push("--as-user");
+            const rawModel = typeof data.model === "string" ? data.model.trim() : "";
+            if (rawModel && rawModel.toLowerCase() !== "default") {
+              args.push(`--model=${rawModel}`);
+            }
+          }
           args.push(convId, msg);
+          const resolvedProjectId = await resolveProjectId(
+            convId,
+            typeof data.projectId === "string" ? data.projectId : undefined,
+          );
           const result = await runAntigravityAgentApi(args, {
             env,
-            projectId: typeof data.projectId === "string" ? data.projectId : undefined,
+            projectId: resolvedProjectId,
           });
           res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
           res.end(JSON.stringify(result));
@@ -1120,6 +1132,20 @@ export async function startPlexusSidecarServer(
           ...(activeConversationId ? { conversationId: activeConversationId } : {}),
           ...(activeProjectId ? { projectId: activeProjectId } : {}),
           ...(typeof data.cwd === "string" && data.cwd.trim() ? { cwd: data.cwd.trim() } : {}),
+          sidecarUrl: `http://127.0.0.1:${portNum}`,
+          ...(uiToken ? { sidecarToken: uiToken } : {}),
+          ...(env.ANTIGRAVITY_LS_ADDRESS?.trim()
+            ? { lsAddress: env.ANTIGRAVITY_LS_ADDRESS.trim() }
+            : {}),
+          ...(env.ANTIGRAVITY_CSRF_TOKEN?.trim()
+            ? { csrfToken: env.ANTIGRAVITY_CSRF_TOKEN.trim() }
+            : {}),
+          ...(env.ANTIGRAVITY_AGENTAPI_EXE?.trim()
+            ? { agentApiExe: env.ANTIGRAVITY_AGENTAPI_EXE.trim() }
+            : {}),
+          ...(env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+            ? { appDataDir: env.ANTIGRAVITY_APP_DATA_DIR.trim() }
+            : {}),
         }).catch(() => {});
       }
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -1682,7 +1708,10 @@ export async function startPlexusSidecarServer(
       upstream = await fetch(
         `${daemon.url.replace(/\/+$/, "")}/events?afterSeq=${encodeURIComponent(String(afterSeq))}`,
         {
-          headers: { Authorization: `Bearer ${daemon.token}` },
+          headers: {
+            Authorization: `Bearer ${daemon.token}`,
+            "X-Plexus-Client": "antigravity-sidecar",
+          },
           signal: controller.signal,
         },
       );
@@ -1716,6 +1745,27 @@ export async function startPlexusSidecarServer(
       lastSseConnected = true;
       logSidecar(`Connected daemon SSE at ${daemon.url} (afterSeq=${ackedSeq}).`);
     }
+    // Register live Antigravity runtime bridge + credentials in daemon memory so Desktop-spawned
+    // daemons without ANTIGRAVITY_* startup env can continue conversations in place seamlessly.
+    void postDaemonJson(daemon, "/api/host/context", {
+      harnessId: "antigravity",
+      ...(activeConversationId ? { conversationId: activeConversationId } : {}),
+      ...(activeProjectId ? { projectId: activeProjectId } : {}),
+      sidecarUrl: `http://127.0.0.1:${boundPort}`,
+      ...(uiToken ? { sidecarToken: uiToken } : {}),
+      ...(env.ANTIGRAVITY_LS_ADDRESS?.trim()
+        ? { lsAddress: env.ANTIGRAVITY_LS_ADDRESS.trim() }
+        : {}),
+      ...(env.ANTIGRAVITY_CSRF_TOKEN?.trim()
+        ? { csrfToken: env.ANTIGRAVITY_CSRF_TOKEN.trim() }
+        : {}),
+      ...(env.ANTIGRAVITY_AGENTAPI_EXE?.trim()
+        ? { agentApiExe: env.ANTIGRAVITY_AGENTAPI_EXE.trim() }
+        : {}),
+      ...(env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+        ? { appDataDir: env.ANTIGRAVITY_APP_DATA_DIR.trim() }
+        : {}),
+    }).catch(() => {});
 
     const pump = async () => {
       try {

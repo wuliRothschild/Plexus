@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
@@ -40,6 +41,7 @@ import {
 import { PLEXUS_CORE_VERSION } from "../version.js";
 import type { ProviderRegistryStore } from "../config/providers.js";
 import type { ModelGateway } from "../gateway/model-gateway.js";
+import { resolveDshStreamIdleTimeoutMs } from "../gateway/timeout-policy.js";
 import { confineWorkspacePath, evaluateEditPermission } from "../kernel/path-policy.js";
 import { TYPED_ASK_SCHEMA_EPILOGUE_MARKER, buildTypedAskSchemaEpilogue } from "../modes/workflow/prompts.js";
 import {
@@ -253,6 +255,94 @@ function finalizeAcpTurnUsage(
   return {};
 }
 
+function compareNumericVersionTupleDesc(a: string, b: string): number {
+  const pa = a.split(".").map((seg) => Number.parseInt(seg, 10) || 0);
+  const pb = b.split(".").map((seg) => Number.parseInt(seg, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return b.localeCompare(a);
+}
+
+function findWindowsStoreCodexExe(
+  env: NodeJS.ProcessEnv,
+  isFile: (candidate: string) => boolean,
+): string | undefined {
+  const roots = Array.from(
+    new Set(
+      [
+        env.PLEXUS_WINDOWS_APPS_DIR?.trim(),
+        env.ProgramFiles?.trim() ? join(env.ProgramFiles.trim(), "WindowsApps") : undefined,
+        env.PROGRAMFILES?.trim() ? join(env.PROGRAMFILES.trim(), "WindowsApps") : undefined,
+        "C:\\Program Files\\WindowsApps",
+      ].filter((d): d is string => Boolean(d)),
+    ),
+  );
+
+  for (const appsDir of roots) {
+    let entries: string[];
+    try {
+      entries = readdirSync(appsDir);
+    } catch {
+      continue;
+    }
+    const codexDirs = entries
+      .filter((name) => /^OpenAI\.Codex_/i.test(name))
+      .sort((a, b) => {
+        const verA = /^OpenAI\.Codex_([^_]+)/i.exec(a)?.[1] ?? "";
+        const verB = /^OpenAI\.Codex_([^_]+)/i.exec(b)?.[1] ?? "";
+        return compareNumericVersionTupleDesc(verA, verB);
+      });
+    for (const dirName of codexDirs) {
+      const candidate = join(appsDir, dirName, "app", "resources", "codex.exe");
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves Antigravity's local `language_server.exe` (`agentapi` runner) from env or standard
+ * user installation directories without assuming PATH presence.
+ */
+export function resolveAntigravityAgentApiExe(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const explicit = env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
+  if (explicit && existsSync(explicit)) return explicit;
+
+  const userHome = env.USERPROFILE?.trim() || env.HOME?.trim() || homedir();
+  const candidates: string[] = [];
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim() || join(userHome, "AppData", "Local");
+    candidates.push(
+      join(localAppData, "Programs", "antigravity", "resources", "bin", "language_server.exe"),
+      join(localAppData, "antigravity", "resources", "bin", "language_server.exe"),
+    );
+  } else if (platform === "darwin") {
+    candidates.push(
+      "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+      join(userHome, "Applications", "Antigravity.app", "Contents", "Resources", "bin", "language_server"),
+    );
+  } else {
+    candidates.push(
+      join(userHome, ".local", "share", "antigravity", "resources", "bin", "language_server"),
+    );
+  }
+
+  for (const cand of candidates) {
+    try {
+      if (existsSync(cand) && statSync(cand).isFile()) return cand;
+    } catch {
+      // Ignore inaccessible candidate path.
+    }
+  }
+  return undefined;
+}
+
 export function resolveExecutableCommand(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -307,6 +397,38 @@ export function resolveExecutableCommand(
       if (isFile(candidate)) return candidate;
     }
   }
+
+  if (platform === "win32") {
+    const lowerName = trimmed.toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/i, "");
+    const userHome = env.USERPROFILE?.trim() || env.HOME?.trim() || homedir();
+    const appData = env.APPDATA?.trim() || join(userHome, "AppData", "Roaming");
+    const localAppData = env.LOCALAPPDATA?.trim() || join(userHome, "AppData", "Local");
+
+    const fallbackDirs: string[] = [
+      join(appData, "npm"),
+      join(localAppData, "Microsoft", "WindowsApps"),
+      join(userHome, ".local", "bin"),
+    ];
+    if (lowerName === "agy" || lowerName === "antigravity") {
+      fallbackDirs.unshift(join(localAppData, "agy", "bin"));
+    }
+    if (lowerName === "kimi") {
+      fallbackDirs.unshift(join(userHome, ".kimi-code", "bin"));
+    }
+
+    for (const dir of fallbackDirs) {
+      for (const ext of exts) {
+        const candidate = join(dir, `${trimmed}${ext}`);
+        if (isFile(candidate)) return candidate;
+      }
+    }
+
+    if (lowerName === "codex") {
+      const storeCodex = findWindowsStoreCodexExe(env, isFile);
+      if (storeCodex) return storeCodex;
+    }
+  }
+
   return undefined;
 }
 
@@ -926,6 +1048,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           provider: targetProvider,
           targetModelId: cleanModelId,
           gatewayBaseUrl,
+          streamIdleTimeoutMs: resolveDshStreamIdleTimeoutMs(this.gateway.getEffectiveTimeouts()),
           profileArgs: this.profile.args,
           baseEnv: this.baseEnv,
         });

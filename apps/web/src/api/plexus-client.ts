@@ -2,7 +2,9 @@ import type {
   AdapterCapabilities,
   AddGroupMemberInput,
   BotLoopGuardConfig,
+  BridgeRuntimeSettings,
   CreateGroupRequest,
+  GatewayTimeoutSettings,
   GroupChannelAction,
   GroupMember,
   GroupMessage,
@@ -214,6 +216,7 @@ export interface PlexusApiClient {
     entries: SessionTranscriptEntry[];
   }>;
   cancelSession(sessionId: string): Promise<{ ok: boolean; session: SessionRecord }>;
+  deleteSession(sessionId: string): Promise<{ ok: boolean; deleted: boolean; sessionId: string }>;
   switchSessionModel(
     sessionId: string,
     target: string,
@@ -313,6 +316,12 @@ export interface PlexusApiClient {
   probeHarness(id: string): Promise<HarnessProbeResult>;
   rescanMcp(): Promise<HostMcpImportPreview>;
   saveHandoffPolicy(policy: HandoffPolicy): Promise<{ handoff: HandoffPolicy }>;
+  saveBridgeSettings(
+    settings: BridgeRuntimeSettings,
+  ): Promise<{ bridge: BridgeRuntimeSettings; effective?: BridgeRuntimeSettings }>;
+  saveGatewaySettings(
+    settings: GatewayTimeoutSettings,
+  ): Promise<{ gateway: GatewayTimeoutSettings; effective?: GatewayTimeoutSettings }>;
   saveSubagentRouting(policy: SubagentRoutingPolicy): Promise<{ subagentRouting: SubagentRoutingPolicy }>;
   syncHostIntegrations(target?: string): Promise<{ ok: boolean; hosts: HostIntegrationStatusItem[] }>;
   disableHostIntegrations(target?: string): Promise<{ ok: boolean; hosts: HostIntegrationStatusItem[] }>;
@@ -333,6 +342,8 @@ export interface PlexusApiClient {
     adapters: { adapters: AdapterCapabilities[] };
     harnesses: { harnesses: HarnessProfile[]; gatewayBaseUrl?: string };
     handoff: { handoff: HandoffPolicy };
+    bridgeSettings: { bridge: BridgeRuntimeSettings };
+    gatewaySettings: { gateway: GatewayTimeoutSettings };
     subagentRouting: { subagentRouting: SubagentRoutingPolicy };
     hostIntegrations: { hosts: HostIntegrationStatusItem[] };
     mcp: HostMcpImportPreview;
@@ -561,6 +572,12 @@ export function createPlexusClient(
         method: "POST",
       });
     },
+    deleteSession(sessionId) {
+      return request<{ ok: boolean; deleted: boolean; sessionId: string }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+        { method: "DELETE" },
+      );
+    },
     switchSessionModel(sessionId, target) {
       return request(`/api/sessions/${encodeURIComponent(sessionId)}/switch-model`, {
         method: "POST",
@@ -779,6 +796,24 @@ export function createPlexusClient(
         body: JSON.stringify(handoff),
       });
     },
+    saveBridgeSettings(settings) {
+      return request<{ bridge: BridgeRuntimeSettings; effective?: BridgeRuntimeSettings }>(
+        "/api/settings/bridge",
+        {
+          method: "PUT",
+          body: JSON.stringify(settings),
+        },
+      );
+    },
+    saveGatewaySettings(settings) {
+      return request<{ gateway: GatewayTimeoutSettings; effective?: GatewayTimeoutSettings }>(
+        "/api/settings/gateway",
+        {
+          method: "PUT",
+          body: JSON.stringify(settings),
+        },
+      );
+    },
     saveSubagentRouting(policy) {
       return request<{ subagentRouting: SubagentRoutingPolicy }>("/api/settings/subagent-routing", {
         method: "PUT",
@@ -920,6 +955,8 @@ export function createPlexusClient(
         adapters,
         harnesses,
         handoff,
+        bridgeSettings,
+        gatewaySettings,
         subagentRouting,
         hostIntegrations,
         mcp,
@@ -944,6 +981,19 @@ export function createPlexusClient(
           handoff: {
             mode: "ratio",
             ratio: 0.25,
+          },
+        }),
+        safeJson<{ bridge: BridgeRuntimeSettings }>("/api/settings/bridge", {
+          bridge: {
+            maxConcurrentPerCaller: 65535,
+            maxActivePerCaller: 0,
+          },
+        }),
+        safeJson<{ gateway: GatewayTimeoutSettings }>("/api/settings/gateway", {
+          gateway: {
+            firstByteTimeoutMs: 0,
+            streamIdleTimeoutMs: 0,
+            nonStreamTimeoutMs: 0,
           },
         }),
         safeJson<{ subagentRouting: SubagentRoutingPolicy }>("/api/settings/subagent-routing", {
@@ -977,6 +1027,8 @@ export function createPlexusClient(
         adapters,
         harnesses,
         handoff,
+        bridgeSettings,
+        gatewaySettings,
         subagentRouting,
         hostIntegrations,
         mcp,

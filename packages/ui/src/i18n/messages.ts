@@ -446,6 +446,12 @@ export interface PlexusMessages {
     openedNativeExact: string;
     openedNativeCopiedHint: string;
     openedNativeWindow: string;
+    deleteBtn: string;
+    confirmDeleteBtn: string;
+    stopAndDeleteBtn: string;
+    copySessionId: string;
+    copiedSessionId: string;
+    deletedNotice: string;
   };
   providers: {
     title: string;
@@ -638,6 +644,16 @@ export interface PlexusMessages {
     handoffSaveBtn: string;
     handoffSavedNote: string;
     handoffInvalidError: string;
+    runtimeLimitsTitle: string;
+    bridgeMaxConcurrentLabel: string;
+    bridgeMaxActiveLabel: string;
+    gatewayFirstByteTimeoutLabel: string;
+    gatewayStreamIdleTimeoutLabel: string;
+    gatewayNonStreamTimeoutLabel: string;
+    runtimeUnlimitedHint: string;
+    runtimeSaveBtn: string;
+    runtimeSavedNote: string;
+    runtimeInvalidError: string;
     layoutTitle: string;
     resetLayoutDesc: string;
     resetLayoutBtn: string;
@@ -1129,6 +1145,12 @@ const ZH_CN: PlexusMessages = {
     openedNativeExact: "已定位原生会话：{target}",
     openedNativeCopiedHint: "（该客户端协议仅支持唤起窗口/工作区，已自动复制会话 ID：{sessionId}）",
     openedNativeWindow: "已唤起 {harness} 原生窗口{hint}",
+    deleteBtn: "删除会话",
+    confirmDeleteBtn: "确认删除",
+    stopAndDeleteBtn: "停止并删除",
+    copySessionId: "复制会话 ID",
+    copiedSessionId: "已复制会话 ID",
+    deletedNotice: "已删除会话",
   },
   providers: {
     title: "模型与运行时",
@@ -1321,6 +1343,16 @@ const ZH_CN: PlexusMessages = {
     handoffSaveBtn: "保存交接策略",
     handoffSavedNote: "已保存",
     handoffInvalidError: "请输入大于 0 的有限正数（比例需在 1%–80% 之间，固定上限须为正整数）。",
+    runtimeLimitsTitle: "子代理并发与网关超时",
+    bridgeMaxConcurrentLabel: "Bridge 单调用方并发上限（排队+运行，0 = 无限制）",
+    bridgeMaxActiveLabel: "Bridge 同时执行槽位上限（0 = 不限，超出自动排队）",
+    gatewayFirstByteTimeoutLabel: "流式首字 / 深度思考等待超时（ms，0 = 无限制）",
+    gatewayStreamIdleTimeoutLabel: "流式传输中段空闲超时（ms，0 = 无限制）",
+    gatewayNonStreamTimeoutLabel: "非流式响应超时（ms，0 = 无限制）",
+    runtimeUnlimitedHint: "保存后立即热生效，无需重启守护进程。0 表示无限制（DSH 侧自动映射至最长安全定时器上限）。",
+    runtimeSaveBtn: "保存运行时限制",
+    runtimeSavedNote: "已生效",
+    runtimeInvalidError: "请输入大于等于 0 的整数（并发上限不超过 1,000,000）。",
     layoutTitle: "工作区布局",
     resetLayoutDesc: "恢复默认分栏宽度，并重置所有自定义拖拽排序顺序。",
     resetLayoutBtn: "重置全部面板宽度与展开状态",
@@ -1812,6 +1844,12 @@ const EN: PlexusMessages = {
     openedNativeExact: "Opened native session: {target}",
     openedNativeCopiedHint: " (window focused; session ID copied: {sessionId})",
     openedNativeWindow: "{label}{hint}",
+    deleteBtn: "Delete Session",
+    confirmDeleteBtn: "Confirm Delete",
+    stopAndDeleteBtn: "Stop & Delete",
+    copySessionId: "Copy Session ID",
+    copiedSessionId: "Copied session ID",
+    deletedNotice: "Session deleted",
   },
   providers: {
     title: "Models & Runtimes",
@@ -2004,6 +2042,16 @@ const EN: PlexusMessages = {
     handoffSaveBtn: "Save Handoff Policy",
     handoffSavedNote: "Saved",
     handoffInvalidError: "Enter a finite positive value (ratio within 1–80%, fixed cap positive integer).",
+    runtimeLimitsTitle: "Bridge Concurrency & Gateway Timeouts",
+    bridgeMaxConcurrentLabel: "Bridge max queued + running per caller (0 = unlimited)",
+    bridgeMaxActiveLabel: "Bridge max active slots per caller (0 = unlimited; excess queues FIFO)",
+    gatewayFirstByteTimeoutLabel: "Streaming first-byte / deep reasoning timeout (ms, 0 = unlimited)",
+    gatewayStreamIdleTimeoutLabel: "Mid-stream chunk idle timeout (ms, 0 = unlimited)",
+    gatewayNonStreamTimeoutLabel: "Non-streaming response timeout (ms, 0 = unlimited)",
+    runtimeUnlimitedHint: "Hot-reloads immediately without restarting the daemon. 0 means unlimited (projected to max safe timer ceiling for DSH).",
+    runtimeSaveBtn: "Save Runtime Limits",
+    runtimeSavedNote: "Applied",
+    runtimeInvalidError: "Enter non-negative integers (concurrency caps <= 1,000,000).",
     layoutTitle: "Workspace Layout",
     resetLayoutDesc: "Restore default pane widths and reset all custom drag-and-drop list orders.",
     resetLayoutBtn: "Reset All Panel Widths & Toggles",

@@ -12,6 +12,8 @@ import {
   HarnessProfileSchema,
   InteractionDecisionSchema,
   formatModelRef,
+  type BridgeRuntimeSettings,
+  type GatewayTimeoutSettings,
   type HandoffPolicy,
   type InteractionStatus,
   type PermissionPolicy,
@@ -170,6 +172,21 @@ export interface HostContextEntry {
 }
 
 /**
+ * In-memory live runtime descriptor pushed by an attached Antigravity Sidecar.
+ * Secrets (`csrfToken`, `sidecarToken`) are NEVER serialized to disk, logs, or HTTP GET responses.
+ */
+export interface AntigravityRuntimeContext {
+  sidecarUrl?: string;
+  sidecarToken?: string;
+  lsAddress?: string;
+  csrfToken?: string;
+  agentApiExe?: string;
+  appDataDir?: string;
+  projectId?: string;
+  updatedAt: number;
+}
+
+/**
  * Loopback-only HTTP + WebSocket + SSE orchestration daemon for Plexus.
  */
 export class PlexusDaemon {
@@ -204,10 +221,12 @@ export class PlexusDaemon {
   private readonly inheritHostPermissions: boolean;
   private readonly staticUiDir?: string;
   private readonly adapters = new Map<HarnessId, HarnessAdapter>();
+  private readonly builtinAdapters = new Map<HarnessId, HarnessAdapter>();
   private readonly syncedHarnessIds = new Set<string>();
   private readonly sessionTokens = new Map<string, ScopedSessionToken>();
   private readonly routes: DaemonRouteHandler[] = [];
   private readonly hostContexts = new Map<string, HostContextEntry>();
+  private antigravityRuntimeContext?: AntigravityRuntimeContext;
   private readonly activeWorkCounters: Array<() => number> = [];
   private readonly beforeStopHooks: Array<() => Promise<void> | void> = [];
   private workflowActorModelSwitcher?: (
@@ -218,6 +237,8 @@ export class PlexusDaemon {
   ) => Promise<Record<string, unknown>>;
   private readonly wsClients = new Set<WebSocket>();
   private readonly sseCleanups = new Set<() => void>();
+  private antigravitySidecarSseCount = 0;
+  private nonUiSseCount = 0;
 
   private httpServer?: Server;
   private wss?: WebSocketServer;
@@ -256,6 +277,7 @@ export class PlexusDaemon {
     this.settings = new AppSettingsStore(this.paths.settingsConfigPath);
     this.gateway = new ModelGateway({
       providers: this.providers,
+      getTimeoutSettings: () => this.settings.get().gateway,
       validateDaemonToken: (candidate) =>
         Boolean(this.tokenValue && tokensMatch(this.tokenValue, candidate)),
     });
@@ -375,6 +397,11 @@ export class PlexusDaemon {
     if (disposals.length > 0) {
       await Promise.all(disposals);
     }
+    for (const [id, builtin] of this.builtinAdapters.entries()) {
+      if (!this.adapters.has(id)) {
+        this.adapters.set(id, builtin);
+      }
+    }
     for (const profile of this.harnesses.list()) {
       if (!profile.enabled) continue;
       const adapter = this.transports.create(profile, {
@@ -463,6 +490,58 @@ export class PlexusDaemon {
   /** Registers an external/native HarnessAdapter without modifying the adapter driver contract. */
   registerAdapter(adapter: HarnessAdapter, harnessId: HarnessId): void {
     this.adapters.set(harnessId, adapter);
+  }
+
+  /**
+   * Registers a built-in native HarnessAdapter that remains active whenever no enabled profile
+   * in `harnesses.json` overrides `harnessId`, and is restored automatically after harness resyncs.
+   */
+  registerBuiltinAdapter(adapter: HarnessAdapter, harnessId: HarnessId): void {
+    this.builtinAdapters.set(harnessId, adapter);
+    if (!this.syncedHarnessIds.has(harnessId)) {
+      this.adapters.set(harnessId, adapter);
+    }
+  }
+
+  /** Returns the latest in-memory Antigravity Sidecar runtime context (if registered). */
+  getAntigravityRuntimeContext(): AntigravityRuntimeContext | undefined {
+    return this.antigravityRuntimeContext;
+  }
+
+  /** Updates in-memory Antigravity Sidecar runtime credentials and invalidates cached model lists. */
+  updateAntigravityRuntimeContext(
+    patch: Partial<Omit<AntigravityRuntimeContext, "updatedAt">>,
+  ): AntigravityRuntimeContext {
+    const prev = this.antigravityRuntimeContext;
+    const next: AntigravityRuntimeContext = {
+      ...(prev ?? {}),
+      ...(patch.sidecarUrl?.trim() ? { sidecarUrl: patch.sidecarUrl.trim() } : {}),
+      ...(patch.sidecarToken?.trim() ? { sidecarToken: patch.sidecarToken.trim() } : {}),
+      ...(patch.lsAddress?.trim() ? { lsAddress: patch.lsAddress.trim() } : {}),
+      ...(patch.csrfToken?.trim() ? { csrfToken: patch.csrfToken.trim() } : {}),
+      ...(patch.agentApiExe?.trim() ? { agentApiExe: patch.agentApiExe.trim() } : {}),
+      ...(patch.appDataDir?.trim() ? { appDataDir: patch.appDataDir.trim() } : {}),
+      ...(patch.projectId?.trim() ? { projectId: patch.projectId.trim() } : {}),
+      updatedAt: Date.now(),
+    };
+    const changed =
+      prev?.lsAddress !== next.lsAddress ||
+      prev?.sidecarUrl !== next.sidecarUrl ||
+      prev?.agentApiExe !== next.agentApiExe;
+    this.antigravityRuntimeContext = next;
+    if (changed) {
+      this.modelCatalog.invalidate();
+    }
+    return next;
+  }
+
+  /** True when an Antigravity Sidecar (or non-Web-UI SSE bridge) is actively connected. */
+  isAntigravitySidecarConnected(): boolean {
+    return (
+      this.antigravitySidecarSseCount > 0 ||
+      this.nonUiSseCount > 0 ||
+      Boolean(this.antigravityRuntimeContext?.sidecarUrl)
+    );
   }
 
   getAdapter(harnessId: HarnessId): HarnessAdapter | undefined {
@@ -810,10 +889,33 @@ export class PlexusDaemon {
       if (!res.writableEnded) res.write(": keepalive\n\n");
     }, 15_000);
 
+    const rawClientHeader = req.headers["x-plexus-client"];
+    const clientTag = (
+      (Array.isArray(rawClientHeader) ? rawClientHeader[0] : rawClientHeader) ??
+      url.searchParams.get("client") ??
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    const isAntigravitySidecar = clientTag === "antigravity-sidecar";
+    const isWebUi = clientTag === "web-ui" || clientTag === "desktop-ui";
+
+    let cleaned = false;
+    if (isAntigravitySidecar) this.antigravitySidecarSseCount += 1;
+    if (!isWebUi) this.nonUiSseCount += 1;
+
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeat);
       unsubscribe();
       this.sseCleanups.delete(cleanup);
+      if (isAntigravitySidecar) {
+        this.antigravitySidecarSseCount = Math.max(0, this.antigravitySidecarSseCount - 1);
+      }
+      if (!isWebUi) {
+        this.nonUiSseCount = Math.max(0, this.nonUiSseCount - 1);
+      }
       if (!res.writableEnded) res.end();
     };
     this.sseCleanups.add(cleanup);
@@ -1287,9 +1389,17 @@ export class PlexusDaemon {
     }
 
     if (pathname === "/api/host/context" && method === "POST") {
-      const body = (await readJsonBody(req)) as Partial<HostContextEntry>;
+      const body = (await readJsonBody(req)) as Partial<HostContextEntry> & {
+        sidecarUrl?: unknown;
+        sidecarToken?: unknown;
+        lsAddress?: unknown;
+        csrfToken?: unknown;
+        agentApiExe?: unknown;
+        appDataDir?: unknown;
+      };
+      const harnessId = typeof body.harnessId === "string" ? body.harnessId : "antigravity";
       const record = this.upsertHostContext({
-        harnessId: typeof body.harnessId === "string" ? body.harnessId : "antigravity",
+        harnessId,
         ...(typeof body.conversationId === "string" && body.conversationId.trim()
           ? { conversationId: body.conversationId.trim() }
           : {}),
@@ -1298,6 +1408,43 @@ export class PlexusDaemon {
           : {}),
         ...(typeof body.cwd === "string" && body.cwd.trim() ? { cwd: body.cwd.trim() } : {}),
       });
+      if (
+        harnessId.trim().toLowerCase() === "antigravity" &&
+        (typeof body.sidecarUrl === "string" ||
+          typeof body.sidecarToken === "string" ||
+          typeof body.lsAddress === "string" ||
+          typeof body.csrfToken === "string" ||
+          typeof body.agentApiExe === "string" ||
+          typeof body.appDataDir === "string")
+      ) {
+        const rawSidecarUrl = typeof body.sidecarUrl === "string" ? body.sidecarUrl.trim() : "";
+        const safeSidecarUrl = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(
+          rawSidecarUrl,
+        )
+          ? rawSidecarUrl
+          : undefined;
+        this.updateAntigravityRuntimeContext({
+          ...(safeSidecarUrl ? { sidecarUrl: safeSidecarUrl } : {}),
+          ...(typeof body.sidecarToken === "string" && body.sidecarToken.trim()
+            ? { sidecarToken: body.sidecarToken.trim() }
+            : {}),
+          ...(typeof body.lsAddress === "string" && body.lsAddress.trim()
+            ? { lsAddress: body.lsAddress.trim() }
+            : {}),
+          ...(typeof body.csrfToken === "string" && body.csrfToken.trim()
+            ? { csrfToken: body.csrfToken.trim() }
+            : {}),
+          ...(typeof body.agentApiExe === "string" && body.agentApiExe.trim()
+            ? { agentApiExe: body.agentApiExe.trim() }
+            : {}),
+          ...(typeof body.appDataDir === "string" && body.appDataDir.trim()
+            ? { appDataDir: body.appDataDir.trim() }
+            : {}),
+          ...(typeof body.projectId === "string" && body.projectId.trim()
+            ? { projectId: body.projectId.trim() }
+            : {}),
+        });
+      }
       sendJson(res, 200, { host: record, hosts: this.listHostContexts() });
       return true;
     }
@@ -1352,6 +1499,67 @@ export class PlexusDaemon {
       try {
         const handoff = this.settings.updateHandoff(body);
         sendJson(res, 200, { handoff });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    if (pathname === "/api/settings/bridge" && method === "GET") {
+      sendJson(res, 200, {
+        bridge: this.settings.get().bridge,
+        effective: this.bridge.getEffectiveLimits(),
+      });
+      return true;
+    }
+    if (pathname === "/api/settings/bridge" && method === "PUT") {
+      const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+      const candidateToken = parseBearerFromRequest(req, url);
+      if (
+        callerHeader.startsWith("task:") ||
+        (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+      ) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Bridged subagent or scoped session callers are not allowed to modify bridge settings",
+        });
+        return true;
+      }
+      const body = (await readJsonBody(req)) as BridgeRuntimeSettings;
+      try {
+        const bridge = this.settings.updateBridge(body);
+        this.bridge.onLimitsUpdated();
+        sendJson(res, 200, { bridge, effective: this.bridge.getEffectiveLimits() });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    if (pathname === "/api/settings/gateway" && method === "GET") {
+      sendJson(res, 200, {
+        gateway: this.settings.get().gateway,
+        effective: this.gateway.getEffectiveTimeouts(),
+      });
+      return true;
+    }
+    if (pathname === "/api/settings/gateway" && method === "PUT") {
+      const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+      const candidateToken = parseBearerFromRequest(req, url);
+      if (
+        callerHeader.startsWith("task:") ||
+        (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+      ) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Bridged subagent or scoped session callers are not allowed to modify gateway settings",
+        });
+        return true;
+      }
+      const body = (await readJsonBody(req)) as GatewayTimeoutSettings;
+      try {
+        const gateway = this.settings.updateGateway(body);
+        sendJson(res, 200, { gateway, effective: this.gateway.getEffectiveTimeouts() });
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
       }

@@ -100,6 +100,15 @@ export class SessionRegistryStore {
     );
   }
 
+  delete(sessionId: string): boolean {
+    const existing = this.db
+      .prepare(`SELECT 1 FROM plexus_sessions WHERE session_id = ?`)
+      .get(sessionId);
+    if (!existing) return false;
+    this.db.run(`DELETE FROM plexus_sessions WHERE session_id = ?`, sessionId);
+    return true;
+  }
+
   clearNativeSession(sessionId: string): void {
     const row = this.db
       .prepare(`SELECT metadata_json FROM plexus_sessions WHERE session_id = ?`)

@@ -6,8 +6,15 @@ import { delimiter, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
-  HarnessRegistryStore, inspectRegistration, installableHosts, localPluginId, registerHost,
-  type InstallableHost, type PlexusPaths, type RegistrationOptions,
+  HarnessRegistryStore,
+  inspectRegistration,
+  installableHosts,
+  localPluginId,
+  registerHost,
+  resolveExecutableCommand,
+  type InstallableHost,
+  type PlexusPaths,
+  type RegistrationOptions,
 } from "@plexus/core";
 import { listBundledSkills } from "@plexus/skills";
 
@@ -17,14 +24,47 @@ const pluginPath = join(market, "plugins", "plexus");
 const marketplace = "plexus-local";
 
 function run(command: string, args: string[], env: NodeJS.ProcessEnv): string {
-  return execFileSync(command, args, {
-    env, encoding: "utf8", timeout: 120_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+  const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
+  const execCmd = isWinCmd ? env.ComSpec || env.COMSPEC || "cmd.exe" : command;
+  const execArgs = isWinCmd ? ["/d", "/s", "/c", command, ...args] : args;
+  return execFileSync(execCmd, execArgs, {
+    env,
+    encoding: "utf8",
+    timeout: 120_000,
+    windowsHide: true,
+    maxBuffer: 8 * 1024 * 1024,
   });
+}
+
+/** Resolves a host CLI command via Plexus's unified executable resolver (including Windows Store Codex & npm global shims). */
+export function resolvePluginHostCommand(
+  host: "codex" | "kimi" | "zcode",
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): { command: string; prefixArgs: string[] } | undefined {
+  if (host === "codex" && platform === "win32") {
+    const userHome = env.USERPROFILE?.trim() || env.HOME?.trim() || homedir();
+    const appDataNpm = env.APPDATA?.trim() ? join(env.APPDATA.trim(), "npm") : join(userHome, "AppData", "Roaming", "npm");
+    const searchDirs = [
+      ...(env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean),
+      appDataNpm,
+    ];
+    const npmCli = searchDirs
+      .map((dir) => join(dir, "node_modules/@openai/codex/bin/codex.js"))
+      .find(existsSync);
+    if (npmCli) {
+      return { command: process.execPath, prefixArgs: [npmCli] };
+    }
+  }
+  const resolved = resolveExecutableCommand(host, env, platform);
+  if (!resolved) return undefined;
+  return { command: resolved, prefixArgs: [] };
 }
 
 /** The ephemeral server supplies its own token over a private pipe and never opens a browser. */
 async function installKimi(env: NodeJS.ProcessEnv) {
-  const child = spawn("kimi", ["web", "--no-open", "--json", "--port", "0"], {
+  const kimiCmd = resolvePluginHostCommand("kimi", env)?.command ?? "kimi";
+  const child = spawn(kimiCmd, ["web", "--no-open", "--json", "--port", "0"], {
     env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
   });
   const lines = createInterface({ input: child.stdout });
@@ -62,10 +102,14 @@ async function installPlugin(host: InstallableHost, env: NodeJS.ProcessEnv, path
   if (host === "dsh") return; // The Cordis middleware is installed with routing.
   if (host === "kimi-code") return installKimi(env);
   if (host === "codex") {
-    const npmCli = process.platform === "win32" && (env.PATH ?? env.Path ?? "").split(delimiter)
-      .map((dir) => join(dir, "node_modules/@openai/codex/bin/codex.js")).find(existsSync);
-    const codex = (...args: string[]) => npmCli ? run(process.execPath, [npmCli, "plugin", ...args], env)
-      : run("codex", ["plugin", ...args], env);
+    const resolved = resolvePluginHostCommand("codex", env);
+    if (!resolved) {
+      throw new Error(
+        "Could not locate codex executable on PATH, %APPDATA%\\npm, or WindowsApps\\OpenAI.Codex_*",
+      );
+    }
+    const codex = (...args: string[]) =>
+      run(resolved.command, [...resolved.prefixArgs, "plugin", ...args], env);
     const sources = JSON.parse(codex("marketplace", "list", "--json")).marketplaces as {name: string; root: string}[];
     const source = sources.find((item) => item.name === marketplace);
     if (!source) codex("marketplace", "add", market);
@@ -74,8 +118,11 @@ async function installPlugin(host: InstallableHost, env: NodeJS.ProcessEnv, path
     return;
   }
   const entry = new HarnessRegistryStore(paths.harnessesConfigPath).get("zcode")?.args?.[0];
-  const zcode = (...args: string[]) => entry && /[\\/]zcode\.cjs$/i.test(entry) && existsSync(entry)
-    ? run(process.execPath, [entry, "plugins", ...args], env) : run("zcode", ["plugins", ...args], env);
+  const resolvedZcode = resolvePluginHostCommand("zcode", env);
+  const zcode = (...args: string[]) =>
+    entry && /[\\/]zcode\.cjs$/i.test(entry) && existsSync(entry)
+      ? run(process.execPath, [entry, "plugins", ...args], env)
+      : run(resolvedZcode?.command ?? "zcode", [...(resolvedZcode?.prefixArgs ?? []), "plugins", ...args], env);
   const sources = JSON.parse(zcode("marketplace", "list", "--json")) as {id:string; source:{path?:string}}[];
   const source = sources.find((s) => s.id === marketplace);
   if (!source) zcode("marketplace", "add", market, "--scope", "user");

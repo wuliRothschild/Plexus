@@ -22,8 +22,10 @@ export {
 } from "./native-session-opener.js";
 export {
   PlexusDaemon,
+  type AntigravityRuntimeContext,
   type DaemonRouteContext,
   type DaemonRouteHandler,
+  type HostContextEntry,
   type PlexusDaemonOptions,
 } from "./server.js";
 export { registerSessionRoutes } from "./session-routes.js";

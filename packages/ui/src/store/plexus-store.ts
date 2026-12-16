@@ -181,6 +181,7 @@ export interface PlexusUiState {
   appendGroupMessage: (groupId: string, message: GroupMessage) => void;
   setTeamRuns: (runs: TeamRun[]) => void;
   setSessions: (sessions: SessionRecord[]) => void;
+  removeSession: (sessionId: string) => void;
   setEscalations: (items: EscalationItem[]) => void;
   setInteractions: (items: InteractionRequest[]) => void;
   setProviders: (items: ProviderProfile[]) => void;
@@ -392,6 +393,18 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
     }),
   setTeamRuns: (teamRuns) => set({ teamRuns }),
   setSessions: (sessions) => set({ sessions }),
+  removeSession: (sessionId) =>
+    set((s) => {
+      const nextStreams = { ...s.sessionStreams };
+      delete nextStreams[sessionId];
+      const nextTranscripts = { ...s.sessionTranscripts };
+      delete nextTranscripts[sessionId];
+      return {
+        sessions: s.sessions.filter((item) => item.sessionId !== sessionId),
+        sessionStreams: nextStreams,
+        sessionTranscripts: nextTranscripts,
+      };
+    }),
   setEscalations: (escalations) => set({ escalations }),
   setInteractions: (interactions) => set({ interactions }),
   setProviders: (providers) => set({ providers }),
@@ -669,6 +682,19 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
             idx >= 0
               ? s.sessions.map((x, i) => (i === idx ? p.session! : x))
               : [p.session, ...s.sessions];
+        }
+      }
+
+      if (envelope.type === "session.deleted") {
+        const p = envelope.payload as { sessionId?: string };
+        if (p.sessionId) {
+          const nextStreams = { ...s.sessionStreams };
+          delete nextStreams[p.sessionId];
+          const nextTranscripts = { ...s.sessionTranscripts };
+          delete nextTranscripts[p.sessionId];
+          updates.sessions = s.sessions.filter((item) => item.sessionId !== p.sessionId);
+          updates.sessionStreams = nextStreams;
+          updates.sessionTranscripts = nextTranscripts;
         }
       }
 
@@ -1018,7 +1044,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       }
       es?.close();
       const afterSeq = get().lastSeq;
-      const sseUrl = `${cleanUrl}/events?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}`;
+      const sseUrl = `${cleanUrl}/events?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}&client=web-ui`;
       es = new EventSource(sseUrl);
       es.onopen = () => {
         reconnectAttempt = 0;

@@ -602,9 +602,12 @@ export async function runCli(
       staticUiDir,
       inheritHostPermissions: true,
     });
-    if (process.env.ANTIGRAVITY_LS_ADDRESS?.trim() && process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()) {
-      daemon.registerAdapter(new AntigravityHarnessAdapter(), "antigravity");
-    }
+    daemon.registerBuiltinAdapter(
+      new AntigravityHarnessAdapter({
+        getRuntimeContext: () => daemon.getAntigravityRuntimeContext(),
+      }),
+      "antigravity",
+    );
     await daemon.syncConfiguredHarnesses();
 
     const workflows = new WorkflowRunService(daemon);

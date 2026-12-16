@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   buildContextHandoff,
   SessionTurnRequestSchema,
@@ -10,7 +11,10 @@ import {
   type SessionTurnRequest,
 } from "@plexus/protocol";
 import { listAvailableSkills } from "../modes/workflow/skills-resolver.js";
-import { ModelSwitchValidationError } from "../runtime/model-switch-service.js";
+import {
+  cleanupPlexusOwnedNativeSessionArtifacts,
+  ModelSwitchValidationError,
+} from "../runtime/model-switch-service.js";
 import {
   prepareMultimodalTurnSkills,
   resolveStagedAttachmentPath,
@@ -660,6 +664,70 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         "Cache-Control": "private, max-age=3600",
       });
       ctx.res.end(data);
+      return true;
+    }
+
+    const deleteSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(ctx.pathname);
+    if (deleteSessionMatch && ctx.method === "DELETE") {
+      const sessionId = decodeURIComponent(deleteSessionMatch[1]!);
+      const metaRow = daemon.sessions.getWithMetadata(sessionId);
+      if (!metaRow) {
+        ctx.sendJson(404, { ok: false, error: `Session "${sessionId}" not found` });
+        return true;
+      }
+
+      const active = activeTurns.get(sessionId);
+      if (active) {
+        active.abortController.abort();
+        activeTurns.delete(sessionId);
+      }
+
+      const adapter = daemon.getAdapter(metaRow.session.harnessId);
+      if (adapter) {
+        await adapter.runtime.cancelSession(sessionId).catch(() => {});
+      }
+
+      daemon.interactions.cancelBySession(sessionId);
+      daemon.gateway.revokeSessionById(sessionId);
+
+      // Cancel and remove bridge task rows if this session belongs to a bridged subagent.
+      await daemon.bridge.deleteTaskBySession(sessionId).catch(() => {});
+
+      // Strictly only delete isolated native session artifacts owned by Plexus; NEVER touch user native sessions.
+      if (metaRow.metadata.plexusOwnedNativeSession === true && metaRow.session.nativeSessionId) {
+        cleanupPlexusOwnedNativeSessionArtifacts({
+          harnessId: metaRow.session.harnessId,
+          nativeSessionId: metaRow.session.nativeSessionId,
+          plexusOwnedNativeSession: true,
+          harnessStateDir: daemon.paths.harnessStateDir,
+        });
+      }
+
+      // Remove staged session attachment files strictly confined inside sessionAttachmentsDir.
+      const attachBase = resolve(daemon.paths.sessionAttachmentsDir);
+      const safeScopeSegment = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+      if (safeScopeSegment) {
+        const scopeDir = resolve(join(attachBase, safeScopeSegment));
+        const rel = relative(attachBase, scopeDir);
+        if (rel && !rel.startsWith("..") && !isAbsolute(rel) && existsSync(scopeDir)) {
+          try {
+            rmSync(scopeDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort attachment directory cleanup.
+          }
+        }
+      }
+
+      daemon.transcripts.deleteBySession(sessionId);
+      const deleted = daemon.sessions.delete(sessionId);
+      daemon.bus.publish({
+        scope: metaRow.scopeId || `session:${sessionId}`,
+        type: "session.deleted",
+        senderId: sessionId,
+        payload: { sessionId },
+      });
+
+      ctx.sendJson(200, { ok: true, deleted, sessionId });
       return true;
     }
 
