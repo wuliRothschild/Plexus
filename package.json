@@ -13,7 +13,8 @@
     "test": "pnpm -r test",
     "test:e2e": "vitest run tests/e2e/mixed-runtime.e2e.test.ts --reporter=verbose",
     "test:desktop": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
-    "build:desktop": "cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "audit:release": "node scripts/audit-release.mjs",
     "clean": "pnpm -r clean",
     "dev:daemon": "node packages/cli/dist/index.js daemon start",
     "dev:web": "pnpm --filter @plexus/web dev"

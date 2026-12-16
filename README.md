@@ -150,8 +150,9 @@ pnpm dev:web
 # Install the Antigravity plugin bundle
 node packages/cli/dist/index.js plugin install antigravity
 
-# Build the Tauri desktop release executable
+# Build the sanitized Tauri desktop release executable and run the pre-push release audit
 pnpm build:desktop
+pnpm audit:release
 ```
 
 ### Connect local hosts

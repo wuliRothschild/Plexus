@@ -150,8 +150,9 @@ pnpm dev:web
 # 安装 Antigravity 插件
 node packages/cli/dist/index.js plugin install antigravity
 
-# 构建 Tauri 桌面端 Release 程序
+# 构建去路径痕迹的 Tauri 桌面端 Release 程序并执行发布隐私审计
 pnpm build:desktop
+pnpm audit:release
 ```
 
 ### 接入本机宿主
