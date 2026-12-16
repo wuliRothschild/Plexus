@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   copyFileSync,
   cpSync,
@@ -17,7 +18,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import type { HarnessProfile, PermissionPolicy } from "@plexus/protocol";
+import {
+  resolveProviderModelConfig,
+  type HarnessProfile,
+  type PermissionPolicy,
+  type ProviderProfile,
+} from "@plexus/protocol";
 
 export type HarnessIsolationFamily =
   | "dsh"
@@ -87,7 +93,7 @@ function atomicWriteTextIfChanged(filePath: string, content: string): void {
     }
   }
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
   try {
     writeFileSync(tmpPath, content, "utf8");
     renameSync(tmpPath, filePath);
@@ -461,6 +467,319 @@ export function ensureDshSessionIsolationPatch(opts: {
     isolatedStoragesDir,
     patchPath,
   };
+}
+
+export const PLEXUS_DSH_GATEWAY_API_KEY_ENV = "PLEXUS_GATEWAY_API_KEY";
+const DEFAULT_DSH_STREAM_IDLE_TIMEOUT_MS = 90_000;
+const DSH_VALID_MODALITIES = new Set(["text", "image"]);
+const DSH_STANDARD_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const DSH_GEMINI_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"] as const;
+
+export interface CreateDshRuntimeProviderPatchOptions {
+  harnessStateDir: string;
+  harnessId?: string;
+  sessionId: string;
+  provider: ProviderProfile;
+  targetModelId: string;
+  gatewayBaseUrl: string;
+  apiKeyEnvVar?: string;
+  streamIdleTimeoutMs?: number;
+  profileArgs?: readonly string[];
+  baseEnv?: NodeJS.ProcessEnv;
+  userHomeDir?: string;
+}
+
+export interface DshRuntimeProviderPatchResult {
+  readonly patchPath: string;
+  readonly apiKeyEnvVar: string;
+  readonly api: "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
+  readonly gatewayBaseUrl: string;
+  readonly cleanup: () => void;
+}
+
+function mapProtocolToDshPiAi(
+  protocol: ProviderProfile["protocol"],
+  gatewayRoot: string,
+): {
+  api: "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
+  baseURL: string;
+} {
+  switch (protocol) {
+    case "openai":
+      return { api: "openai-completions", baseURL: `${gatewayRoot}/v1` };
+    case "openai-responses":
+      return { api: "openai-responses", baseURL: `${gatewayRoot}/v1` };
+    case "anthropic":
+      return { api: "anthropic-messages", baseURL: gatewayRoot };
+    case "gemini":
+      return { api: "google-generative-ai", baseURL: `${gatewayRoot}/v1beta` };
+  }
+}
+
+function extractDshProfileNameFromArgs(args?: readonly string[]): string {
+  if (!args) return "acp";
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (a === "--profile" && typeof args[i + 1] === "string" && args[i + 1]!.trim()) {
+      const candidate = args[i + 1]!.trim();
+      return /[/\\]/.test(candidate) || candidate === ".." ? "acp" : candidate;
+    }
+    if (a.startsWith("--profile=")) {
+      const candidate = a.slice("--profile=".length).trim();
+      if (candidate) return /[/\\]/.test(candidate) || candidate === ".." ? "acp" : candidate;
+    }
+  }
+  return "acp";
+}
+
+/**
+ * Strictly read-only helper that preserves an existing DSH profile's `compat:` sub-map
+ * for the same provider ID and wire protocol so user-tuned wire compatibility flags survive
+ * Plexus Gateway projection without hardcoding vendor-specific quirks.
+ */
+function readNativeDshProviderCompatLines(opts: {
+  profileArgs?: readonly string[];
+  providerId: string;
+  expectedApi: string;
+  userHome: string;
+}): string[] {
+  const profileName = extractDshProfileNameFromArgs(opts.profileArgs);
+  const patchPath = join(opts.userHome, ".dsh", "profiles", profileName, "cordis.patch.yml");
+  if (!existsSync(patchPath)) return [];
+  let content: string;
+  try {
+    content = readFileSync(patchPath, "utf8");
+  } catch {
+    return [];
+  }
+
+  const lines = content.split(/\r?\n/);
+  let providersIndent = -1;
+  let provIndent = -1;
+  let inTargetProvider = false;
+  let targetApiMatches: boolean | undefined;
+  let compatIndent = -1;
+  const rawCompatLines: Array<{ indent: number; content: string }> = [];
+
+  for (const rawLine of lines) {
+    const withoutComment = rawLine.replace(/#.*$/, "");
+    if (!withoutComment.trim()) continue;
+    const indent = withoutComment.length - withoutComment.trimStart().length;
+    const trimmed = withoutComment.trim();
+
+    if (providersIndent === -1) {
+      if (trimmed === "providers:") providersIndent = indent;
+      continue;
+    }
+    if (indent <= providersIndent && !trimmed.startsWith("-")) {
+      if (inTargetProvider) break;
+      providersIndent = -1;
+      provIndent = -1;
+      continue;
+    }
+    if (compatIndent !== -1 && indent <= compatIndent) {
+      compatIndent = -1;
+    }
+    if (provIndent === -1 || indent === provIndent) {
+      const pMatch = /^([^:\s][^:]*):\s*$/.exec(trimmed);
+      if (pMatch && !trimmed.startsWith("-")) {
+        if (inTargetProvider) break;
+        provIndent = indent;
+        const name = pMatch[1]!.trim().replace(/^["']|["']$/g, "");
+        inTargetProvider = name === opts.providerId;
+        targetApiMatches = undefined;
+        compatIndent = -1;
+        continue;
+      }
+    }
+    if (!inTargetProvider || indent <= provIndent) continue;
+
+    if (compatIndent !== -1 && indent > compatIndent) {
+      rawCompatLines.push({ indent, content: trimmed });
+      continue;
+    }
+    const apiMatch = /^api:\s*(.+)$/.exec(trimmed);
+    if (apiMatch?.[1]) {
+      const val = apiMatch[1].trim().replace(/^["']|["']$/g, "");
+      targetApiMatches = val === opts.expectedApi;
+      continue;
+    }
+    if (trimmed === "compat:") {
+      compatIndent = indent;
+    }
+  }
+
+  if (rawCompatLines.length === 0 || targetApiMatches === false) return [];
+  const minIndent = Math.min(...rawCompatLines.map((l) => l.indent));
+  return rawCompatLines.map((l) => `${" ".repeat(Math.max(0, l.indent - minIndent))}${l.content}`);
+}
+
+/**
+ * Generates a session-scoped DSH official `--patch` YAML overlay that projects a Plexus-configured
+ * `ProviderProfile` through `@deepseek-ai/dsh-llm-pi-ai/provider` (pointing at Plexus `ModelGateway`
+ * via an ephemeral session token env var) and sets `- id: acp` boot `provider`/`model` so DSH's
+ * `resolveModelInfo()` and ACP `initialize` `promptCapabilities.image` stay 100% faithful to
+ * Plexus `providers.json` without touching `~/.dsh/`.
+ */
+export function createDshRuntimeProviderPatch(
+  opts: CreateDshRuntimeProviderPatchOptions,
+): DshRuntimeProviderPatchResult {
+  const safeHarnessId = sanitizePathSegment(opts.harnessId ?? "dsh", "dsh");
+  const safeSessionId = sanitizePathSegment(opts.sessionId, "session");
+  const patchDir = resolve(opts.harnessStateDir, safeHarnessId, "runtime-patches");
+  mkdirSync(patchDir, { recursive: true });
+  const patchPath = join(
+    patchDir,
+    `${safeSessionId}-${randomBytes(4).toString("hex")}.yml`,
+  );
+
+  const daemonBase = opts.gatewayBaseUrl.replace(/\/+$/, "");
+  const gatewayRoot = `${daemonBase}/gateway/${encodeURIComponent(opts.provider.id)}`;
+  const { api, baseURL } = mapProtocolToDshPiAi(opts.provider.protocol, gatewayRoot);
+  const apiKeyEnvVar = opts.apiKeyEnvVar?.trim() || PLEXUS_DSH_GATEWAY_API_KEY_ENV;
+  const streamIdleTimeoutMs = opts.streamIdleTimeoutMs ?? DEFAULT_DSH_STREAM_IDLE_TIMEOUT_MS;
+  const targetModelId =
+    opts.targetModelId.trim().toLowerCase() === "default" || !opts.targetModelId.trim()
+      ? opts.provider.defaultModel
+      : opts.targetModelId.trim();
+
+  const modelIds: string[] = [];
+  const seen = new Set<string>();
+  const addModelId = (id: string) => {
+    const trimmed = id.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    modelIds.push(trimmed);
+  };
+  if (opts.provider.models && opts.provider.models.length > 0) {
+    for (const m of opts.provider.models) {
+      if (m.enabled !== false) addModelId(m.id);
+    }
+  } else {
+    addModelId(opts.provider.defaultModel);
+  }
+  addModelId(targetModelId);
+
+  const userHome = resolveUserHome(opts.baseEnv, opts.userHomeDir);
+  const nativeCompatLines = readNativeDshProviderCompatLines({
+    profileArgs: opts.profileArgs,
+    providerId: opts.provider.id,
+    expectedApi: api,
+    userHome,
+  });
+
+  const yamlLines: string[] = [
+    "- id: acp",
+    "  config:",
+    `    provider: ${JSON.stringify(opts.provider.id)}`,
+    `    model: ${JSON.stringify(targetModelId)}`,
+    "- insert:",
+    "    - id: plexus-gateway-provider",
+    '      name: "@deepseek-ai/dsh-llm-pi-ai/provider"',
+    "      config:",
+    `        provider: ${JSON.stringify(opts.provider.id)}`,
+    `        displayName: ${JSON.stringify(opts.provider.displayName || opts.provider.id)}`,
+    `        apiKeyEnv: ${JSON.stringify(apiKeyEnvVar)}`,
+    `        api: ${JSON.stringify(api)}`,
+    `        baseURL: ${JSON.stringify(baseURL)}`,
+    `        streamIdleTimeoutMs: ${Math.max(1_000, Math.round(streamIdleTimeoutMs))}`,
+  ];
+
+  if (nativeCompatLines.length > 0) {
+    yamlLines.push("        compat:");
+    for (const line of nativeCompatLines) {
+      yamlLines.push(`          ${line}`);
+    }
+  }
+
+  yamlLines.push("        models:");
+  const allowedEfforts: readonly string[] =
+    api === "google-generative-ai" ? DSH_GEMINI_EFFORTS : DSH_STANDARD_EFFORTS;
+  const allowOffEffort = api !== "google-generative-ai";
+
+  for (const id of modelIds) {
+    const resolved = resolveProviderModelConfig(opts.provider, id);
+    yamlLines.push(`          - id: ${JSON.stringify(id)}`);
+    if (resolved?.contextWindow !== undefined && resolved.contextWindow > 0) {
+      yamlLines.push(`            contextWindow: ${Math.round(resolved.contextWindow)}`);
+    }
+    if (resolved?.maxOutputTokens !== undefined && resolved.maxOutputTokens > 0) {
+      yamlLines.push(`            maxTokens: ${Math.round(resolved.maxOutputTokens)}`);
+    }
+    const rawMods = resolved?.inputModalities ?? (opts.provider.vision ? ["text", "image"] : ["text"]);
+    const dshInput = Array.from(
+      new Set(rawMods.filter((m) => DSH_VALID_MODALITIES.has(m))),
+    );
+    if (dshInput.length === 0) dshInput.push("text");
+    yamlLines.push("            input:");
+    for (const mod of dshInput) {
+      yamlLines.push(`              - ${mod}`);
+    }
+
+    const configuredLevels = (resolved?.reasoningLevels ?? []).map((l) => l.trim().toLowerCase());
+    const validNonOff = allowedEfforts.filter((level) => configuredLevels.includes(level));
+    if (validNonOff.length > 0) {
+      yamlLines.push("            reasoningEfforts:");
+      if (allowOffEffort) {
+        yamlLines.push("              off: null");
+      }
+      for (const level of validNonOff) {
+        yamlLines.push(`              ${level}: ${level}`);
+      }
+    }
+  }
+  yamlLines.push("");
+
+  atomicWriteTextIfChanged(patchPath, yamlLines.join("\n"));
+
+  const cleanup = () => {
+    try {
+      if (existsSync(patchPath)) unlinkSync(patchPath);
+    } catch {
+      // Ignore best-effort runtime patch cleanup errors.
+    }
+  };
+
+  return {
+    patchPath,
+    apiKeyEnvVar,
+    api,
+    gatewayBaseUrl: baseURL,
+    cleanup,
+  };
+}
+
+/**
+ * Removes orphaned per-session DSH runtime patch files left behind by an abrupt crash.
+ */
+export function pruneStaleDshRuntimePatches(
+  harnessStateDir: string,
+  harnessId = "dsh",
+  maxAgeMs = 24 * 60 * 60_000,
+): number {
+  const safeHarnessId = sanitizePathSegment(harnessId, "dsh");
+  const patchDir = resolve(harnessStateDir, safeHarnessId, "runtime-patches");
+  if (!existsSync(patchDir)) return 0;
+  let removed = 0;
+  const now = Date.now();
+  try {
+    for (const entry of readdirSync(patchDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".yml")) continue;
+      const fullPath = join(patchDir, entry.name);
+      try {
+        const st = statSync(fullPath);
+        if (now - st.mtimeMs >= maxAgeMs) {
+          unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {
+        // Ignore individual entry failure.
+      }
+    }
+  } catch {
+    // Ignore directory read error.
+  }
+  return removed;
 }
 
 /**

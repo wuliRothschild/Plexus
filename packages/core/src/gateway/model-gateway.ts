@@ -9,7 +9,7 @@ import {
   type ResolvedProviderModelConfig,
 } from "@plexus/protocol";
 import { resolveProviderApiKey, type ProviderRegistryStore } from "../config/providers.js";
-import { normalizeTokenUsage } from "../runtime/usage.js";
+import { normalizeTokenUsage, type NormalizedTokenUsage } from "../runtime/usage.js";
 
 export interface GatewayTokenMeta {
   sessionId: string;
@@ -19,11 +19,45 @@ export interface GatewayTokenMeta {
   createdAt: number;
 }
 
+export interface GatewaySessionActivityEvent {
+  sessionId: string;
+  providerId: string;
+  modelId: string;
+  phase: "request_started" | "first_byte" | "streaming" | "completed" | "retryable_error";
+  bytesReceived?: number;
+}
+
+export interface GatewaySessionUsageEvent {
+  sessionId: string;
+  providerId: string;
+  modelId: string;
+  usage: NormalizedTokenUsage;
+}
+
+export interface GatewaySessionTelemetryListener {
+  onActivity?: (event: GatewaySessionActivityEvent) => void;
+  onUsage?: (event: GatewaySessionUsageEvent) => void;
+}
+
 export interface ModelGatewayOptions {
   providers: ProviderRegistryStore;
   validateDaemonToken?: (candidate: string) => boolean;
   fetchImpl?: typeof fetch;
+  /** First-byte (TTFB) timeout for streaming requests before headers are flushed to the harness. */
+  firstByteTimeoutMs?: number;
+  /** Total first-byte/response timeout for non-streaming requests. */
+  nonStreamTimeoutMs?: number;
+  /** Per-chunk idle timeout once streaming has begun. */
+  streamIdleTimeoutMs?: number;
+  /** Minimum interval between repeated `streaming` activity heartbeat emissions per request. */
+  activityThrottleMs?: number;
 }
+
+const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 75_000;
+const DEFAULT_NON_STREAM_TIMEOUT_MS = 180_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+const DEFAULT_ACTIVITY_THROTTLE_MS = 1_500;
+const MAX_NON_STREAM_USAGE_SNIFF_BYTES = 4 * 1024 * 1024;
 
 interface SseFrame {
   event?: string;
@@ -36,9 +70,16 @@ interface OpenAiToolCall {
   function: { name: string; arguments: string };
 }
 
+interface NormalizedImagePart {
+  mimeType: string;
+  base64Data?: string;
+  url?: string;
+}
+
 interface NormalizedChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  images?: NormalizedImagePart[];
   toolCallId?: string;
   toolName?: string;
   toolCalls?: OpenAiToolCall[];
@@ -194,6 +235,70 @@ function extractTextContent(content: unknown): string {
     .join("");
 }
 
+function parseDataImageUri(uri: string): NormalizedImagePart | undefined {
+  const match = /^data:([^;,\s]+);base64,(.+)$/i.exec(uri.trim());
+  if (!match) return undefined;
+  return {
+    mimeType: match[1]!.trim(),
+    base64Data: match[2]!.trim(),
+  };
+}
+
+function extractImagesFromContent(content: unknown): NormalizedImagePart[] {
+  if (!Array.isArray(content)) return [];
+  const images: NormalizedImagePart[] = [];
+  for (const part of content) {
+    if (typeof part !== "object" || part === null) continue;
+    const obj = part as Record<string, unknown>;
+    if (obj.type === "image_url") {
+      const rawUrl =
+        typeof obj.image_url === "string"
+          ? obj.image_url
+          : typeof obj.image_url === "object" && obj.image_url !== null
+            ? (obj.image_url as Record<string, unknown>).url
+            : undefined;
+      if (typeof rawUrl === "string" && rawUrl.trim()) {
+        const parsed = parseDataImageUri(rawUrl);
+        if (parsed) {
+          images.push(parsed);
+        } else {
+          images.push({ mimeType: "image/png", url: rawUrl.trim() });
+        }
+      }
+      continue;
+    }
+    if (obj.type === "input_image") {
+      const rawUrl = typeof obj.image_url === "string" ? obj.image_url : undefined;
+      if (rawUrl && rawUrl.trim()) {
+        const parsed = parseDataImageUri(rawUrl);
+        if (parsed) images.push(parsed);
+        else images.push({ mimeType: "image/png", url: rawUrl.trim() });
+      }
+      continue;
+    }
+    if (obj.type === "image" && typeof obj.source === "object" && obj.source !== null) {
+      const src = obj.source as Record<string, unknown>;
+      if (src.type === "base64" && typeof src.data === "string" && src.data.trim()) {
+        images.push({
+          mimeType: typeof src.media_type === "string" && src.media_type.trim() ? src.media_type.trim() : "image/png",
+          base64Data: src.data.trim(),
+        });
+      } else if (src.type === "url" && typeof src.url === "string" && src.url.trim()) {
+        images.push({
+          mimeType: typeof src.media_type === "string" && src.media_type.trim() ? src.media_type.trim() : "image/png",
+          url: src.url.trim(),
+        });
+      }
+    }
+  }
+  return images;
+}
+
+function toOpenAiImageUrl(img: NormalizedImagePart): string | undefined {
+  if (img.base64Data) return `data:${img.mimeType};base64,${img.base64Data}`;
+  return img.url;
+}
+
 function normalizeOpenAiMessages(rawMessages: unknown): NormalizedChatMessage[] {
   if (!Array.isArray(rawMessages)) return [];
   const out: NormalizedChatMessage[] = [];
@@ -228,9 +333,11 @@ function normalizeOpenAiMessages(rawMessages: unknown): NormalizedChatMessage[] 
           })
       : undefined;
 
+    const images = extractImagesFromContent(msg.content);
     out.push({
       role,
       content: extractTextContent(msg.content),
+      ...(images.length > 0 ? { images } : {}),
       ...(typeof msg.tool_call_id === "string" ? { toolCallId: msg.tool_call_id } : {}),
       ...(typeof msg.name === "string" ? { toolName: msg.name } : {}),
       ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
@@ -261,6 +368,7 @@ function normalizeAnthropicMessages(
     if (!Array.isArray(msg.content)) continue;
 
     const textParts: string[] = [];
+    const images: NormalizedImagePart[] = [];
     const toolCalls: OpenAiToolCall[] = [];
     const toolResults: NormalizedChatMessage[] = [];
 
@@ -269,6 +377,8 @@ function normalizeAnthropicMessages(
       const b = block as Record<string, unknown>;
       if (b.type === "text" && typeof b.text === "string") {
         textParts.push(b.text);
+      } else if (b.type === "image") {
+        images.push(...extractImagesFromContent([b]));
       } else if (b.type === "tool_use" && role === "assistant") {
         toolCalls.push({
           id: String(b.id ?? `toolu_${randomUUID().slice(0, 8)}`),
@@ -279,18 +389,24 @@ function normalizeAnthropicMessages(
           },
         });
       } else if (b.type === "tool_result") {
+        const resultImages = extractImagesFromContent(b.content);
         toolResults.push({
           role: "tool",
           toolCallId: String(b.tool_use_id ?? ""),
           content: extractTextContent(b.content),
+          ...(resultImages.length > 0 ? { images: resultImages } : {}),
         });
       }
     }
 
     if (toolResults.length > 0) {
       out.push(...toolResults);
-      if (textParts.length > 0) {
-        out.push({ role: "user", content: textParts.join("\n") });
+      if (textParts.length > 0 || images.length > 0) {
+        out.push({
+          role: "user",
+          content: textParts.join("\n"),
+          ...(images.length > 0 ? { images } : {}),
+        });
       }
       continue;
     }
@@ -298,6 +414,7 @@ function normalizeAnthropicMessages(
     out.push({
       role,
       content: textParts.join("\n"),
+      ...(images.length > 0 ? { images } : {}),
       ...(toolCalls.length > 0 ? { toolCalls } : {}),
     });
   }
@@ -355,21 +472,183 @@ function writeAnthropicSseEvent(
   res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
 }
 
-async function pumpRawStream(upstreamRes: Response, res: ServerResponse): Promise<void> {
-  if (!upstreamRes.body) {
-    res.end();
-    return;
+class UpstreamWatchdogError extends Error {
+  constructor(
+    readonly phase: "first_byte" | "stream_idle",
+    readonly timeoutMs: number,
+  ) {
+    super(
+      phase === "first_byte"
+        ? `Upstream first-byte timeout after ${timeoutMs}ms`
+        : `Upstream stream idle timeout after ${timeoutMs}ms`,
+    );
+    this.name = "UpstreamWatchdogError";
   }
-  const reader = upstreamRes.body.getReader();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      res.write(value);
+}
+
+class PassthroughUsageObserver {
+  private readonly decoder = new TextDecoder();
+  private sseBuffer = "";
+  private jsonChunks: Buffer[] = [];
+  private jsonBytes = 0;
+  private jsonOverflow = false;
+  private anthropicStartUsage?: NormalizedTokenUsage;
+  private latestUsage?: NormalizedTokenUsage;
+
+  constructor(
+    private readonly protocol: ProviderProfile["protocol"],
+    private readonly isSse: boolean,
+  ) {}
+
+  feed(chunk: Uint8Array): void {
+    if (!this.isSse) {
+      if (this.jsonOverflow) return;
+      this.jsonBytes += chunk.byteLength;
+      if (this.jsonBytes > MAX_NON_STREAM_USAGE_SNIFF_BYTES) {
+        this.jsonOverflow = true;
+        this.jsonChunks = [];
+        return;
+      }
+      this.jsonChunks.push(Buffer.from(chunk));
+      return;
     }
+    this.sseBuffer += this.decoder.decode(chunk, { stream: true });
+    let nlIdx: number;
+    while ((nlIdx = this.sseBuffer.indexOf("\n")) !== -1) {
+      const line = this.sseBuffer.slice(0, nlIdx).replace(/\r$/, "");
+      this.sseBuffer = this.sseBuffer.slice(nlIdx + 1);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice("data:".length).trim();
+      if (!data || data === "[DONE]") continue;
+      this.inspectJsonString(data);
+    }
+  }
+
+  finish(): NormalizedTokenUsage | undefined {
+    if (this.isSse) {
+      const tail = (this.sseBuffer + this.decoder.decode()).trim();
+      if (tail.startsWith("data:")) {
+        const data = tail.slice("data:".length).trim();
+        if (data && data !== "[DONE]") this.inspectJsonString(data);
+      }
+      return this.latestUsage ?? this.anthropicStartUsage;
+    }
+    if (!this.jsonOverflow && this.jsonChunks.length > 0) {
+      this.inspectJsonString(Buffer.concat(this.jsonChunks).toString("utf8"));
+    }
+    return this.latestUsage ?? this.anthropicStartUsage;
+  }
+
+  private inspectJsonString(raw: string): void {
+    let parsed: Record<string, unknown>;
+    try {
+      const val = JSON.parse(raw) as unknown;
+      if (!val || typeof val !== "object" || Array.isArray(val)) return;
+      parsed = val as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (this.protocol === "openai") {
+      if (parsed.usage) {
+        const u = normalizeTokenUsage(parsed.usage, { cacheIncludedInInput: true });
+        if (u) this.latestUsage = u;
+      }
+      return;
+    }
+
+    if (this.protocol === "openai-responses") {
+      const nestedResp =
+        parsed.response && typeof parsed.response === "object"
+          ? (parsed.response as Record<string, unknown>)
+          : undefined;
+      const rawUsage = nestedResp?.usage ?? parsed.usage;
+      if (rawUsage) {
+        const u = normalizeTokenUsage(rawUsage, { cacheIncludedInInput: true });
+        if (u) this.latestUsage = u;
+      }
+      return;
+    }
+
+    if (this.protocol === "anthropic") {
+      const msg =
+        parsed.message && typeof parsed.message === "object"
+          ? (parsed.message as Record<string, unknown>)
+          : undefined;
+      if (parsed.type === "message_start" && msg?.usage) {
+        const start = normalizeTokenUsage(msg.usage);
+        if (start) {
+          this.anthropicStartUsage = start;
+          this.latestUsage = start;
+        }
+        return;
+      }
+      if (parsed.type === "message_delta" && parsed.usage) {
+        const delta = normalizeTokenUsage(parsed.usage);
+        if (delta) {
+          const base = this.anthropicStartUsage;
+          const inputTokens = delta.inputTokens > 0 ? delta.inputTokens : (base?.inputTokens ?? 0);
+          const outputTokens = Math.max(delta.outputTokens, base?.outputTokens ?? 0);
+          const cachedReadTokens = delta.cachedReadTokens ?? base?.cachedReadTokens;
+          const cachedWriteTokens = delta.cachedWriteTokens ?? base?.cachedWriteTokens;
+          const thoughtTokens = delta.thoughtTokens ?? base?.thoughtTokens;
+          const totalTokens =
+            inputTokens + outputTokens + (cachedReadTokens ?? 0) + (cachedWriteTokens ?? 0);
+          this.latestUsage = {
+            inputTokens,
+            outputTokens,
+            ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+            ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+            ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+            totalTokens,
+          };
+        }
+        return;
+      }
+      if (parsed.usage) {
+        const direct = normalizeTokenUsage(parsed.usage);
+        if (direct) this.latestUsage = direct;
+      }
+      return;
+    }
+
+    if (this.protocol === "gemini" && parsed.usageMetadata) {
+      const gem = normalizeTokenUsage(parsed.usageMetadata, { cacheIncludedInInput: true });
+      if (gem) {
+        const accountedOut = Math.max(gem.outputTokens, gem.totalTokens - gem.inputTokens);
+        this.latestUsage = {
+          ...gem,
+          outputTokens: accountedOut,
+          totalTokens: Math.max(gem.totalTokens, gem.inputTokens + accountedOut),
+        };
+      }
+    }
+  }
+}
+
+async function readChunkWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  timeoutMs: number,
+  phase: "first_byte" | "stream_idle",
+  onTimeout: () => void,
+): ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return reader.read();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          onTimeout();
+          reject(new UpstreamWatchdogError(phase, timeoutMs));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
   } finally {
-    reader.releaseLock();
-    if (!res.writableEnded) res.end();
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -590,12 +869,65 @@ export class ModelGateway {
   private readonly providers: ProviderRegistryStore;
   private readonly validateDaemonToken?: (candidate: string) => boolean;
   private readonly fetchImpl: typeof fetch;
+  private readonly firstByteTimeoutMs: number;
+  private readonly nonStreamTimeoutMs: number;
+  private readonly streamIdleTimeoutMs: number;
+  private readonly activityThrottleMs: number;
   private readonly sessionTokens = new Map<string, GatewayTokenMeta>();
+  private readonly telemetryListeners = new Map<string, Set<GatewaySessionTelemetryListener>>();
 
   constructor(options: ModelGatewayOptions) {
     this.providers = options.providers;
     this.validateDaemonToken = options.validateDaemonToken;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.firstByteTimeoutMs = options.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS;
+    this.nonStreamTimeoutMs = options.nonStreamTimeoutMs ?? DEFAULT_NON_STREAM_TIMEOUT_MS;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    this.activityThrottleMs = options.activityThrottleMs ?? DEFAULT_ACTIVITY_THROTTLE_MS;
+  }
+
+  subscribeSessionTelemetry(
+    sessionId: string,
+    listener: GatewaySessionTelemetryListener,
+  ): () => void {
+    let set = this.telemetryListeners.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.telemetryListeners.set(sessionId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.telemetryListeners.get(sessionId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        this.telemetryListeners.delete(sessionId);
+      }
+    };
+  }
+
+  private emitSessionActivity(event: GatewaySessionActivityEvent): void {
+    const set = this.telemetryListeners.get(event.sessionId);
+    if (!set) return;
+    for (const listener of [...set]) {
+      try {
+        listener.onActivity?.(event);
+      } catch {
+        // Telemetry listeners must never disrupt model HTTP traffic.
+      }
+    }
+  }
+
+  private emitSessionUsage(event: GatewaySessionUsageEvent): void {
+    const set = this.telemetryListeners.get(event.sessionId);
+    if (!set) return;
+    for (const listener of [...set]) {
+      try {
+        listener.onUsage?.(event);
+      } catch {
+        // Telemetry listeners must never disrupt model HTTP traffic.
+      }
+    }
   }
 
   issueSessionToken(input: {
@@ -722,19 +1054,321 @@ export class ModelGateway {
     if ((subpath === "/v1/chat/completions" || subpath === "/chat/completions") && method === "POST") {
       const body = await readJsonBody(req);
       const reqCtx = this.resolveRequestModelContext(profile, body, auth.meta);
-      await this.handleOpenAiChatRequest(profile, upstreamKey, reqCtx, body, res);
+      await this.handleOpenAiChatRequest(profile, upstreamKey, reqCtx, body, res, auth.meta?.sessionId);
       return true;
     }
 
     if ((subpath === "/v1/messages" || subpath === "/messages") && method === "POST") {
       const body = await readJsonBody(req);
       const reqCtx = this.resolveRequestModelContext(profile, body, auth.meta);
-      await this.handleAnthropicMessagesRequest(profile, upstreamKey, reqCtx, body, res);
+      await this.handleAnthropicMessagesRequest(profile, upstreamKey, reqCtx, body, res, auth.meta?.sessionId);
+      return true;
+    }
+
+    if ((subpath === "/v1/responses" || subpath === "/responses") && method === "POST") {
+      const body = await readJsonBody(req);
+      const reqCtx = this.resolveRequestModelContext(profile, body, auth.meta);
+      await this.handleOpenAiResponsesRequest(profile, upstreamKey, reqCtx, body, res, auth.meta?.sessionId);
+      return true;
+    }
+
+    const geminiMatch = /^\/(?:v1beta\/)?models\/(.+?):(streamGenerateContent|generateContent)$/.exec(
+      subpath,
+    );
+    if (geminiMatch && method === "POST") {
+      const body = await readJsonBody(req);
+      const rawPathModel = decodeURIComponent(geminiMatch[1]!);
+      const action = geminiMatch[2] as "streamGenerateContent" | "generateContent";
+      const reqCtx = this.resolveRequestModelContext(
+        profile,
+        { ...body, model: rawPathModel },
+        auth.meta,
+      );
+      await this.handleGeminiDirectRequest(
+        profile,
+        upstreamKey,
+        reqCtx,
+        action,
+        url.search,
+        body,
+        res,
+        auth.meta?.sessionId,
+      );
       return true;
     }
 
     sendJson(res, 404, { error: `Unsupported gateway endpoint: ${method} ${subpath}` });
     return true;
+  }
+
+  private async passthroughUpstreamWithTelemetry(opts: {
+    profile: ProviderProfile;
+    upstreamKey: string | undefined;
+    endpoint: string;
+    headers: Record<string, string>;
+    outbound: Record<string, unknown>;
+    modelId: string;
+    expectStream: boolean;
+    res: ServerResponse;
+    sessionId?: string;
+  }): Promise<void> {
+    const { profile, upstreamKey, endpoint, headers, outbound, modelId, expectStream, res, sessionId } =
+      opts;
+    const upstreamAc = new AbortController();
+    let clientClosed = false;
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        upstreamAc.abort(new Error("Downstream client closed connection"));
+      }
+    };
+    res.once("close", onClientClose);
+
+    if (sessionId) {
+      this.emitSessionActivity({
+        sessionId,
+        providerId: profile.id,
+        modelId,
+        phase: "request_started",
+      });
+    }
+
+    const firstByteLimit = expectStream ? this.firstByteTimeoutMs : this.nonStreamTimeoutMs;
+    let headerTimer: ReturnType<typeof setTimeout> | undefined;
+    let firstByteTimedOut = false;
+    if (Number.isFinite(firstByteLimit) && firstByteLimit > 0) {
+      headerTimer = setTimeout(() => {
+        firstByteTimedOut = true;
+        upstreamAc.abort(new UpstreamWatchdogError("first_byte", firstByteLimit));
+      }, firstByteLimit);
+      headerTimer.unref?.();
+    }
+
+    try {
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await this.fetchImpl(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(outbound),
+          signal: upstreamAc.signal,
+        });
+      } catch (err) {
+        if (headerTimer) clearTimeout(headerTimer);
+        if (clientClosed || res.writableEnded) return;
+        if (firstByteTimedOut) {
+          if (sessionId) {
+            this.emitSessionActivity({
+              sessionId,
+              providerId: profile.id,
+              modelId,
+              phase: "retryable_error",
+            });
+          }
+          sendJson(res, 504, {
+            error: {
+              message: `Upstream first-byte timeout after ${firstByteLimit}ms`,
+              type: "timeout_error",
+            },
+          });
+          return;
+        }
+        const msg = redactSecret(err instanceof Error ? err.message : String(err), upstreamKey);
+        if (sessionId) {
+          this.emitSessionActivity({
+            sessionId,
+            providerId: profile.id,
+            modelId,
+            phase: "retryable_error",
+          });
+        }
+        sendJson(res, 502, { error: { message: msg || "Upstream fetch failed", type: "upstream_error" } });
+        return;
+      }
+
+      if (!upstreamRes.ok) {
+        if (headerTimer) clearTimeout(headerTimer);
+        const errText = redactSecret(await upstreamRes.text(), upstreamKey);
+        if (sessionId && (upstreamRes.status === 429 || upstreamRes.status >= 500 || upstreamRes.status === 408)) {
+          this.emitSessionActivity({
+            sessionId,
+            providerId: profile.id,
+            modelId,
+            phase: "retryable_error",
+          });
+        }
+        if (!res.writableEnded) {
+          sendJson(res, upstreamRes.status, { error: errText || upstreamRes.statusText });
+        }
+        return;
+      }
+
+      const contentType = upstreamRes.headers.get("content-type") ?? "application/json; charset=utf-8";
+      const isSse = contentType.toLowerCase().includes("text/event-stream");
+      const observer = new PassthroughUsageObserver(profile.protocol, isSse);
+
+      if (!upstreamRes.body) {
+        if (headerTimer) clearTimeout(headerTimer);
+        if (!res.writableEnded) {
+          res.writeHead(upstreamRes.status, {
+            "Content-Type": contentType,
+            "Cache-Control": "no-store",
+          });
+          res.end();
+        }
+        if (sessionId) {
+          this.emitSessionActivity({
+            sessionId,
+            providerId: profile.id,
+            modelId,
+            phase: "completed",
+            bytesReceived: 0,
+          });
+        }
+        return;
+      }
+
+      const reader = upstreamRes.body.getReader();
+      let bytesReceived = 0;
+      let lastActivityEmit = 0;
+
+      try {
+        // Wait for the first response body chunk BEFORE flushing 200 headers so a 0-byte TTFB hang
+        // returns a clean retryable 504 that triggers the harness's built-in retry logic immediately.
+        const firstRead = await readChunkWithTimeout(
+          reader,
+          firstByteLimit,
+          "first_byte",
+          () => {
+            firstByteTimedOut = true;
+            upstreamAc.abort(new UpstreamWatchdogError("first_byte", firstByteLimit));
+          },
+        );
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = undefined;
+        }
+        if (clientClosed || res.writableEnded) {
+          await reader.cancel().catch(() => {});
+          return;
+        }
+
+        res.writeHead(upstreamRes.status, {
+          "Content-Type": contentType,
+          "Cache-Control": "no-store",
+        });
+
+        if (!firstRead.done && firstRead.value) {
+          bytesReceived += firstRead.value.byteLength;
+          res.write(firstRead.value);
+          observer.feed(firstRead.value);
+          if (sessionId) {
+            lastActivityEmit = Date.now();
+            this.emitSessionActivity({
+              sessionId,
+              providerId: profile.id,
+              modelId,
+              phase: "first_byte",
+              bytesReceived,
+            });
+          }
+        }
+
+        if (!firstRead.done) {
+          while (true) {
+            const nextRead = await readChunkWithTimeout(
+              reader,
+              this.streamIdleTimeoutMs,
+              "stream_idle",
+              () => {
+                upstreamAc.abort(new UpstreamWatchdogError("stream_idle", this.streamIdleTimeoutMs));
+              },
+            );
+            if (nextRead.done) break;
+            if (clientClosed || res.writableEnded) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            if (nextRead.value) {
+              bytesReceived += nextRead.value.byteLength;
+              res.write(nextRead.value);
+              observer.feed(nextRead.value);
+              if (sessionId) {
+                const now = Date.now();
+                if (now - lastActivityEmit >= this.activityThrottleMs) {
+                  lastActivityEmit = now;
+                  this.emitSessionActivity({
+                    sessionId,
+                    providerId: profile.id,
+                    modelId,
+                    phase: "streaming",
+                    bytesReceived,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        const extractedUsage = observer.finish();
+        if (sessionId && extractedUsage) {
+          this.emitSessionUsage({
+            sessionId,
+            providerId: profile.id,
+            modelId,
+            usage: extractedUsage,
+          });
+        }
+        if (sessionId) {
+          this.emitSessionActivity({
+            sessionId,
+            providerId: profile.id,
+            modelId,
+            phase: "completed",
+            bytesReceived,
+          });
+        }
+      } catch (err) {
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = undefined;
+        }
+        await reader.cancel().catch(() => {});
+        if (clientClosed || res.writableEnded) return;
+        if (err instanceof UpstreamWatchdogError && err.phase === "first_byte" && !res.headersSent) {
+          if (sessionId) {
+            this.emitSessionActivity({
+              sessionId,
+              providerId: profile.id,
+              modelId,
+              phase: "retryable_error",
+            });
+          }
+          sendJson(res, 504, {
+            error: {
+              message: err.message,
+              type: "timeout_error",
+            },
+          });
+          return;
+        }
+        if (!res.headersSent) {
+          const msg = redactSecret(err instanceof Error ? err.message : String(err), upstreamKey);
+          sendJson(res, 502, { error: { message: msg || "Upstream stream error", type: "upstream_error" } });
+          return;
+        }
+        // Headers already sent mid-stream: destroy response cleanly so client observes stream truncation & retries.
+        res.destroy(err instanceof Error ? err : new Error(String(err)));
+      } finally {
+        reader.releaseLock();
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      }
+    } finally {
+      if (headerTimer) clearTimeout(headerTimer);
+      res.removeListener("close", onClientClose);
+    }
   }
 
   private resolveRequestModelContext(
@@ -787,6 +1421,7 @@ export class ModelGateway {
     },
     body: Record<string, unknown>,
     res: ServerResponse,
+    sessionId?: string,
   ): Promise<void> {
     const { modelId, resolvedModel, reasoningPatch } = reqCtx;
     if (profile.protocol === "openai") {
@@ -805,24 +1440,17 @@ export class ModelGateway {
       if (reasoningPatch) {
         outbound = deepMergePlainObjects(outbound, reasoningPatch);
       }
-      const upstreamRes = await this.fetchImpl(endpoint, {
-        method: "POST",
+      await this.passthroughUpstreamWithTelemetry({
+        profile,
+        upstreamKey,
+        endpoint,
         headers,
-        body: JSON.stringify(outbound),
+        outbound,
+        modelId,
+        expectStream: outbound.stream === true,
+        res,
+        sessionId,
       });
-
-      if (!upstreamRes.ok) {
-        const errText = redactSecret(await upstreamRes.text(), upstreamKey);
-        sendJson(res, upstreamRes.status, { error: errText || upstreamRes.statusText });
-        return;
-      }
-
-      const contentType = upstreamRes.headers.get("content-type") ?? "application/json; charset=utf-8";
-      res.writeHead(upstreamRes.status, {
-        "Content-Type": contentType,
-        "Cache-Control": "no-store",
-      });
-      await pumpRawStream(upstreamRes, res);
       return;
     }
 
@@ -846,6 +1474,18 @@ export class ModelGateway {
       sendJson(res, result.errorStatus, { error: redactSecret(result.errorMessage, upstreamKey) });
       return;
     }
+    if (sessionId && (result.inputTokens > 0 || result.outputTokens > 0)) {
+      this.emitSessionUsage({
+        sessionId,
+        providerId: profile.id,
+        modelId,
+        usage: {
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          totalTokens: result.inputTokens + result.outputTokens,
+        },
+      });
+    }
     writeUnifiedAsOpenAiResponse(res, result, stream);
   }
 
@@ -859,6 +1499,7 @@ export class ModelGateway {
     },
     body: Record<string, unknown>,
     res: ServerResponse,
+    sessionId?: string,
   ): Promise<void> {
     const { modelId, resolvedModel, reasoningPatch } = reqCtx;
     if (profile.protocol === "anthropic") {
@@ -876,24 +1517,17 @@ export class ModelGateway {
       if (reasoningPatch) {
         outbound = deepMergePlainObjects(outbound, reasoningPatch);
       }
-      const upstreamRes = await this.fetchImpl(endpoint, {
-        method: "POST",
+      await this.passthroughUpstreamWithTelemetry({
+        profile,
+        upstreamKey,
+        endpoint,
         headers,
-        body: JSON.stringify(outbound),
+        outbound,
+        modelId,
+        expectStream: outbound.stream === true,
+        res,
+        sessionId,
       });
-
-      if (!upstreamRes.ok) {
-        const errText = redactSecret(await upstreamRes.text(), upstreamKey);
-        sendJson(res, upstreamRes.status, { error: errText || upstreamRes.statusText });
-        return;
-      }
-
-      const contentType = upstreamRes.headers.get("content-type") ?? "application/json; charset=utf-8";
-      res.writeHead(upstreamRes.status, {
-        "Content-Type": contentType,
-        "Cache-Control": "no-store",
-      });
-      await pumpRawStream(upstreamRes, res);
       return;
     }
 
@@ -913,7 +1547,121 @@ export class ModelGateway {
       sendJson(res, result.errorStatus, { error: redactSecret(result.errorMessage, upstreamKey) });
       return;
     }
+    if (sessionId && (result.inputTokens > 0 || result.outputTokens > 0)) {
+      this.emitSessionUsage({
+        sessionId,
+        providerId: profile.id,
+        modelId,
+        usage: {
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          totalTokens: result.inputTokens + result.outputTokens,
+        },
+      });
+    }
     writeUnifiedAsAnthropicResponse(res, result, stream);
+  }
+
+  private async handleOpenAiResponsesRequest(
+    profile: ProviderProfile,
+    upstreamKey: string | undefined,
+    reqCtx: {
+      modelId: string;
+      resolvedModel?: ResolvedProviderModelConfig;
+      reasoningPatch?: Record<string, unknown>;
+    },
+    body: Record<string, unknown>,
+    res: ServerResponse,
+    sessionId?: string,
+  ): Promise<void> {
+    if (profile.protocol !== "openai-responses") {
+      sendJson(res, 400, {
+        error: `Provider "${profile.id}" uses protocol "${profile.protocol}", not "openai-responses"`,
+      });
+      return;
+    }
+    const { modelId, resolvedModel, reasoningPatch } = reqCtx;
+    const endpoint = resolveOpenAiResponsesEndpoint(profile.baseUrl);
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (upstreamKey) headers.Authorization = `Bearer ${upstreamKey}`;
+
+    let outbound: Record<string, unknown> = { ...body, model: modelId };
+    if (typeof outbound.max_output_tokens !== "number" && resolvedModel?.maxOutputTokens !== undefined) {
+      outbound.max_output_tokens = resolvedModel.maxOutputTokens;
+    }
+    if (reasoningPatch) {
+      outbound = deepMergePlainObjects(outbound, reasoningPatch);
+    }
+    await this.passthroughUpstreamWithTelemetry({
+      profile,
+      upstreamKey,
+      endpoint,
+      headers,
+      outbound,
+      modelId,
+      expectStream: outbound.stream === true,
+      res,
+      sessionId,
+    });
+  }
+
+  private async handleGeminiDirectRequest(
+    profile: ProviderProfile,
+    upstreamKey: string | undefined,
+    reqCtx: {
+      modelId: string;
+      resolvedModel?: ResolvedProviderModelConfig;
+      reasoningPatch?: Record<string, unknown>;
+    },
+    action: "streamGenerateContent" | "generateContent",
+    search: string,
+    body: Record<string, unknown>,
+    res: ServerResponse,
+    sessionId?: string,
+  ): Promise<void> {
+    if (profile.protocol !== "gemini") {
+      sendJson(res, 400, {
+        error: `Provider "${profile.id}" uses protocol "${profile.protocol}", not "gemini"`,
+      });
+      return;
+    }
+    const { modelId, resolvedModel, reasoningPatch } = reqCtx;
+    const base = normalizeBaseUrl(profile.baseUrl);
+    const qs = new URLSearchParams(search);
+    qs.delete("key");
+    if (action === "streamGenerateContent" && !qs.has("alt")) {
+      qs.set("alt", "sse");
+    }
+    const qsStr = qs.toString();
+    const endpoint = `${base}/models/${encodeURIComponent(modelId)}:${action}${qsStr ? `?${qsStr}` : ""}`;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (upstreamKey) headers["x-goog-api-key"] = upstreamKey;
+
+    let outbound: Record<string, unknown> = { ...body };
+    delete outbound.model;
+    if (resolvedModel?.maxOutputTokens !== undefined) {
+      const genCfg =
+        outbound.generationConfig && typeof outbound.generationConfig === "object"
+          ? (outbound.generationConfig as Record<string, unknown>)
+          : {};
+      if (typeof genCfg.maxOutputTokens !== "number") {
+        outbound.generationConfig = { ...genCfg, maxOutputTokens: resolvedModel.maxOutputTokens };
+      }
+    }
+    if (reasoningPatch) {
+      outbound = deepMergePlainObjects(outbound, reasoningPatch);
+    }
+    await this.passthroughUpstreamWithTelemetry({
+      profile,
+      upstreamKey,
+      endpoint,
+      headers,
+      outbound,
+      modelId,
+      expectStream: action === "streamGenerateContent",
+      res,
+      sessionId,
+    });
   }
 
   private async invokeTranslatedUpstream(
@@ -964,6 +1712,15 @@ export class ModelGateway {
         }
         if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
           return { role: "assistant", content: m.content || null, tool_calls: m.toolCalls };
+        }
+        if (m.images && m.images.length > 0) {
+          const parts: unknown[] = [];
+          if (m.content) parts.push({ type: "text", text: m.content });
+          for (const img of m.images) {
+            const url = toOpenAiImageUrl(img);
+            if (url) parts.push({ type: "image_url", image_url: { url } });
+          }
+          return { role: m.role, content: parts };
         }
         return { role: m.role, content: m.content };
       }),
@@ -1091,6 +1848,24 @@ export class ModelGateway {
       .filter((m) => m.role !== "system")
       .map((m) => {
         if (m.role === "tool") {
+          if (m.images && m.images.length > 0) {
+            const blocks: unknown[] = [];
+            if (m.content) blocks.push({ type: "text", text: m.content });
+            for (const img of m.images) {
+              if (img.base64Data) {
+                blocks.push({
+                  type: "image",
+                  source: { type: "base64", media_type: img.mimeType, data: img.base64Data },
+                });
+              } else if (img.url) {
+                blocks.push({ type: "image", source: { type: "url", url: img.url } });
+              }
+            }
+            return {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: blocks }],
+            };
+          }
           return {
             role: "user",
             content: [{ type: "tool_result", tool_use_id: m.toolCallId, content: m.content }],
@@ -1108,6 +1883,21 @@ export class ModelGateway {
             });
           }
           return { role: "assistant", content: blocks };
+        }
+        if (m.images && m.images.length > 0) {
+          const blocks: unknown[] = [];
+          if (m.content) blocks.push({ type: "text", text: m.content });
+          for (const img of m.images) {
+            if (img.base64Data) {
+              blocks.push({
+                type: "image",
+                source: { type: "base64", media_type: img.mimeType, data: img.base64Data },
+              });
+            } else if (img.url) {
+              blocks.push({ type: "image", source: { type: "url", url: img.url } });
+            }
+          }
+          return { role: m.role, content: blocks };
         }
         return { role: m.role, content: m.content };
       });
@@ -1266,6 +2056,15 @@ export class ModelGateway {
       if (m.role === "tool") {
         return { type: "function_call_output", call_id: m.toolCallId, output: m.content };
       }
+      if (m.images && m.images.length > 0) {
+        const parts: unknown[] = [];
+        if (m.content) parts.push({ type: "input_text", text: m.content });
+        for (const img of m.images) {
+          const url = toOpenAiImageUrl(img);
+          if (url) parts.push({ type: "input_image", image_url: url });
+        }
+        return { role: m.role, content: parts };
+      }
       return { role: m.role, content: m.content };
     });
 
@@ -1387,6 +2186,15 @@ export class ModelGateway {
         }
         const parts: unknown[] = [];
         if (m.content) parts.push({ text: m.content });
+        if (m.images && m.images.length > 0) {
+          for (const img of m.images) {
+            if (img.base64Data) {
+              parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64Data } });
+            } else if (img.url) {
+              parts.push({ fileData: { mimeType: img.mimeType, fileUri: img.url } });
+            }
+          }
+        }
         if (m.role === "assistant" && m.toolCalls) {
           for (const tc of m.toolCalls) {
             parts.push({

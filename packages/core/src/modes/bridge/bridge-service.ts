@@ -81,11 +81,99 @@ interface RawBridgeEventRow {
   created_at: number;
 }
 
+type BridgeRunPhase = "starting" | "streaming" | "thinking" | "running_tool";
+
+interface InFlightToolInfo {
+  toolName: string;
+  startedAt: number;
+  timeoutHintMs?: number;
+}
+
 interface ActiveBridgeRun {
   abortController: AbortController;
   turnTimer?: ReturnType<typeof setTimeout>;
   stallTimer?: ReturnType<typeof setTimeout>;
   lastProgressAt: number;
+  phase: BridgeRunPhase;
+  effort?: string;
+  inFlightTools: Map<string, InFlightToolInfo>;
+  isStalled: boolean;
+  stallCount: number;
+}
+
+const HIGH_REASONING_EFFORTS = new Set(["high", "xhigh", "max"]);
+const EMPTY_RESULT_CONTINUATION_PROMPT =
+  "Your previous step ended after reasoning or tool execution without producing a final visible response. Deliver your complete final answer and findings now based on the work already completed, without repeating finished tool calls.";
+const MAX_FALLBACK_REASONING_CHARS = 4_000;
+
+function extractToolTimeoutHintMs(rawArgs: unknown): number | undefined {
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return undefined;
+  const obj = rawArgs as Record<string, unknown>;
+  for (const key of ["timeout_ms", "timeoutMs"]) {
+    const val = obj[key];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 1_000) {
+      return Math.round(val);
+    }
+  }
+  const generic = obj.timeout;
+  if (typeof generic === "number" && Number.isFinite(generic) && generic >= 1_000) {
+    return Math.round(generic);
+  }
+  return undefined;
+}
+
+function computeEffectiveStallTimeoutMs(
+  run: ActiveBridgeRun,
+  baseStallMs: number,
+  turnTimeoutMs: number,
+): number {
+  const safeBase = Math.max(1, baseStallMs);
+  const maxAllowed = Math.max(safeBase, Math.min(turnTimeoutMs, safeBase * 6));
+  const isHighEffort = Boolean(run.effort && HIGH_REASONING_EFFORTS.has(run.effort.toLowerCase()));
+
+  let threshold = safeBase;
+  if (run.inFlightTools.size > 0 || run.phase === "running_tool") {
+    threshold = Math.round(safeBase * 2.5);
+    if (safeBase >= 10_000) {
+      let maxHint = 0;
+      for (const tool of run.inFlightTools.values()) {
+        if (tool.timeoutHintMs && tool.timeoutHintMs > maxHint) {
+          maxHint = tool.timeoutHintMs;
+        }
+      }
+      if (maxHint > 0) {
+        threshold = Math.max(threshold, maxHint + 30_000);
+      }
+    }
+  } else if (run.phase === "thinking" && isHighEffort) {
+    threshold = Math.round(safeBase * 2);
+  }
+
+  if (run.stallCount > 0) {
+    threshold = Math.round(threshold * Math.min(4, 2 ** run.stallCount));
+  }
+  return Math.max(safeBase, Math.min(maxAllowed, threshold));
+}
+
+function buildEmptyResultFallback(opts: {
+  turnNumber: number;
+  toolCallCount: number;
+  lastReasoning?: string;
+}): string {
+  const headerParts = [
+    `[Subagent completed turn ${opts.turnNumber} without emitting a final visible text message`,
+  ];
+  if (opts.toolCallCount > 0) {
+    headerParts.push(`after ${opts.toolCallCount} tool call(s)`);
+  }
+  const header = `${headerParts.join(" ")}. Use send() if you need it to continue.]`;
+  const reasoning = opts.lastReasoning?.trim();
+  if (!reasoning) return header;
+  const excerpt =
+    reasoning.length > MAX_FALLBACK_REASONING_CHARS
+      ? `...${reasoning.slice(-MAX_FALLBACK_REASONING_CHARS)}`
+      : reasoning;
+  return `${header}\n\n[Final reasoning excerpt]\n${excerpt}`;
 }
 
 interface PendingBridgeApproval {
@@ -832,13 +920,31 @@ export class BridgeService {
       const runEntry: ActiveBridgeRun = {
         abortController,
         lastProgressAt: Date.now(),
+        phase: "starting",
+        ...(task.effort ? { effort: task.effort } : {}),
+        inFlightTools: new Map(),
+        isStalled: false,
+        stallCount: 0,
       };
       this.activeRuns.set(taskId, runEntry);
 
       const armStallTimer = () => {
         if (runEntry.stallTimer) clearTimeout(runEntry.stallTimer);
+        const delayMs = computeEffectiveStallTimeoutMs(runEntry, this.stallTimeoutMs, timeoutMs);
         runEntry.stallTimer = setTimeout(() => {
-          if (!this.activeRuns.has(taskId)) return;
+          if (this.activeRuns.get(taskId) !== runEntry || this.disposed || !this.daemon.db.isOpen) {
+            return;
+          }
+          runEntry.isStalled = true;
+          runEntry.stallCount += 1;
+          const idleSec = Math.max(1, Math.round((Date.now() - runEntry.lastProgressAt) / 1000));
+          const activeTools = [...runEntry.inFlightTools.values()].map((t) => t.toolName);
+          const phaseDetail =
+            activeTools.length > 0
+              ? `running tool(s): ${activeTools.slice(0, 3).join(", ")}`
+              : runEntry.phase === "starting"
+                ? "awaiting initial model response"
+                : `phase: ${runEntry.phase}`;
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET stalled = 1, updated_at = ? WHERE task_id = ?`,
             Date.now(),
@@ -848,20 +954,29 @@ export class BridgeService {
             taskId,
             kind: "stalled",
             recipient: task.caller,
-            summary: `Task ${task.name ?? taskId} has reported no progress for ${Math.round(this.stallTimeoutMs / 1000)}s`,
+            summary: `Task ${task.name ?? taskId} has reported no progress for ${idleSec}s (${phaseDetail})`,
             turn: turnNumber,
             wakesWait: true,
           });
-        }, this.stallTimeoutMs);
+          armStallTimer();
+        }, delayMs);
         runEntry.stallTimer.unref?.();
       };
-      armStallTimer();
 
-      runEntry.turnTimer = setTimeout(() => {
-        timedOut = true;
-        abortController.abort();
-      }, timeoutMs);
-      runEntry.turnTimer.unref?.();
+      const markProgress = (nextPhase?: BridgeRunPhase) => {
+        runEntry.lastProgressAt = Date.now();
+        if (nextPhase) runEntry.phase = nextPhase;
+        if (runEntry.isStalled) {
+          runEntry.isStalled = false;
+          runEntry.stallCount = 0;
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET stalled = 0, updated_at = ? WHERE task_id = ?`,
+            runEntry.lastProgressAt,
+            taskId,
+          );
+        }
+        armStallTimer();
+      };
 
       await this.daemon.turnRollback.beginTurn({
         sessionId: task.sessionId,
@@ -870,55 +985,138 @@ export class BridgeService {
         turnIndex: turnNumber,
       });
 
+      runEntry.lastProgressAt = Date.now();
+      armStallTimer();
+
+      runEntry.turnTimer = setTimeout(() => {
+        timedOut = true;
+        abortController.abort();
+      }, timeoutMs);
+      runEntry.turnTimer.unref?.();
+
       let streamedText = false;
+      let turnToolCallCount = 0;
+      let capturedReasoning = "";
+      let resetReasoningOnNextChunk = false;
+
+      const handleRuntimeEvent = (evt: Parameters<NonNullable<Parameters<typeof adapter.runtime.sendTurn>[1]>>[0]) => {
+        if (this.disposed || !this.daemon.db.isOpen) return;
+        if (evt.kind === "token") {
+          streamedText = true;
+          markProgress("streaming");
+        } else if (evt.kind === "reasoning") {
+          const delta =
+            typeof evt.data.delta === "string"
+              ? evt.data.delta
+              : typeof evt.data.text === "string"
+                ? evt.data.text
+                : "";
+          if (delta) {
+            if (resetReasoningOnNextChunk) {
+              capturedReasoning = delta;
+              resetReasoningOnNextChunk = false;
+            } else {
+              capturedReasoning += delta;
+            }
+          }
+          markProgress("streaming");
+        } else if (evt.kind === "tool_start") {
+          turnToolCallCount += 1;
+          const callId = String(evt.data.toolCallId ?? `call_${turnToolCallCount}`);
+          const toolName = String(evt.data.toolName ?? "tool");
+          const timeoutHintMs = extractToolTimeoutHintMs(evt.data.arguments);
+          runEntry.inFlightTools.set(callId, {
+            toolName,
+            startedAt: Date.now(),
+            ...(timeoutHintMs !== undefined ? { timeoutHintMs } : {}),
+          });
+          markProgress("running_tool");
+          const target = typeof evt.data.target === "string" ? evt.data.target : undefined;
+          if (target && /write|edit|patch|create|save|append|delete|remove|rm|move/i.test(toolName)) {
+            this.daemon.turnRollback.recordBeforeWrite(task.sessionId, target);
+          }
+        } else if (evt.kind === "tool_end") {
+          const callId = String(evt.data.toolCallId ?? "");
+          if (callId) {
+            runEntry.inFlightTools.delete(callId);
+          } else {
+            runEntry.inFlightTools.clear();
+          }
+          resetReasoningOnNextChunk = true;
+          markProgress(runEntry.inFlightTools.size > 0 ? "running_tool" : "thinking");
+        } else if (
+          evt.kind === "status" &&
+          evt.data.source === "gateway" &&
+          (evt.data.phase === "llm_streaming" || evt.data.phase === "first_byte")
+        ) {
+          markProgress(runEntry.inFlightTools.size > 0 ? "running_tool" : "streaming");
+        }
+
+        recordTurnRuntimeEvent({
+          transcripts: this.daemon.transcripts,
+          sessionId: task.sessionId,
+          turnIndex: turnNumber,
+          scopeId: `bridge:${taskId}`,
+          event: evt,
+        });
+      };
+
       try {
-        const outcome = await adapter.runtime.sendTurn(
+        let outcome = await adapter.runtime.sendTurn(
           {
             sessionId: task.sessionId,
             prompt,
             signal: abortController.signal,
           },
-          (evt) => {
-            if (this.disposed || !this.daemon.db.isOpen) return;
-            if (evt.kind === "token") {
-              streamedText = true;
-            }
-            if (evt.kind === "token" || evt.kind === "reasoning" || evt.kind === "tool_start" || evt.kind === "tool_end") {
-              runEntry.lastProgressAt = Date.now();
-              armStallTimer();
-            }
-            if (evt.kind === "tool_start") {
-              const toolName = String(evt.data.toolName ?? "tool");
-              const target = typeof evt.data.target === "string" ? evt.data.target : undefined;
-              if (target && /write|edit|patch|create|save|append|delete|remove|rm|move/i.test(toolName)) {
-                this.daemon.turnRollback.recordBeforeWrite(task.sessionId, target);
-              }
-            }
-            recordTurnRuntimeEvent({
-              transcripts: this.daemon.transcripts,
-              sessionId: task.sessionId,
-              turnIndex: turnNumber,
-              scopeId: `bridge:${taskId}`,
-              event: evt,
-            });
-          },
+          handleRuntimeEvent,
         );
 
         if (this.disposed || !this.daemon.db.isOpen) return;
-        const doneAt = Date.now();
-        if (outcome.text && !streamedText) {
-          this.daemon.transcripts.append(
-            {
-              sessionId: task.sessionId,
-              turnIndex: turnNumber,
-              timestamp: doneAt,
-              kind: "text",
-              text: outcome.text,
-            },
-            { scopeId: `bridge:${taskId}` },
-          );
+
+        // Bounded 1-shot continuation when a reasoning/tool-using turn ends with empty visible text.
+        const initialToolCalls = Math.max(turnToolCallCount, outcome.toolCallCount ?? 0);
+        const initialReasoning = (outcome.lastReasoning ?? capturedReasoning).trim();
+        if (
+          !timedOut &&
+          !abortController.signal.aborted &&
+          outcome.status === "completed" &&
+          outcome.text.trim().length === 0 &&
+          (initialToolCalls > 0 || initialReasoning.length > 0)
+        ) {
+          runEntry.inFlightTools.clear();
+          markProgress("starting");
+          try {
+            const continuation = await adapter.runtime.sendTurn(
+              {
+                sessionId: task.sessionId,
+                prompt: EMPTY_RESULT_CONTINUATION_PROMPT,
+                signal: abortController.signal,
+              },
+              handleRuntimeEvent,
+            );
+            if (this.disposed || !this.daemon.db.isOpen) return;
+            if (continuation.status === "completed" && continuation.text.trim().length > 0) {
+              outcome = {
+                ...continuation,
+                lastReasoning: continuation.lastReasoning ?? outcome.lastReasoning,
+                toolCallCount: initialToolCalls + (continuation.toolCallCount ?? 0),
+              };
+            } else if (continuation.status === "cancelled" || timedOut || abortController.signal.aborted) {
+              outcome = continuation;
+            } else {
+              // Continuation also produced empty text or failed transiently: retain completed work for fallback synthesis.
+              outcome = {
+                ...outcome,
+                lastReasoning: continuation.lastReasoning ?? outcome.lastReasoning,
+                toolCallCount: initialToolCalls + (continuation.toolCallCount ?? 0),
+              };
+            }
+          } catch {
+            // Preserve the completed initial turn's work and synthesize fallback below.
+          }
         }
 
+        const doneAt = Date.now();
         if (timedOut) {
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET status = 'interrupted', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
@@ -972,6 +1170,30 @@ export class BridgeService {
           return;
         }
 
+        const finalToolCalls = Math.max(turnToolCallCount, outcome.toolCallCount ?? 0);
+        const finalReasoning = (outcome.lastReasoning ?? capturedReasoning).trim() || undefined;
+        const finalText =
+          outcome.text.trim().length > 0
+            ? outcome.text
+            : buildEmptyResultFallback({
+                turnNumber,
+                toolCallCount: finalToolCalls,
+                lastReasoning: finalReasoning,
+              });
+
+        if (finalText && !streamedText) {
+          this.daemon.transcripts.append(
+            {
+              sessionId: task.sessionId,
+              turnIndex: turnNumber,
+              timestamp: doneAt,
+              kind: "text",
+              text: finalText,
+            },
+            { scopeId: `bridge:${taskId}` },
+          );
+        }
+
         const pendingQuestions = this.daemon.interactions.list({
           scope: `bridge:${taskId}`,
           status: "pending",
@@ -983,18 +1205,18 @@ export class BridgeService {
            WHERE task_id = ?`,
           nextStatus,
           turnNumber,
-          outcome.text,
+          finalText,
           doneAt,
           taskId,
         );
         this.daemon.sessions.updateStatus(task.sessionId, "idle", doneAt);
-        const firstLine = outcome.text.trim().split(/\r?\n/)[0]?.slice(0, 180) || "Completed";
+        const firstLine = finalText.trim().split(/\r?\n/)[0]?.slice(0, 180) || "Completed";
         this.recordEvent({
           taskId,
           kind: "turn_ended",
           recipient: task.caller,
           summary: firstLine,
-          body: outcome.text,
+          body: finalText,
           turn: turnNumber,
           wakesWait: true,
         });

@@ -401,22 +401,42 @@ export function readDshConfigModels(
   let currentProvLabel: string | undefined;
   let modelsIndent = -1;
   let currentModelId: string | undefined;
+  let currentContextWindow: number | undefined;
+  let currentMaxOutputTokens: number | undefined;
+  let currentInputs: Array<"text" | "image" | "video" | "pdf"> = [];
+  let inputIndent = -1;
   let currentEfforts: string[] = [];
   let effortsIndent = -1;
+
+  const normalizeModality = (raw: string): "text" | "image" | "video" | "pdf" | undefined => {
+    const cleaned = stripYamlQuotes(raw).toLowerCase();
+    if (cleaned === "text" || cleaned === "image" || cleaned === "video" || cleaned === "pdf") {
+      return cleaned;
+    }
+    return undefined;
+  };
 
   const flushModel = () => {
     if (!currentProvId || !currentModelId) return;
     const efforts = normalizeEffortList(currentEfforts);
+    const dedupInputs = Array.from(new Set(currentInputs));
     collected.push({
       value: formatModelRef({ harnessId, providerId: currentProvId, modelId: currentModelId }),
       providerId: currentProvId,
       ...(currentProvLabel ? { providerLabel: currentProvLabel } : {}),
       modelId: currentModelId,
       label: currentModelId,
+      ...(currentContextWindow !== undefined ? { contextWindow: currentContextWindow } : {}),
+      ...(currentMaxOutputTokens !== undefined ? { maxOutputTokens: currentMaxOutputTokens } : {}),
+      ...(dedupInputs.length > 0 ? { inputModalities: dedupInputs } : {}),
       ...(efforts ? { reasoningLevels: efforts } : {}),
       source: "native",
     });
     currentModelId = undefined;
+    currentContextWindow = undefined;
+    currentMaxOutputTokens = undefined;
+    currentInputs = [];
+    inputIndent = -1;
     currentEfforts = [];
     effortsIndent = -1;
   };
@@ -445,6 +465,9 @@ export function readDshConfigModels(
 
     if (effortsIndent !== -1 && indent <= effortsIndent) {
       effortsIndent = -1;
+    }
+    if (inputIndent !== -1 && indent <= inputIndent) {
+      inputIndent = -1;
     }
     if (modelsIndent !== -1 && indent <= modelsIndent && !trimmed.startsWith("-")) {
       flushModel();
@@ -484,11 +507,45 @@ export function readDshConfigModels(
       currentModelId = stripYamlQuotes(itemIdMatch[1]);
       continue;
     }
-    if (trimmed === "reasoningEfforts:" && currentModelId) {
+    if (!currentModelId) continue;
+
+    const cwMatch = /^contextWindow:\s*(\d+)\s*$/.exec(trimmed);
+    if (cwMatch?.[1]) {
+      const n = Number(cwMatch[1]);
+      if (Number.isInteger(n) && n > 0) currentContextWindow = n;
+      continue;
+    }
+    const maxTokMatch = /^maxTokens:\s*(\d+)\s*$/.exec(trimmed);
+    if (maxTokMatch?.[1]) {
+      const n = Number(maxTokMatch[1]);
+      if (Number.isInteger(n) && n > 0) currentMaxOutputTokens = n;
+      continue;
+    }
+    const inlineInputMatch = /^input:\s*\[([^\]]*)\]\s*$/.exec(trimmed);
+    if (inlineInputMatch) {
+      for (const tok of inlineInputMatch[1]!.split(",")) {
+        const mod = normalizeModality(tok);
+        if (mod) currentInputs.push(mod);
+      }
+      continue;
+    }
+    if (trimmed === "input:") {
+      inputIndent = indent;
+      continue;
+    }
+    if (inputIndent !== -1 && indent > inputIndent) {
+      const liMatch = /^-\s*(.+)$/.exec(trimmed);
+      if (liMatch?.[1]) {
+        const mod = normalizeModality(liMatch[1]);
+        if (mod) currentInputs.push(mod);
+      }
+      continue;
+    }
+    if (trimmed === "reasoningEfforts:") {
       effortsIndent = indent;
       continue;
     }
-    if (effortsIndent !== -1 && indent > effortsIndent && currentModelId) {
+    if (effortsIndent !== -1 && indent > effortsIndent) {
       const eMatch = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed);
       if (eMatch) {
         const key = eMatch[1]!.trim().toLowerCase();

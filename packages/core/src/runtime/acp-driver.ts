@@ -54,7 +54,12 @@ import {
   spawnIsolatedProcess,
   terminateIsolatedProcessTree,
 } from "./process-isolation.js";
-import { resolveHarnessSessionIsolation } from "./harness-session-isolation.js";
+import {
+  createDshRuntimeProviderPatch,
+  detectHarnessIsolationFamily,
+  pruneStaleDshRuntimePatches,
+  resolveHarnessSessionIsolation,
+} from "./harness-session-isolation.js";
 import { normalizeTokenUsage, type NormalizedTokenUsage } from "./usage.js";
 import {
   buildTurnPromptWithFiles,
@@ -105,9 +110,14 @@ interface ActiveAcpSession {
   suppressSessionUpdates?: boolean;
   gatewayToken?: string;
   mcpCleanup?: () => void;
+  runtimePatchCleanup?: () => void;
   stderrTail: string[];
   activeTurn?: {
     text: string;
+    lastReasoning: string;
+    lastReasoningMessageId?: string;
+    lastReasoningResetPending?: boolean;
+    toolCallCount: number;
     onEvent?: (event: RuntimeEvent) => void;
     toolNames: Map<string, string>;
     toolStartedAt: Map<string, number>;
@@ -120,6 +130,8 @@ interface ActiveAcpSession {
     currentStepStructured?: NormalizedTokenUsage;
     structuredUsageSum?: NormalizedTokenUsage;
     hasStructuredUsage: boolean;
+    gatewayUsageSum?: NormalizedTokenUsage;
+    gatewayRequestCount: number;
   };
   closed: boolean;
 }
@@ -162,11 +174,13 @@ function finalizeAcpTurnUsage(
 ): Partial<TurnOutcome> {
   if (!turn) return {};
   const promptUsage = normalizeTokenUsage(resUsage);
+  const hasGatewayUsage = Boolean(turn.gatewayRequestCount > 0 && turn.gatewayUsageSum);
   if (
     promptUsage &&
-    (promptUsage.totalTokens > 0 || (turn.stepCount === 0 && !turn.hasStructuredUsage))
+    (promptUsage.totalTokens > 0 || (turn.stepCount === 0 && !turn.hasStructuredUsage)) &&
+    (!hasGatewayUsage || promptUsage.outputTokens > 0)
   ) {
-    const modelRequestCount = Math.max(1, turn.stepCount);
+    const modelRequestCount = Math.max(1, turn.stepCount, turn.gatewayRequestCount);
     if (emitProviderEvent) {
       turn.onEvent?.({
         kind: "usage",
@@ -186,6 +200,25 @@ function finalizeAcpTurnUsage(
         ? { thoughtTokens: promptUsage.thoughtTokens }
         : {}),
       totalTokens: promptUsage.totalTokens,
+      modelRequestCount,
+      usageSource: "provider",
+    };
+  }
+  if (hasGatewayUsage && turn.gatewayUsageSum) {
+    const modelRequestCount = Math.max(1, turn.gatewayRequestCount, turn.stepCount);
+    return {
+      inputTokens: turn.gatewayUsageSum.inputTokens,
+      outputTokens: turn.gatewayUsageSum.outputTokens,
+      ...(turn.gatewayUsageSum.cachedReadTokens !== undefined
+        ? { cachedReadTokens: turn.gatewayUsageSum.cachedReadTokens }
+        : {}),
+      ...(turn.gatewayUsageSum.cachedWriteTokens !== undefined
+        ? { cachedWriteTokens: turn.gatewayUsageSum.cachedWriteTokens }
+        : {}),
+      ...(turn.gatewayUsageSum.thoughtTokens !== undefined
+        ? { thoughtTokens: turn.gatewayUsageSum.thoughtTokens }
+        : {}),
+      totalTokens: turn.gatewayUsageSum.totalTokens,
       modelRequestCount,
       usageSource: "provider",
     };
@@ -849,15 +882,67 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           permissionPolicy: input.permissionPolicy,
           baseEnv: this.baseEnv,
         });
-    const { env, gatewayToken } = this.buildChildEnv(
+    const spawnArgs = [...isolation.args];
+    let runtimePatchCleanup: (() => void) | undefined;
+    const extraEnvOverrides: Record<string, string> = {
+      ...isolation.envOverrides,
+      ...(input.envOverrides ?? {}),
+    };
+
+    const { env, gatewayToken: initialGatewayToken } = this.buildChildEnv(
       input.sessionId,
       input.modelTarget,
-      {
-        ...isolation.envOverrides,
-        ...(input.envOverrides ?? {}),
-      },
+      extraEnvOverrides,
     );
-    const child = spawnAcpChild(resolvedCmd, isolation.args, cwdRoot, env);
+    let gatewayToken = initialGatewayToken;
+
+    if (
+      !input.nativeUnrestricted &&
+      this.harnessStateDir &&
+      detectHarnessIsolationFamily(this.profile) === "dsh"
+    ) {
+      pruneStaleDshRuntimePatches(this.harnessStateDir, this.profile.id);
+      const targetProvider = this.providers.get(input.modelTarget.providerId);
+      const gatewayBaseUrl = this.getGatewayBaseUrl()?.replace(/\/+$/, "");
+      if (targetProvider && gatewayBaseUrl) {
+        const cleanModelId =
+          input.modelTarget.modelId.toLowerCase() === "default"
+            ? targetProvider.defaultModel
+            : input.modelTarget.modelId;
+        if (!gatewayToken) {
+          const reasoningEffort =
+            input.modelTarget.thinking?.mode === "none" ? "off" : input.modelTarget.thinking?.effort;
+          gatewayToken = this.gateway.issueSessionToken({
+            sessionId: input.sessionId,
+            providerId: targetProvider.id,
+            modelId: cleanModelId,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+          });
+        }
+        const dshPatch = createDshRuntimeProviderPatch({
+          harnessStateDir: this.harnessStateDir,
+          harnessId: this.profile.id,
+          sessionId: input.sessionId,
+          provider: targetProvider,
+          targetModelId: cleanModelId,
+          gatewayBaseUrl,
+          profileArgs: this.profile.args,
+          baseEnv: this.baseEnv,
+        });
+        spawnArgs.push("--patch", dshPatch.patchPath);
+        env[dshPatch.apiKeyEnvVar] = gatewayToken;
+        runtimePatchCleanup = dshPatch.cleanup;
+      }
+    }
+
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawnAcpChild(resolvedCmd, spawnArgs, cwdRoot, env);
+    } catch (err) {
+      if (gatewayToken) this.gateway.revokeSessionToken(gatewayToken);
+      runtimePatchCleanup?.();
+      throw err;
+    }
 
     let stateRef: ActiveAcpSession | undefined;
     const app = this.createClientApp(() => {
@@ -894,6 +979,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       systemPrompt: input.systemPrompt,
       firstTurnSent: false,
       gatewayToken,
+      ...(runtimePatchCleanup ? { runtimePatchCleanup } : {}),
       stderrTail: [],
       closed: false,
     };
@@ -910,6 +996,14 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       if (state.gatewayToken) {
         this.gateway.revokeSessionToken(state.gatewayToken);
         state.gatewayToken = undefined;
+      }
+      if (state.runtimePatchCleanup) {
+        try {
+          state.runtimePatchCleanup();
+        } catch {
+          // Ignore runtime patch cleanup errors.
+        }
+        state.runtimePatchCleanup = undefined;
       }
       if (state.mcpCleanup) {
         try {
@@ -954,6 +1048,14 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     } catch (err) {
       if (state.gatewayToken) {
         this.gateway.revokeSessionToken(state.gatewayToken);
+      }
+      if (state.runtimePatchCleanup) {
+        try {
+          state.runtimePatchCleanup();
+        } catch {
+          // Ignore cleanup errors.
+        }
+        state.runtimePatchCleanup = undefined;
       }
       try {
         connection.close(err);
@@ -1328,7 +1430,9 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
         const exactOptVal = findConfigMatch(rawModelId);
         if (exactOptVal) {
-          await applyConfigOption(modelOption.id, exactOptVal);
+          if (modelOption.currentValue !== exactOptVal) {
+            await applyConfigOption(modelOption.id, exactOptVal);
+          }
           appliedModel = true;
           appliedExactModel = true;
         } else if (sessionRes.models?.availableModels?.some((m) => m.modelId === rawModelId)) {
@@ -1453,6 +1557,13 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       if (msgId) turn.lastMessageId = msgId;
       const delta = extractAcpContentText(rawUpdate.content ?? rawUpdate.text ?? rawUpdate.delta);
       if (delta) {
+        if ((msgId && turn.lastReasoningMessageId !== msgId) || turn.lastReasoningResetPending) {
+          turn.lastReasoningMessageId = msgId;
+          turn.lastReasoningResetPending = false;
+          turn.lastReasoning = delta;
+        } else {
+          turn.lastReasoning += delta;
+        }
         turn.onEvent?.({ kind: "reasoning", data: { delta } });
       }
       return;
@@ -1463,6 +1574,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       const toolName = String(rawUpdate.title ?? rawUpdate.name ?? rawUpdate.toolName ?? rawUpdate.kind ?? "tool");
       const rawArgs = rawUpdate.rawInput ?? rawUpdate.arguments ?? rawUpdate.input;
       const target = extractToolTarget(rawArgs) ?? extractToolTarget(rawUpdate);
+      turn.toolCallCount += 1;
       if (callId) {
         turn.toolNames.set(callId, toolName);
         turn.toolStartedAt.set(callId, Date.now());
@@ -1485,6 +1597,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       const callId = String(rawUpdate.toolCallId ?? rawUpdate.id ?? "");
       const status = String(rawUpdate.status ?? "");
       if (status === "completed" || status === "failed" || status === "error") {
+        turn.lastReasoningResetPending = true;
         if (turn.lastUsageEpoch === turn.stepEpoch) {
           turn.stepEpoch += 1;
         }
@@ -1567,18 +1680,31 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           turn.stepUsedSum = Math.max(0, turn.stepUsedSum - turn.currentStepUsed + used);
           turn.currentStepUsed = used;
         }
-        turn.onEvent?.({
-          kind: "usage",
-          data: {
-            inputTokens: turn.stepUsedSum,
-            outputTokens: 0,
-            totalTokens: turn.stepUsedSum,
-            contextUsed: used,
-            ...(size !== undefined ? { contextSize: size } : {}),
-            modelRequestCount: turn.stepCount,
-            source: "context_estimate",
-          },
-        });
+        if (turn.gatewayRequestCount > 0 && turn.gatewayUsageSum) {
+          turn.onEvent?.({
+            kind: "usage",
+            data: {
+              ...turn.gatewayUsageSum,
+              contextUsed: used,
+              ...(size !== undefined ? { contextSize: size } : {}),
+              modelRequestCount: Math.max(turn.stepCount, turn.gatewayRequestCount),
+              source: "provider",
+            },
+          });
+        } else {
+          turn.onEvent?.({
+            kind: "usage",
+            data: {
+              inputTokens: turn.stepUsedSum,
+              outputTokens: 0,
+              totalTokens: turn.stepUsedSum,
+              contextUsed: used,
+              ...(size !== undefined ? { contextSize: size } : {}),
+              modelRequestCount: turn.stepCount,
+              source: "context_estimate",
+            },
+          });
+        }
       }
     }
   }
@@ -1622,8 +1748,10 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     }
 
     state.record = { ...state.record, status: "running", updatedAt: Date.now() };
-    state.activeTurn = {
+    const turnState: NonNullable<ActiveAcpSession["activeTurn"]> = {
       text: "",
+      lastReasoning: "",
+      toolCallCount: 0,
       onEvent,
       toolNames: new Map(),
       toolStartedAt: new Map(),
@@ -1633,7 +1761,38 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       currentStepUsed: 0,
       stepUsedSum: 0,
       hasStructuredUsage: false,
+      gatewayRequestCount: 0,
     };
+    state.activeTurn = turnState;
+
+    const unsubscribeGatewayTelemetry = this.gateway.subscribeSessionTelemetry(input.sessionId, {
+      onActivity: (evt) => {
+        const phase =
+          evt.phase === "first_byte" || evt.phase === "streaming" ? "llm_streaming" : evt.phase;
+        turnState.onEvent?.({
+          kind: "status",
+          data: {
+            phase,
+            source: "gateway",
+            providerId: evt.providerId,
+            modelId: evt.modelId,
+            ...(evt.bytesReceived !== undefined ? { bytesReceived: evt.bytesReceived } : {}),
+          },
+        });
+      },
+      onUsage: (evt) => {
+        turnState.gatewayRequestCount += 1;
+        turnState.gatewayUsageSum = addStructuredUsage(turnState.gatewayUsageSum, evt.usage, 1);
+        turnState.onEvent?.({
+          kind: "usage",
+          data: {
+            ...turnState.gatewayUsageSum,
+            modelRequestCount: Math.max(turnState.gatewayRequestCount, turnState.stepCount),
+            source: "provider",
+          },
+        });
+      },
+    });
 
     let promptDispatched = false;
     const onAbort = () => {
@@ -1686,6 +1845,9 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       };
 
       const rawText = state.activeTurn.text || (typeof res.text === "string" ? res.text : "");
+      const lastReasoning = state.activeTurn.lastReasoning.trim() || undefined;
+      const toolCallCount = state.activeTurn.toolCallCount;
+      const stopReason = typeof res.stopReason === "string" ? res.stopReason : undefined;
       const usageMeta = res.usage ?? res._meta?.usage;
       const usageOutcome = finalizeAcpTurnUsage(state.activeTurn, usageMeta, true);
 
@@ -1695,6 +1857,9 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         return {
           status: "cancelled",
           text: rawText,
+          ...(lastReasoning ? { lastReasoning } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          ...(toolCallCount > 0 ? { toolCallCount } : {}),
           errorClass: errInfo.kind,
           runtimeError: errInfo,
           ...usageOutcome,
@@ -1706,6 +1871,9 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       return {
         status: "completed",
         text: rawText,
+        ...(lastReasoning ? { lastReasoning } : {}),
+        ...(stopReason ? { stopReason } : {}),
+        ...(toolCallCount > 0 ? { toolCallCount } : {}),
         ...(structuredResult !== undefined ? { structuredResult } : {}),
         ...usageOutcome,
       };
@@ -1713,6 +1881,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       const cancelled = Boolean(input.signal?.aborted);
       const errInfo = classifyRuntimeError(err, cancelled);
       const partialUsage = finalizeAcpTurnUsage(state.activeTurn, undefined, false);
+      const lastReasoning = state.activeTurn?.lastReasoning.trim() || undefined;
+      const toolCallCount = state.activeTurn?.toolCallCount ?? 0;
       state.record = {
         ...state.record,
         status: cancelled ? "cancelled" : "failed",
@@ -1721,12 +1891,15 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       return {
         status: cancelled ? "cancelled" : "failed",
         text: state.activeTurn?.text ?? "",
+        ...(lastReasoning ? { lastReasoning } : {}),
+        ...(toolCallCount > 0 ? { toolCallCount } : {}),
         error: errInfo.message,
         errorClass: errInfo.kind,
         runtimeError: errInfo,
         ...partialUsage,
       };
     } finally {
+      unsubscribeGatewayTelemetry();
       input.signal?.removeEventListener("abort", onAbort);
       state.activeTurn = undefined;
     }
@@ -1747,6 +1920,14 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     if (state.gatewayToken) {
       this.gateway.revokeSessionToken(state.gatewayToken);
       state.gatewayToken = undefined;
+    }
+    if (state.runtimePatchCleanup) {
+      try {
+        state.runtimePatchCleanup();
+      } catch {
+        // Ignore runtime patch cleanup errors.
+      }
+      state.runtimePatchCleanup = undefined;
     }
     if (state.mcpCleanup) {
       try {

@@ -228,6 +228,9 @@ export type RuntimeEvent =
 export interface TurnOutcome {
   status: "completed" | "failed" | "cancelled";
   text: string;
+  lastReasoning?: string;
+  stopReason?: string;
+  toolCallCount?: number;
   structuredResult?: unknown;
   inputTokens?: number;
   outputTokens?: number;
