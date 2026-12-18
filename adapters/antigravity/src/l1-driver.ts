@@ -4,18 +4,23 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
+  AcpHarnessAdapter,
+  ANTIGRAVITY_ISOLATED_APP_DATA_NAME,
   parseCliTabModelsOutput,
   resolveAntigravityAgentApiExe,
   resolveExecutableCommand,
+  type AcpDriverOptions,
   type AntigravityRuntimeContext,
 } from "@plexus/core";
 import type {
   AdapterCapabilities,
   HarnessAdapter,
+  HarnessProfile,
   ModelTarget,
   ResumeSessionInput,
   RuntimeCatalogModel,
   RuntimeDriver,
+  RuntimeEvent,
   SendTurnInput,
   SessionRecord,
   SpawnSessionInput,
@@ -45,9 +50,20 @@ export interface AntigravityL1Options {
   agentApiExe?: string;
   appDataDir?: string;
   agyBinary?: string;
+  /** Isolated harness state directory (`<PLEXUS_HOME>/harness-state`) for Plexus-owned ACP sessions. */
+  harnessStateDir?: string;
   env?: NodeJS.ProcessEnv;
   /** Optional live runtime context getter (e.g. pushed by Sidecar into PlexusDaemon memory). */
   getRuntimeContext?: () => AntigravityRuntimeContext | undefined;
+  /** Optional explicit override to enable/disable official `agy acp` primary transport. */
+  useAcp?: boolean;
+  /** Optional injected ACP delegate for isolated Plexus-owned sessions (primarily for unit tests). */
+  isolatedAcpAdapter?: HarnessAdapter;
+  /** Optional injected ACP delegate for native desktop sessions (primarily for unit tests). */
+  nativeAcpAdapter?: HarnessAdapter;
+  getMcpServers?: AcpDriverOptions["getMcpServers"];
+  onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
+  onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
   cliRunner?: CliCommandRunner;
   agentApiRunner?: AgentApiCommandRunner;
   fetchImpl?: typeof fetch;
@@ -58,9 +74,11 @@ export interface AntigravityL1Options {
   pollIntervalMs?: number;
 }
 
+type AntigravityTransport = "acp-isolated" | "acp-native" | "sidecar" | "connect" | "agy-cli";
+
 interface TrackedAntigravitySession {
   record: SessionRecord;
-  transport: "sidecar" | "connect" | "agy-cli";
+  transport: AntigravityTransport;
   abortController?: AbortController;
 }
 
@@ -310,12 +328,23 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function withAntigravityDeepLink(record: SessionRecord): SessionRecord {
+  if (!record.nativeSessionId || record.nativeDeepLink) return record;
+  return {
+    ...record,
+    nativeDeepLink: `conversation://${record.nativeSessionId}`,
+  };
+}
+
 /**
  * Antigravity L1 Native Runtime Driver.
  *
- * Continues bound native Antigravity conversations in place via Sidecar (`agentapi send-message
- * --as-user`), direct `agentapi`, Connect `SendMessage`, or official `agy --resume` CLI without
- * spawning a new chat tab on every turn. Enforces strict Model-to-Runtime Sovereignty.
+ * Executes Antigravity sessions primarily over the official `agy acp` server (`AcpHarnessAdapter`):
+ * - Plexus-owned sessions run inside an isolated `--gemini-dir` / `--app-data-dir antigravity-plexus`
+ *   overlay under `<PLEXUS_HOME>/harness-state/antigravity/` so they never pollute Antigravity Desktop UI.
+ * - Bound Desktop native conversations (`nativeUnrestricted: true`) resume strictly in place via
+ *   `agy acp --app-data-dir antigravity` (`session/resume` / `session/load`) with full multi-turn memory,
+ *   live streaming, images, and `turnUsage` — never creating or deleting throwaway conversations.
  */
 export class AntigravityL1RuntimeDriver implements RuntimeDriver {
   readonly harnessId = "antigravity" as const;
@@ -330,14 +359,24 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
   private readonly explicitSidecarToken?: string;
   private readonly explicitAgentApiExe?: string;
   private readonly explicitAppDataDir?: string;
+  private readonly harnessStateDir?: string;
+  private readonly explicitUseAcp?: boolean;
+  private readonly explicitIsolatedAcp?: HarnessAdapter;
+  private readonly explicitNativeAcp?: HarnessAdapter;
+  private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
+  private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
+  private readonly onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
   private readonly getRuntimeContext?: () => AntigravityRuntimeContext | undefined;
   private readonly cliRunner: CliCommandRunner;
   private readonly hasExplicitCliRunner: boolean;
+  private readonly hasExplicitFetch: boolean;
   private readonly agentApiRunner: AgentApiCommandRunner;
   private readonly fetchImpl: typeof fetch;
   private readonly pollTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly sessions = new Map<string, TrackedAntigravitySession>();
+  private isolatedAcpDelegate?: HarnessAdapter;
+  private nativeAcpDelegate?: HarnessAdapter;
   private cachedModels?: { models: RuntimeCatalogModel[]; updatedAt: number };
 
   constructor(options: AntigravityL1Options = {}) {
@@ -350,8 +389,16 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     this.explicitAgentApiExe = options.agentApiExe;
     this.explicitAppDataDir = options.appDataDir;
     this.explicitAgyBinary = options.agyBinary;
+    this.harnessStateDir = options.harnessStateDir;
+    this.explicitUseAcp = options.useAcp;
+    this.explicitIsolatedAcp = options.isolatedAcpAdapter;
+    this.explicitNativeAcp = options.nativeAcpAdapter;
+    this.getMcpServers = options.getMcpServers;
+    this.onPermissionRequest = options.onPermissionRequest;
+    this.onBeforeFileWrite = options.onBeforeFileWrite;
     this.getRuntimeContext = options.getRuntimeContext;
     this.hasExplicitCliRunner = options.cliRunner !== undefined;
+    this.hasExplicitFetch = options.fetchImpl !== undefined;
     this.cliRunner = options.cliRunner ?? defaultCliRunner;
     this.agentApiRunner = options.agentApiRunner ?? runAntigravityAgentApi;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -414,6 +461,17 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     return join(home, ".gemini", "antigravity");
   }
 
+  private getIsolatedBrainDir(): string | undefined {
+    if (!this.harnessStateDir?.trim()) return undefined;
+    return join(
+      this.harnessStateDir,
+      "antigravity",
+      "gemini",
+      ANTIGRAVITY_ISOLATED_APP_DATA_NAME,
+      "brain",
+    );
+  }
+
   private resolveAgyBinary(): string {
     if (this.explicitAgyBinary?.trim()) return this.explicitAgyBinary.trim();
     if (!this.hasExplicitCliRunner) {
@@ -421,6 +479,91 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       if (discovered) return discovered;
     }
     return "agy";
+  }
+
+  private shouldUseAcp(): boolean {
+    if (this.explicitIsolatedAcp || this.explicitNativeAcp) return true;
+    if (this.explicitUseAcp === false) return false;
+    if (this.explicitUseAcp === true) return true;
+    // Preserve explicit mock-driven Connect/Sidecar/CLI unit tests without spawning a real `agy` process.
+    if (
+      this.hasExplicitCliRunner ||
+      this.hasExplicitFetch ||
+      this.explicitLsAddress ||
+      this.explicitCsrfToken ||
+      this.explicitSidecarUrl
+    ) {
+      return false;
+    }
+    const candidate = this.explicitAgyBinary?.trim() || "agy";
+    return resolveExecutableCommand(candidate, this.env) !== undefined;
+  }
+
+  private buildAcpProfile(args: string[]): HarnessProfile {
+    return {
+      id: "antigravity",
+      displayName: "Google Antigravity",
+      transport: "acp-stdio",
+      command: this.resolveAgyBinary(),
+      args,
+      modelInjection: { mode: "none" },
+      permissionPolicy: "auto-edit",
+      advertiseFsWrite: false,
+      injectPlexusMcp: Boolean(this.getMcpServers),
+      enabled: true,
+      defaultForExternalModels: false,
+    };
+  }
+
+  private getIsolatedAcpAdapter(): HarnessAdapter {
+    if (this.explicitIsolatedAcp) return this.explicitIsolatedAcp;
+    if (!this.isolatedAcpDelegate) {
+      this.isolatedAcpDelegate = new AcpHarnessAdapter({
+        profile: this.buildAcpProfile(["acp"]),
+        harnessStateDir: this.harnessStateDir,
+        getMcpServers: this.getMcpServers,
+        onPermissionRequest: this.onPermissionRequest,
+        onBeforeFileWrite: this.onBeforeFileWrite,
+        env: this.env,
+      });
+    }
+    return this.isolatedAcpDelegate;
+  }
+
+  private getNativeAcpAdapter(): HarnessAdapter {
+    if (this.explicitNativeAcp) return this.explicitNativeAcp;
+    if (!this.nativeAcpDelegate) {
+      this.nativeAcpDelegate = new AcpHarnessAdapter({
+        profile: this.buildAcpProfile(["acp", "--app-data-dir", "antigravity"]),
+        getMcpServers: this.getMcpServers,
+        onPermissionRequest: this.onPermissionRequest,
+        onBeforeFileWrite: this.onBeforeFileWrite,
+        env: this.env,
+      });
+    }
+    return this.nativeAcpDelegate;
+  }
+
+  private getAcpDelegateForTransport(transport: AntigravityTransport): HarnessAdapter | undefined {
+    if (transport === "acp-isolated") return this.getIsolatedAcpAdapter();
+    if (transport === "acp-native") return this.getNativeAcpAdapter();
+    return undefined;
+  }
+
+  private chooseAcpResumeTransport(input: ResumeSessionInput): "acp-isolated" | "acp-native" {
+    if (input.nativeUnrestricted) return "acp-native";
+    const nativeId = input.nativeSessionId?.trim();
+    if (nativeId && !/[/\\]|\.\./.test(nativeId)) {
+      const isoBrain = this.getIsolatedBrainDir();
+      if (isoBrain && existsSync(join(isoBrain, nativeId))) {
+        return "acp-isolated";
+      }
+      const desktopBrain = join(this.getAppDataDir(), "brain", nativeId);
+      if (existsSync(desktopBrain)) {
+        return "acp-native";
+      }
+    }
+    return "acp-isolated";
   }
 
   private async hasAgyCli(): Promise<boolean> {
@@ -433,6 +576,11 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
   }
 
   async isAvailable(): Promise<boolean> {
+    if (this.shouldUseAcp()) {
+      const iso = this.explicitIsolatedAcp ?? this.isolatedAcpDelegate;
+      if (iso) return iso.runtime.isAvailable();
+      return true;
+    }
     if (this.getConnectCredentials()) return true;
     if (this.getSidecarBridge()) return true;
     return this.hasAgyCli();
@@ -443,14 +591,30 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     if (!opts?.refresh && this.cachedModels && now - this.cachedModels.updatedAt < 60_000) {
       return this.cachedModels.models;
     }
+    const merged = new Map<string, RuntimeCatalogModel>();
     try {
       const { stdout } = await this.cliRunner(this.resolveAgyBinary(), ["models"], { env: this.env });
-      const models = parseCliTabModelsOutput(stdout, "antigravity");
+      for (const m of parseCliTabModelsOutput(stdout, "antigravity")) {
+        merged.set(m.modelId, m);
+      }
+    } catch {
+      // Ignore CLI listing errors and fall back to ACP cached models if available.
+    }
+    if (this.isolatedAcpDelegate?.runtime.listModels) {
+      try {
+        for (const m of await this.isolatedAcpDelegate.runtime.listModels(opts)) {
+          if (!merged.has(m.modelId)) merged.set(m.modelId, m);
+        }
+      } catch {
+        // Non-fatal.
+      }
+    }
+    const models = [...merged.values()];
+    if (models.length > 0) {
       this.cachedModels = { models, updatedAt: Date.now() };
       return models;
-    } catch {
-      return this.cachedModels?.models ?? [];
     }
+    return this.cachedModels?.models ?? [];
   }
 
   ownsModel(target: ModelTarget): boolean {
@@ -559,7 +723,6 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
           throw new Error(`Antigravity conversation ${conversationId} ended with ${rawState}`);
         } else if (normalizedState === "idle" || normalizedState === "completed") {
           if (sawRunning || transcript.foundResponse) {
-            // Re-read transcript once after idle transition so final flushed JSONL lines are captured.
             const finalTranscript = readAntigravityTranscriptTurn(conversationId, appDataDir, baseline);
             return { summaryText, transcript: finalTranscript };
           }
@@ -582,31 +745,20 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     return { summaryText, transcript: finalTranscript };
   }
 
-  private async archiveEphemeralConversation(
-    creds: { baseUrl: string; csrfToken: string },
-    conversationId: string,
-  ): Promise<void> {
-    try {
-      await this.callConversationService(creds, "UpdateConversation", {
-        conversationId,
-        archived: true,
-      });
-      return;
-    } catch {
-      // Fall back cleanly to DeleteConversation if UpdateConversation archive is unsupported.
-    }
-    try {
-      await this.callConversationService(creds, "DeleteConversation", { conversationId });
-    } catch {
-      // Best-effort hygiene only; never fail a completed turn.
-    }
-  }
-
   async spawnSession(input: SpawnSessionInput): Promise<SessionRecord> {
     if (!this.ownsModel(input.modelTarget)) {
       throw new Error(
         `Antigravity L1 driver cannot execute foreign model "${input.modelTarget.providerId}/${input.modelTarget.modelId}" (Model-to-Runtime Sovereignty enforced).`,
       );
+    }
+
+    // Primary L1 path: Official `agy acp` in isolated Plexus state directory (zero desktop UI pollution).
+    if (this.shouldUseAcp()) {
+      const delegate = this.getIsolatedAcpAdapter();
+      const rawRecord = await delegate.runtime.spawnSession(input);
+      const record = withAntigravityDeepLink(rawRecord);
+      this.sessions.set(input.sessionId, { record, transport: "acp-isolated" });
+      return record;
     }
 
     const now = Date.now();
@@ -694,14 +846,22 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     }
 
     throw new Error(
-      "Antigravity L1 runtime unavailable: connect Antigravity Sidecar, set ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN, or ensure 'agy' CLI is installed.",
+      "Antigravity L1 runtime unavailable: install 'agy' CLI, connect Antigravity Sidecar, or set ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN.",
     );
   }
 
   async resumeSession(input: ResumeSessionInput): Promise<SessionRecord> {
     const existing = this.sessions.get(input.sessionId);
     if (existing) {
-      return existing.record;
+      const acpDelegate = this.getAcpDelegateForTransport(existing.transport);
+      if (!acpDelegate) {
+        return existing.record;
+      }
+      const live = await acpDelegate.runtime.getSessionStatus(input.sessionId);
+      if (live && live.status !== "failed" && live.status !== "cancelled") {
+        existing.record = withAntigravityDeepLink(live);
+        return existing.record;
+      }
     }
 
     const modelTarget: ModelTarget = input.modelTarget ?? {
@@ -715,9 +875,27 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       );
     }
 
+    // Primary L1 path: Official `agy acp` in-place `session/resume` / `session/load`.
+    if (this.shouldUseAcp()) {
+      const transport = this.chooseAcpResumeTransport(input);
+      const delegate =
+        transport === "acp-native" ? this.getNativeAcpAdapter() : this.getIsolatedAcpAdapter();
+      if (!delegate.runtime.resumeSession) {
+        throw new Error("Antigravity ACP delegate does not support resumeSession");
+      }
+      const rawRecord = await delegate.runtime.resumeSession({
+        ...input,
+        modelTarget,
+        ...(transport === "acp-native" ? { nativeUnrestricted: true } : {}),
+      });
+      const record = withAntigravityDeepLink(rawRecord);
+      this.sessions.set(input.sessionId, { record, transport });
+      return record;
+    }
+
     const sidecar = this.getSidecarBridge();
     const creds = this.getConnectCredentials();
-    const transport: TrackedAntigravitySession["transport"] | undefined = sidecar
+    const transport: AntigravityTransport | undefined = sidecar
       ? "sidecar"
       : creds
         ? "connect"
@@ -726,7 +904,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
           : undefined;
     if (!transport) {
       throw new Error(
-        "Antigravity L1 runtime unavailable: connect Antigravity Sidecar, set ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN, or ensure 'agy' CLI is installed.",
+        "Antigravity L1 runtime unavailable: install 'agy' CLI, connect Antigravity Sidecar, or set ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN.",
       );
     }
 
@@ -752,14 +930,29 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
 
   async sendTurn(
     input: SendTurnInput,
-    onEvent?: (event: {
-      kind: "token" | "reasoning" | "tool_start" | "tool_end" | "usage";
-      data: Record<string, unknown>;
-    }) => void,
+    onEvent?: (event: RuntimeEvent) => void,
   ): Promise<TurnOutcome> {
     const entry = this.sessions.get(input.sessionId);
     if (!entry) {
       throw new Error(`Unknown Antigravity session "${input.sessionId}"`);
+    }
+
+    // Primary L1 path: Official `agy acp` streaming turn (full memory, zero throwaway chats).
+    const acpDelegate = this.getAcpDelegateForTransport(entry.transport);
+    if (acpDelegate) {
+      entry.record = { ...entry.record, status: "running", updatedAt: Date.now() };
+      const outcome = await acpDelegate.runtime.sendTurn(input, onEvent);
+      entry.record = {
+        ...entry.record,
+        status:
+          outcome.status === "completed"
+            ? "idle"
+            : outcome.status === "cancelled"
+              ? "cancelled"
+              : "failed",
+        updatedAt: Date.now(),
+      };
+      return outcome;
     }
 
     const abortController = new AbortController();
@@ -842,7 +1035,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       const agentApiExe = this.getAgentApiExe();
       let handled = false;
 
-      // Priority 1: In-place continuation via live Antigravity Sidecar (`agentapi send-message --as-user`).
+      // Legacy fallback Priority 1: Live Antigravity Sidecar (`agentapi send-message --as-user`).
       if (sidecar && nativeConvId) {
         try {
           await this.postSidecarSendMessage(
@@ -866,11 +1059,11 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
           handled = true;
         } catch (err) {
           if (abortController.signal.aborted) throw err;
-          // Fall through cleanly if Sidecar endpoint is momentarily unavailable.
         }
       }
 
-      // Priority 2: Connect ConversationService (SendMessage -> in-place agentapi / agy --resume -> last-resort CreateConversation).
+      // Legacy fallback Priority 2: Connect SendMessage -> direct agentapi -> agy --resume.
+      // NEVER fakes continuation by calling CreateConversation + deleting a blank temporary chat.
       if (!handled && (entry.transport === "connect" || creds)) {
         if (!creds) {
           throw new Error("Antigravity Connect credentials lost mid-session.");
@@ -903,7 +1096,6 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
             throw sendErr;
           }
 
-          // Priority 2a: Direct in-place `agentapi send-message` into the existing conversation.
           if (!handled && agentApiExe && nativeConvId) {
             const agentEnv: NodeJS.ProcessEnv = {
               ...this.env,
@@ -947,7 +1139,6 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
             }
           }
 
-          // Priority 2b: Official `agy --resume <id> --print --output-format json` in-place continuation.
           if (!handled && nativeConvId && (await this.hasAgyCli())) {
             const cliArgs = ["--resume", nativeConvId, "--print", "--output-format", "json"];
             if (normalizedModel) cliArgs.push("--model", normalizedModel);
@@ -968,47 +1159,15 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
             handled = true;
           }
 
-          // Priority 2c: Last-resort CreateConversation + top-level GetConversation + transcript read + auto-archive.
           if (!handled) {
-            const created = await this.callConversationService<
-              RawConversationPayload & { conversationId?: string }
-            >(
-              creds,
-              "CreateConversation",
-              {
-                title: `Plexus Turn (${entry.record.sessionId})`,
-                ...(normalizedModel ? { model: normalizedModel } : {}),
-                tags: ["plexus"],
-                prompt: [{ text: promptText }],
-              },
-              abortController.signal,
+            throw new Error(
+              `Antigravity in-place continuation unavailable for conversation "${nativeConvId ?? entry.record.sessionId}": ConversationService.SendMessage is unsupported, Antigravity Sidecar is offline, and 'agy' CLI/ACP is not available. Ensure 'agy' is installed on PATH or connect the Antigravity Sidecar.`,
             );
-            const turnConvId = created.conversation?.id ?? created.conversationId ?? created.id;
-            if (!turnConvId) {
-              throw sendErr;
-            }
-            const turnBaseline: TranscriptBaseline =
-              turnConvId === nativeConvId ? baseline : { lineCount: 0, maxStepIndex: -1 };
-            try {
-              const { summaryText, transcript } = await this.waitForTurnCompletion({
-                creds,
-                conversationId: turnConvId,
-                baseline: turnBaseline,
-                isInPlaceContinuation: false,
-                signal: abortController.signal,
-              });
-              applyTranscriptResult(transcript, summaryText);
-            } finally {
-              if (turnConvId !== nativeConvId) {
-                await this.archiveEphemeralConversation(creds, turnConvId);
-              }
-            }
-            handled = true;
           }
         }
       }
 
-      // Priority 3: Official `agy` CLI in-place resume (`--resume <id> --print --output-format json`).
+      // Legacy fallback Priority 3: Official `agy` CLI `--resume` when no Connect creds exist.
       if (!handled) {
         const cliArgs = [
           ...(nativeConvId ? ["--resume", nativeConvId] : []),
@@ -1088,9 +1247,24 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     }
   }
 
+  async steerTurn(sessionId: string, prompt: string): Promise<void> {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    const acpDelegate = this.getAcpDelegateForTransport(entry.transport);
+    if (acpDelegate?.runtime.steerTurn) {
+      await acpDelegate.runtime.steerTurn(sessionId, prompt);
+    }
+  }
+
   async cancelSession(sessionId: string): Promise<void> {
     const entry = this.sessions.get(sessionId);
     if (!entry) return;
+    const acpDelegate = this.getAcpDelegateForTransport(entry.transport);
+    if (acpDelegate) {
+      await acpDelegate.runtime.cancelSession(sessionId);
+      entry.record = { ...entry.record, status: "cancelled", updatedAt: Date.now() };
+      return;
+    }
     entry.abortController?.abort();
     const creds = this.getConnectCredentials();
     if (creds && entry.record.nativeSessionId) {
@@ -1105,9 +1279,30 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     entry.record = { ...entry.record, status: "cancelled", updatedAt: Date.now() };
   }
 
+  async terminateSession(sessionId: string): Promise<void> {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    const acpDelegate = this.getAcpDelegateForTransport(entry.transport);
+    if (acpDelegate?.runtime.terminateSession) {
+      await acpDelegate.runtime.terminateSession(sessionId);
+    } else {
+      await this.cancelSession(sessionId);
+    }
+    this.sessions.delete(sessionId);
+  }
+
   async getSessionStatus(sessionId: string): Promise<SessionRecord | undefined> {
     const entry = this.sessions.get(sessionId);
     if (!entry) return undefined;
+    const acpDelegate = this.getAcpDelegateForTransport(entry.transport);
+    if (acpDelegate) {
+      const live = await acpDelegate.runtime.getSessionStatus(sessionId);
+      if (live) {
+        entry.record = withAntigravityDeepLink(live);
+        return entry.record;
+      }
+      return undefined;
+    }
     const creds = this.getConnectCredentials();
     if (creds && entry.record.nativeSessionId) {
       try {
@@ -1126,6 +1321,20 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       }
     }
     return entry.record;
+  }
+
+  async dispose(): Promise<void> {
+    const disposals: Array<Promise<void>> = [];
+    if (this.isolatedAcpDelegate?.dispose) {
+      disposals.push(Promise.resolve(this.isolatedAcpDelegate.dispose()).catch(() => {}));
+    }
+    if (this.nativeAcpDelegate?.dispose) {
+      disposals.push(Promise.resolve(this.nativeAcpDelegate.dispose()).catch(() => {}));
+    }
+    this.sessions.clear();
+    if (disposals.length > 0) {
+      await Promise.all(disposals);
+    }
   }
 }
 
@@ -1149,5 +1358,9 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
       supportsNativeDeepLink: true,
       ownedModelPrefixes: ["antigravity/"],
     };
+  }
+
+  async dispose(): Promise<void> {
+    await this.runtime.dispose();
   }
 }

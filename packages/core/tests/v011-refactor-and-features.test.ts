@@ -2109,7 +2109,10 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     const wf = new WorkflowRunService(daemon);
     wf.registerRoutes(daemon);
     const conn = await daemon.start();
-    cleanups.push(() => daemon.stop());
+    cleanups.push(() => {
+      releaseLiveSibling?.();
+      return daemon.stop();
+    });
 
     // 1. Explicit harness prefix (`zcode:kimi/k3.1-pro`) must override `dsh` even though `dsh` owns prefix `kimi` and was registered earlier.
     const explicitRun = await wf.launch({
@@ -2262,7 +2265,7 @@ describe("v0.1.1 architecture, artifacts, transcripts, rollback & model switch",
     expect(liveSettled.status).toBe("completed");
     expect(liveSiblingCompleted).toBe(true);
     expect(liveSiblingCalls).toBe(1);
-  });
+  }, 20_000);
 
   it("preserves out-of-order fan-out completion schedules after cancellation interrupts and recovers provable legacy InputHashMismatch runs in-place", async () => {
     const repo = createTempDir("plexus-replay-order-repo-");

@@ -3,11 +3,19 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   buildContextHandoff,
+  parseModelRef,
+  renderContextHandoffPrompt,
+  SessionBranchRequestSchema,
+  SessionCreateRequestSchema,
+  SessionDuplicateRequestSchema,
+  SessionRenameRequestSchema,
   SessionTurnRequestSchema,
   SwitchModelRequestSchema,
   type HandoffMessage,
   type HandoffReason,
+  type ModelTarget,
   type SessionRecord,
+  type SessionTranscriptEntry,
   type SessionTurnRequest,
 } from "@plexus/protocol";
 import { listAvailableSkills } from "../modes/workflow/skills-resolver.js";
@@ -20,6 +28,11 @@ import {
   resolveStagedAttachmentPath,
   stageManagedAttachments,
 } from "../runtime/turn-enrichment.js";
+import {
+  detectIncompleteOrDegenerateTurnOutput,
+  isTransientRecoverableTurnError,
+  TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
+} from "../runtime/turn-recovery.js";
 import { recordTurnRuntimeEvent } from "../runtime/turn-utils.js";
 import {
   buildNativeSessionOpenPlan,
@@ -38,6 +51,151 @@ interface ActiveStandaloneTurn {
  */
 export function registerSessionRoutes(daemon: PlexusDaemon): void {
   const activeTurns = new Map<string, ActiveStandaloneTurn>();
+
+  const buildTranscriptHandoffPrompt = (
+    sourceSession: SessionRecord,
+    copiedEntries: readonly SessionTranscriptEntry[],
+    targetModel: ModelTarget,
+    reason: HandoffReason,
+  ): string | undefined => {
+    const recentMessages: HandoffMessage[] = [];
+    const changedFiles = new Set<string>();
+    for (const entry of copiedEntries) {
+      if (entry.kind === "user_message" && entry.text.trim()) {
+        recentMessages.push({ role: "user", text: entry.text.trim() });
+      } else if (entry.kind === "text" && entry.text.trim()) {
+        recentMessages.push({ role: "assistant", text: entry.text.trim() });
+      } else if (entry.kind === "tool_call" && entry.target) {
+        if (/write|edit|patch|create|save|delete|remove/i.test(entry.toolName)) {
+          changedFiles.add(entry.target);
+        }
+      }
+    }
+    if (recentMessages.length === 0) return undefined;
+    const firstUser = recentMessages.find((m) => m.role === "user")?.text ?? "Continue session";
+    const policy = daemon.settings.get().handoff;
+    const handoff = buildContextHandoff({
+      fromSessionId: sourceSession.sessionId,
+      fromHarnessId: sourceSession.harnessId,
+      fromModel: `${sourceSession.modelTarget.providerId}/${sourceSession.modelTarget.modelId}`,
+      toModel: `${targetModel.providerId}/${targetModel.modelId}`,
+      reason,
+      goal: firstUser.slice(0, 600),
+      summary: `Inherited ${recentMessages.length} message(s) from "${sourceSession.role || sourceSession.sessionId}". Continue seamlessly from this exact point.`,
+      recentMessages,
+      changedFiles: [...changedFiles],
+      ...(policy.mode === "fixed" && policy.maxTokens ? { maxTokens: policy.maxTokens } : {}),
+      ...(policy.mode === "ratio" && targetModel.contextWindow
+        ? {
+            targetContextWindow: targetModel.contextWindow,
+            ...(targetModel.maxOutputTokens
+              ? { targetMaxOutputTokens: targetModel.maxOutputTokens }
+              : {}),
+            budgetRatio: policy.ratio,
+          }
+        : {}),
+    });
+    return renderContextHandoffPrompt(handoff);
+  };
+
+  const createStandaloneSession = async (rawBody: unknown): Promise<SessionRecord> => {
+    const parsed = SessionCreateRequestSchema.parse(rawBody);
+    const adapters = daemon.listAdapters();
+    let harnessId = parsed.harnessId?.trim() || "";
+    let modelTarget: ModelTarget;
+    let runtimeTier: SessionRecord["runtimeTier"] = "L1";
+
+    if (parsed.model?.trim()) {
+      const candidate =
+        harnessId && !parsed.model.includes(":")
+          ? `${harnessId}:${parsed.model.includes("/") ? parsed.model : `${harnessId}/${parsed.model}`}`
+          : parsed.model;
+      try {
+        const resolved = await daemon.modelSwitch.resolveTargetModel(candidate);
+        harnessId = resolved.adapter.runtime.harnessId;
+        runtimeTier = resolved.adapter.runtime.tier;
+        modelTarget = resolved.target;
+      } catch {
+        const knownHarnesses = adapters.map((a) => a.harnessId);
+        const knownProviders = daemon.providers.list().map((p) => p.id);
+        const ref = parseModelRef(candidate, {
+          knownHarnessIds: knownHarnesses,
+          knownProviderIds: knownProviders,
+          ...(harnessId ? { defaultExternalHarnessId: harnessId } : {}),
+        });
+        harnessId = harnessId || ref.harnessId || adapters[0]?.harnessId || "";
+        if (!harnessId) {
+          throw new Error("No available Agent Harness registered to create a session");
+        }
+        const adp = daemon.getAdapter(harnessId);
+        if (!adp) throw new Error(`Harness "${harnessId}" is not registered`);
+        runtimeTier = adp.runtime.tier;
+        modelTarget = {
+          harnessId,
+          providerId: ref.providerId === "default" ? harnessId : ref.providerId,
+          modelId: ref.modelId || "default",
+          ...(ref.effort
+            ? {
+                thinking: {
+                  mode: "effort",
+                  effort: ref.effort as NonNullable<ModelTarget["thinking"]>["effort"],
+                },
+              }
+            : {}),
+        };
+      }
+    } else {
+      if (!harnessId) {
+        const defaultExt = daemon.harnesses.getDefaultExternalHarness();
+        harnessId = defaultExt?.id || adapters[0]?.harnessId || "";
+      }
+      if (!harnessId) {
+        throw new Error("No available Agent Harness registered to create a session");
+      }
+      const adp = daemon.getAdapter(harnessId);
+      if (!adp) throw new Error(`Harness "${harnessId}" is not registered`);
+      runtimeTier = adp.runtime.tier;
+      modelTarget = {
+        harnessId,
+        providerId: harnessId,
+        modelId: "default",
+      };
+    }
+
+    const resolvedCwd = resolve(
+      parsed.cwd?.trim() || daemon.getLatestHostWorkspaceCwd() || process.cwd(),
+    );
+    const now = Date.now();
+    const sessionId = `sess_${randomUUID().slice(0, 12)}`;
+    const role = (parsed.title ?? parsed.role)?.trim() || `${harnessId} session`;
+    const record: SessionRecord = {
+      sessionId,
+      harnessId,
+      runtimeTier,
+      modelTarget,
+      cwd: resolvedCwd,
+      workspaceMode: "inherit",
+      status: "idle",
+      role,
+      createdAt: now,
+      updatedAt: now,
+    };
+    daemon.sessions.upsert(record, {
+      mode: "session",
+      scopeId: `session:${sessionId}`,
+      metadata: {
+        plexusOwnedNativeSession: true,
+        ...(parsed.systemPrompt?.trim() ? { systemPrompt: parsed.systemPrompt.trim() } : {}),
+      },
+    });
+    daemon.bus.publish({
+      scope: `session:${sessionId}`,
+      type: "session.updated",
+      senderId: sessionId,
+      payload: { session: record },
+    });
+    return record;
+  };
 
   const runTurnOnSession = async (
     sessionId: string,
@@ -133,6 +291,19 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       };
     }
 
+    const pendingHandoffContext =
+      typeof metaRow.metadata.pendingHandoffContext === "string" &&
+      metaRow.metadata.pendingHandoffContext.trim()
+        ? metaRow.metadata.pendingHandoffContext.trim()
+        : undefined;
+    const pendingSystemPrompt =
+      typeof metaRow.metadata.systemPrompt === "string" && metaRow.metadata.systemPrompt.trim()
+        ? metaRow.metadata.systemPrompt.trim()
+        : undefined;
+    if (pendingHandoffContext && !isRetryTurn) {
+      wirePrompt = `${pendingHandoffContext}\n\n---\n${wirePrompt}`;
+    }
+
     // Ensure runtime session exists in adapter memory before dispatching turn.
     const liveStatus = await adapter.runtime.getSessionStatus(sessionId);
     if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
@@ -149,11 +320,13 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           parentSessionId: session.parentSessionId,
           role: session.role,
         });
+        const nextMeta = { ...metaRow.metadata };
+        if (pendingHandoffContext) delete nextMeta.pendingHandoffContext;
         daemon.sessions.upsert(resumed, {
           mode: metaRow.mode,
           scopeId: metaRow.scopeId,
           metadata: {
-            ...metaRow.metadata,
+            ...nextMeta,
             plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
           },
         });
@@ -162,19 +335,30 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           sessionId,
           cwd: session.cwd,
           modelTarget: session.modelTarget,
+          ...(pendingSystemPrompt ? { systemPrompt: pendingSystemPrompt } : {}),
           permissionPolicy: daemon.getInheritedHostPermissionPolicy(),
           parentSessionId: session.parentSessionId,
           role: session.role,
         });
+        const nextMeta = { ...metaRow.metadata };
+        if (pendingHandoffContext) delete nextMeta.pendingHandoffContext;
         daemon.sessions.upsert(spawned, {
           mode: metaRow.mode,
           scopeId: metaRow.scopeId,
           metadata: {
-            ...metaRow.metadata,
+            ...nextMeta,
             plexusOwnedNativeSession: true,
           },
         });
       }
+    } else if (pendingHandoffContext) {
+      const nextMeta = { ...metaRow.metadata };
+      delete nextMeta.pendingHandoffContext;
+      daemon.sessions.upsert(session, {
+        mode: metaRow.mode,
+        scopeId: metaRow.scopeId,
+        metadata: nextMeta,
+      });
     }
 
     const abortController = new AbortController();
@@ -206,8 +390,50 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         isRetryTurn && adapter.runtime.retryLastTurn
           ? adapter.runtime.retryLastTurn.bind(adapter.runtime)
           : adapter.runtime.sendTurn.bind(adapter.runtime);
-      const outcome = await daemon.lanes.enqueue(`session:${sessionId}`, () =>
-        dispatchTurnFn(
+      let turnToolCalls = 0;
+      let turnReasoningLen = 0;
+      let turnStreamedToken = false;
+      const onTurnEvent = (
+        evt: Parameters<NonNullable<Parameters<typeof adapter.runtime.sendTurn>[1]>>[0],
+      ) => {
+        if (evt.kind === "token") {
+          turnStreamedToken = true;
+        } else if (evt.kind === "tool_start") {
+          turnToolCalls += 1;
+          const toolName = String(evt.data.toolName ?? "tool");
+          const target = typeof evt.data.target === "string" ? evt.data.target : undefined;
+          if (
+            target &&
+            /write|edit|patch|create|save|append|delete|remove|rm|move/i.test(toolName)
+          ) {
+            daemon.turnRollback.recordBeforeWrite(sessionId, target);
+          }
+        } else if (evt.kind === "reasoning") {
+          const delta =
+            typeof evt.data.delta === "string"
+              ? evt.data.delta
+              : typeof evt.data.text === "string"
+                ? evt.data.text
+                : "";
+          turnReasoningLen += delta.length;
+        }
+        recordTurnRuntimeEvent({
+          transcripts: daemon.transcripts,
+          sessionId,
+          turnIndex,
+          scopeId: metaRow.scopeId,
+          event: evt,
+        });
+        daemon.bus.publish({
+          scope: metaRow.scopeId,
+          type: `session.${evt.kind}`,
+          senderId: sessionId,
+          payload: { sessionId, ...evt.data },
+        });
+      };
+
+      let outcome = await daemon.lanes.enqueue(`session:${sessionId}`, async () => {
+        let current = await dispatchTurnFn(
           {
             sessionId,
             prompt: wirePrompt,
@@ -216,33 +442,87 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
             signal: abortController.signal,
           },
-          (evt) => {
-            if (evt.kind === "tool_start") {
-              const toolName = String(evt.data.toolName ?? "tool");
-              const target = typeof evt.data.target === "string" ? evt.data.target : undefined;
-              if (
-                target &&
-                /write|edit|patch|create|save|append|delete|remove|rm|move/i.test(toolName)
-              ) {
-                daemon.turnRollback.recordBeforeWrite(sessionId, target);
+          onTurnEvent,
+        );
+
+        // Bounded 1-shot recovery on mid-turn transient transport/ACP failure (`ECONNRESET`, `502`/`503`/`504`, child exit)
+        // once tool calls, reasoning, or streamed tokens have already begun (pre-first-byte failures are handled by
+        // ModelGateway retries and Plexus's idempotent zero-output prompt retry contract).
+        const hadInFlightProgress =
+          turnToolCalls > 0 ||
+          turnReasoningLen > 0 ||
+          turnStreamedToken ||
+          (current.toolCallCount ?? 0) > 0 ||
+          Boolean(current.lastReasoning?.trim());
+        if (
+          !abortController.signal.aborted &&
+          hadInFlightProgress &&
+          current.status === "failed" &&
+          isTransientRecoverableTurnError(current.error, current.errorClass)
+        ) {
+          const latestRec = daemon.sessions.get(sessionId);
+          if (latestRec?.nativeSessionId && adapter.runtime.resumeSession) {
+            await new Promise<void>((r) => {
+              const t = setTimeout(r, 1_500);
+              t.unref?.();
+            });
+            if (!abortController.signal.aborted) {
+              try {
+                const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
+                await adapter.runtime.resumeSession({
+                  sessionId,
+                  nativeSessionId: latestRec.nativeSessionId,
+                  cwd: latestRec.cwd,
+                  modelTarget: latestRec.modelTarget,
+                  ...(!isNativeUnrestricted
+                    ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
+                    : { nativeUnrestricted: true }),
+                  parentSessionId: latestRec.parentSessionId,
+                  role: latestRec.role,
+                });
+                current = await adapter.runtime.sendTurn(
+                  {
+                    sessionId,
+                    prompt: TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
+                    signal: abortController.signal,
+                  },
+                  onTurnEvent,
+                );
+              } catch {
+                // Keep original failure outcome if recovery resume fails.
               }
             }
-            recordTurnRuntimeEvent({
-              transcripts: daemon.transcripts,
-              sessionId,
-              turnIndex,
-              scopeId: metaRow.scopeId,
-              event: evt,
-            });
-            daemon.bus.publish({
-              scope: metaRow.scopeId,
-              type: `session.${evt.kind}`,
-              senderId: sessionId,
-              payload: { sessionId, ...evt.data },
-            });
-          },
-        ),
-      );
+          }
+        }
+
+        // Bounded 1-shot continuation when a turn stops with empty output or leaked DSML/tool markup.
+        if (!abortController.signal.aborted && current.status === "completed") {
+          const check = detectIncompleteOrDegenerateTurnOutput({
+            text: current.text,
+            toolCallCount: Math.max(turnToolCalls, current.toolCallCount ?? 0),
+            reasoningLength: Math.max(turnReasoningLen, (current.lastReasoning ?? "").length),
+          });
+          if (check.incomplete && check.continuationPrompt) {
+            try {
+              const cont = await adapter.runtime.sendTurn(
+                {
+                  sessionId,
+                  prompt: check.continuationPrompt,
+                  signal: abortController.signal,
+                },
+                onTurnEvent,
+              );
+              if (cont.status === "completed" && cont.text.trim().length > 0) {
+                current = cont;
+              }
+            } catch {
+              // Preserve original completed turn if continuation errors.
+            }
+          }
+        }
+
+        return current;
+      });
 
       if (activeTurns.get(sessionId) === activeEntry) {
         activeTurns.delete(sessionId);
@@ -345,18 +625,251 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
 
     if (ctx.pathname === "/api/sessions" && ctx.method === "POST") {
       const body = await ctx.readJsonBody<{
-        session: SessionRecord;
+        session?: SessionRecord;
         mode?: string;
         scopeId?: string;
+        title?: string;
+        role?: string;
+        harnessId?: string;
+        model?: string;
+        cwd?: string;
+        systemPrompt?: string;
       }>();
-      daemon.sessions.upsert(body.session, { mode: body.mode, scopeId: body.scopeId });
-      daemon.bus.publish({
-        scope: body.scopeId ?? body.session.sessionId,
-        type: "session.updated",
-        senderId: body.session.sessionId,
-        payload: { session: body.session },
-      });
-      ctx.sendJson(200, { session: body.session });
+      if (body.session) {
+        daemon.sessions.upsert(body.session, { mode: body.mode, scopeId: body.scopeId });
+        daemon.bus.publish({
+          scope: body.scopeId ?? body.session.sessionId,
+          type: "session.updated",
+          senderId: body.session.sessionId,
+          payload: { session: body.session },
+        });
+        ctx.sendJson(200, { session: body.session });
+        return true;
+      }
+      // Fall through cleanly to standalone session creation when `{ session }` is omitted.
+      try {
+        const created = await createStandaloneSession(body);
+        ctx.sendJson(201, { ok: true, session: created });
+      } catch (err) {
+        ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    if (ctx.pathname === "/api/sessions/create" && ctx.method === "POST") {
+      try {
+        const created = await createStandaloneSession(await ctx.readJsonBody());
+        ctx.sendJson(201, { ok: true, session: created });
+      } catch (err) {
+        ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    const patchSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(ctx.pathname);
+    if (patchSessionMatch && ctx.method === "PATCH") {
+      const sessionId = decodeURIComponent(patchSessionMatch[1]!);
+      try {
+        const parsed = SessionRenameRequestSchema.parse(await ctx.readJsonBody());
+        const metaRow = daemon.sessions.getWithMetadata(sessionId);
+        if (!metaRow) {
+          ctx.sendJson(404, { ok: false, error: `Session "${sessionId}" not found` });
+          return true;
+        }
+        const nextName = (parsed.title ?? parsed.role ?? "").trim();
+        const updated = daemon.sessions.rename(sessionId, nextName);
+        if (!updated) {
+          ctx.sendJson(404, { ok: false, error: `Session "${sessionId}" not found` });
+          return true;
+        }
+        daemon.bus.publish({
+          scope: metaRow.scopeId || `session:${sessionId}`,
+          type: "session.updated",
+          senderId: sessionId,
+          payload: { session: updated },
+        });
+        ctx.sendJson(200, { ok: true, session: updated });
+      } catch (err) {
+        ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    const branchSessionMatch = /^\/api\/sessions\/([^/]+)\/branch$/.exec(ctx.pathname);
+    if (branchSessionMatch && ctx.method === "POST") {
+      const sourceSessionId = decodeURIComponent(branchSessionMatch[1]!);
+      try {
+        const parsed = SessionBranchRequestSchema.parse(await ctx.readJsonBody());
+        const sourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
+        if (!sourceRow) {
+          ctx.sendJson(404, { ok: false, error: `Session "${sourceSessionId}" not found` });
+          return true;
+        }
+        let nextHarnessId = sourceRow.session.harnessId;
+        let nextTier = sourceRow.session.runtimeTier;
+        let nextTarget: ModelTarget = sourceRow.session.modelTarget;
+        if (parsed.model) {
+          const resolvedModel = await daemon.modelSwitch.resolveTargetModel(parsed.model);
+          nextHarnessId = resolvedModel.adapter.runtime.harnessId;
+          nextTier = resolvedModel.adapter.runtime.tier;
+          nextTarget = resolvedModel.target;
+        }
+
+        const now = Date.now();
+        const newSessionId = `sess_branch_${randomUUID().slice(0, 10)}`;
+        const sourceTitle = sourceRow.session.role?.trim() || sourceRow.session.harnessId;
+        const turnSuffix =
+          parsed.upToTurnIndex !== undefined ? ` #T${parsed.upToTurnIndex + 1}` : "";
+        const newRole = parsed.title?.trim() || `${sourceTitle} (Branch${turnSuffix})`;
+        const copiedEntries = daemon.transcripts.copyTranscript(sourceSessionId, newSessionId, {
+          ...(parsed.upToTurnIndex !== undefined ? { upToTurnIndex: parsed.upToTurnIndex } : {}),
+          ...(parsed.upToSeq !== undefined ? { upToSeq: parsed.upToSeq } : {}),
+          scopeId: `session:${newSessionId}`,
+        });
+        const pendingHandoffContext = buildTranscriptHandoffPrompt(
+          sourceRow.session,
+          copiedEntries,
+          nextTarget,
+          "manual",
+        );
+
+        const newRecord: SessionRecord = {
+          sessionId: newSessionId,
+          harnessId: nextHarnessId,
+          runtimeTier: nextTier,
+          modelTarget: nextTarget,
+          cwd: sourceRow.session.cwd,
+          workspaceMode: sourceRow.session.workspaceMode,
+          status: "idle",
+          parentSessionId: sourceSessionId,
+          role: newRole,
+          createdAt: now,
+          updatedAt: now,
+        };
+        daemon.sessions.upsert(newRecord, {
+          mode: "session",
+          scopeId: `session:${newSessionId}`,
+          metadata: {
+            plexusOwnedNativeSession: true,
+            branchedFromSessionId: sourceSessionId,
+            ...(parsed.upToTurnIndex !== undefined
+              ? { branchedAtTurnIndex: parsed.upToTurnIndex }
+              : {}),
+            ...(pendingHandoffContext ? { pendingHandoffContext } : {}),
+          },
+        });
+        daemon.transcripts.append(
+          {
+            sessionId: newSessionId,
+            timestamp: now,
+            kind: "system_notice",
+            code: "session_branched",
+            message:
+              parsed.upToTurnIndex !== undefined
+                ? `Branched from "${sourceTitle}" at turn ${parsed.upToTurnIndex + 1}`
+                : `Branched from "${sourceTitle}"`,
+            metadata: {
+              sourceSessionId,
+              ...(parsed.upToTurnIndex !== undefined
+                ? { upToTurnIndex: parsed.upToTurnIndex }
+                : {}),
+            },
+          },
+          { scopeId: `session:${newSessionId}` },
+        );
+        daemon.bus.publish({
+          scope: `session:${newSessionId}`,
+          type: "session.updated",
+          senderId: newSessionId,
+          payload: { session: newRecord },
+        });
+        ctx.sendJson(201, {
+          ok: true,
+          session: newRecord,
+          entries: daemon.transcripts.list(newSessionId),
+        });
+      } catch (err) {
+        const status = err instanceof ModelSwitchValidationError ? err.status : 400;
+        ctx.sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    const duplicateSessionMatch = /^\/api\/sessions\/([^/]+)\/duplicate$/.exec(ctx.pathname);
+    if (duplicateSessionMatch && ctx.method === "POST") {
+      const sourceSessionId = decodeURIComponent(duplicateSessionMatch[1]!);
+      try {
+        const parsed = SessionDuplicateRequestSchema.parse(await ctx.readJsonBody());
+        const sourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
+        if (!sourceRow) {
+          ctx.sendJson(404, { ok: false, error: `Session "${sourceSessionId}" not found` });
+          return true;
+        }
+        const now = Date.now();
+        const newSessionId = `sess_copy_${randomUUID().slice(0, 10)}`;
+        const sourceTitle = sourceRow.session.role?.trim() || sourceRow.session.harnessId;
+        const newRole = parsed.title?.trim() || `${sourceTitle} (Copy)`;
+        const copiedEntries =
+          parsed.includeTranscript === false
+            ? []
+            : daemon.transcripts.copyTranscript(sourceSessionId, newSessionId, {
+                scopeId: `session:${newSessionId}`,
+              });
+        const pendingHandoffContext =
+          copiedEntries.length > 0
+            ? buildTranscriptHandoffPrompt(
+                sourceRow.session,
+                copiedEntries,
+                sourceRow.session.modelTarget,
+                "manual",
+              )
+            : undefined;
+        const newRecord: SessionRecord = {
+          sessionId: newSessionId,
+          harnessId: sourceRow.session.harnessId,
+          runtimeTier: sourceRow.session.runtimeTier,
+          modelTarget: sourceRow.session.modelTarget,
+          cwd: sourceRow.session.cwd,
+          workspaceMode: sourceRow.session.workspaceMode,
+          status: "idle",
+          role: newRole,
+          createdAt: now,
+          updatedAt: now,
+        };
+        daemon.sessions.upsert(newRecord, {
+          mode: "session",
+          scopeId: `session:${newSessionId}`,
+          metadata: {
+            plexusOwnedNativeSession: true,
+            duplicatedFromSessionId: sourceSessionId,
+            ...(pendingHandoffContext ? { pendingHandoffContext } : {}),
+          },
+        });
+        daemon.transcripts.append(
+          {
+            sessionId: newSessionId,
+            timestamp: now,
+            kind: "system_notice",
+            code: "session_duplicated",
+            message: `Duplicated from "${sourceTitle}"`,
+            metadata: { sourceSessionId },
+          },
+          { scopeId: `session:${newSessionId}` },
+        );
+        daemon.bus.publish({
+          scope: `session:${newSessionId}`,
+          type: "session.updated",
+          senderId: newSessionId,
+          payload: { session: newRecord },
+        });
+        ctx.sendJson(201, {
+          ok: true,
+          session: newRecord,
+          entries: daemon.transcripts.list(newSessionId),
+        });
+      } catch (err) {
+        ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
       return true;
     }
 

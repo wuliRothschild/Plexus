@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight } from "lucide-react";
+import { AlertTriangle, ArrowDown, ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import type { SessionTranscriptEntry } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
@@ -17,6 +17,7 @@ export interface SessionTranscriptListProps {
   entries: SessionTranscriptEntry[];
   fallbackStreamText?: string;
   isRunning?: boolean;
+  onBranchFromTurn?: (turnIndex: number) => Promise<void> | void;
 }
 
 type DisplayTranscriptItem = SessionTranscriptEntry | MergedToolCallItem;
@@ -88,21 +89,38 @@ function UserMessageCard({
   expandLabel,
   collapseLabel,
   retryBadgePrefix,
+  branchFromTurnLabel,
+  onBranchFromTurn,
   onPreviewImage,
 }: {
   item: Extract<SessionTranscriptEntry, { kind: "user_message" }>;
   expandLabel: string;
   collapseLabel: string;
   retryBadgePrefix: string;
+  branchFromTurnLabel: string;
+  onBranchFromTurn?: (turnIndex: number) => Promise<void> | void;
   onPreviewImage: (src: string, alt: string) => void;
 }) {
   const long = isLongPrompt(item.text);
   const [expanded, setExpanded] = useState(false);
   const hasSkills = Boolean(item.skills && item.skills.length > 0);
   const hasRetry = typeof item.retryCount === "number" && item.retryCount > 0;
+  const canBranch = Boolean(onBranchFromTurn && typeof item.turnIndex === "number");
 
   return (
     <div className="sc-user-card" data-testid="session-user-message">
+      {canBranch ? (
+        <button
+          type="button"
+          className="sc-turn-branch-btn"
+          data-testid={`session-branch-turn-${item.turnIndex}`}
+          title={branchFromTurnLabel}
+          onClick={() => void onBranchFromTurn?.(item.turnIndex!)}
+        >
+          <GitBranch size={11} />
+          <span>{branchFromTurnLabel}</span>
+        </button>
+      ) : null}
       {hasSkills || hasRetry ? (
         <div className="plexus-row-gap" style={{ gap: 4, marginBottom: 6, flexWrap: "wrap" }}>
           {item.skills?.map((s) => (
@@ -154,6 +172,7 @@ export function SessionTranscriptList({
   entries,
   fallbackStreamText = "",
   isRunning = false,
+  onBranchFromTurn,
 }: SessionTranscriptListProps) {
   const locale = usePlexusStore((s) => s.locale);
   const msg = getMessages(locale).sessions;
@@ -221,6 +240,8 @@ export function SessionTranscriptList({
                     expandLabel={msg.expandPrompt}
                     collapseLabel={msg.collapsePrompt}
                     retryBadgePrefix={msg.retryBadgePrefix}
+                    branchFromTurnLabel={msg.branchFromTurnBtn}
+                    onBranchFromTurn={onBranchFromTurn}
                     onPreviewImage={(src, alt) => setLightboxImage({ src, alt })}
                   />
                 );

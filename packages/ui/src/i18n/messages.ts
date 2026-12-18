@@ -31,6 +31,15 @@ export interface PlexusMessages {
     connectBtn: string;
     refreshBtn: string;
     newWorkflowBtn: string;
+    createMenuWorkflow: string;
+    createMenuSession: string;
+    createMenuGroup: string;
+    createMenuKanban: string;
+    createMenuTeam: string;
+    runningSessionsLabel: string;
+    runningSessionsTitle: string;
+    createKanbanModalTitle: string;
+    createTeamModalTitle: string;
     statusRunning: string;
     statusTokens: string;
     statusProviders: string;
@@ -452,6 +461,22 @@ export interface PlexusMessages {
     copySessionId: string;
     copiedSessionId: string;
     deletedNotice: string;
+    newSessionBtn: string;
+    newSessionTitle: string;
+    sessionNameLabel: string;
+    sessionNamePlaceholder: string;
+    sessionCwdLabel: string;
+    sessionSystemPromptLabel: string;
+    createSessionBtn: string;
+    renameBtn: string;
+    branchBtn: string;
+    branchFromTurnBtn: string;
+    duplicateBtn: string;
+    createdNotice: string;
+    renamedNotice: string;
+    branchedNotice: string;
+    duplicatedNotice: string;
+    runningCountLabel: string;
   };
   providers: {
     title: string;
@@ -647,6 +672,7 @@ export interface PlexusMessages {
     runtimeLimitsTitle: string;
     bridgeMaxConcurrentLabel: string;
     bridgeMaxActiveLabel: string;
+    bridgeDefaultTimeoutLabel: string;
     gatewayFirstByteTimeoutLabel: string;
     gatewayStreamIdleTimeoutLabel: string;
     gatewayNonStreamTimeoutLabel: string;
@@ -713,6 +739,15 @@ const ZH_CN: PlexusMessages = {
     connectBtn: "连接",
     refreshBtn: "刷新",
     newWorkflowBtn: "新建",
+    createMenuWorkflow: "新建工作流",
+    createMenuSession: "新建会话",
+    createMenuGroup: "新建群组",
+    createMenuKanban: "新建看板",
+    createMenuTeam: "新建团队",
+    runningSessionsLabel: "{count} 运行中会话",
+    runningSessionsTitle: "查看正在运行的会话",
+    createKanbanModalTitle: "新建看板",
+    createTeamModalTitle: "新建团队任务",
     statusRunning: "运行中",
     statusTokens: "Tokens",
     statusProviders: "提供方",
@@ -1151,6 +1186,22 @@ const ZH_CN: PlexusMessages = {
     copySessionId: "复制会话 ID",
     copiedSessionId: "已复制会话 ID",
     deletedNotice: "已删除会话",
+    newSessionBtn: "新建会话",
+    newSessionTitle: "新建会话",
+    sessionNameLabel: "会话名称（可选）",
+    sessionNamePlaceholder: "例如：架构排查 / 代码评审",
+    sessionCwdLabel: "工作目录",
+    sessionSystemPromptLabel: "附加系统提示词（可选）",
+    createSessionBtn: "创建会话",
+    renameBtn: "重命名",
+    branchBtn: "分支",
+    branchFromTurnBtn: "从此分支",
+    duplicateBtn: "复制会话",
+    createdNotice: "已创建新会话",
+    renamedNotice: "已重命名会话",
+    branchedNotice: "已创建分支会话",
+    duplicatedNotice: "已复制会话",
+    runningCountLabel: "{count} 运行中",
   },
   providers: {
     title: "模型与运行时",
@@ -1346,6 +1397,7 @@ const ZH_CN: PlexusMessages = {
     runtimeLimitsTitle: "子代理并发与网关超时",
     bridgeMaxConcurrentLabel: "Bridge 单调用方并发上限（排队+运行，0 = 无限制）",
     bridgeMaxActiveLabel: "Bridge 同时执行槽位上限（0 = 不限，超出自动排队）",
+    bridgeDefaultTimeoutLabel: "Bridge 单轮硬超时上限（ms，0 = 无限制）",
     gatewayFirstByteTimeoutLabel: "流式首字 / 深度思考等待超时（ms，0 = 无限制）",
     gatewayStreamIdleTimeoutLabel: "流式传输中段空闲超时（ms，0 = 无限制）",
     gatewayNonStreamTimeoutLabel: "非流式响应超时（ms，0 = 无限制）",
@@ -1412,6 +1464,15 @@ const EN: PlexusMessages = {
     connectBtn: "Connect",
     refreshBtn: "Refresh",
     newWorkflowBtn: "New",
+    createMenuWorkflow: "New Workflow",
+    createMenuSession: "New Session",
+    createMenuGroup: "New Group",
+    createMenuKanban: "New Kanban Board",
+    createMenuTeam: "New Team Run",
+    runningSessionsLabel: "{count} running",
+    runningSessionsTitle: "View running sessions",
+    createKanbanModalTitle: "New Kanban Board",
+    createTeamModalTitle: "New Team Run",
     statusRunning: "Running",
     statusTokens: "Tokens",
     statusProviders: "Providers",
@@ -1850,6 +1911,22 @@ const EN: PlexusMessages = {
     copySessionId: "Copy Session ID",
     copiedSessionId: "Copied session ID",
     deletedNotice: "Session deleted",
+    newSessionBtn: "New Session",
+    newSessionTitle: "New Session",
+    sessionNameLabel: "Session Name (optional)",
+    sessionNamePlaceholder: "e.g. Architecture Review",
+    sessionCwdLabel: "Workspace Directory",
+    sessionSystemPromptLabel: "Additional System Prompt (optional)",
+    createSessionBtn: "Create Session",
+    renameBtn: "Rename",
+    branchBtn: "Branch",
+    branchFromTurnBtn: "Branch from here",
+    duplicateBtn: "Duplicate",
+    createdNotice: "Session created",
+    renamedNotice: "Session renamed",
+    branchedNotice: "Branched session created",
+    duplicatedNotice: "Session duplicated",
+    runningCountLabel: "{count} running",
   },
   providers: {
     title: "Models & Runtimes",
@@ -2045,6 +2122,7 @@ const EN: PlexusMessages = {
     runtimeLimitsTitle: "Bridge Concurrency & Gateway Timeouts",
     bridgeMaxConcurrentLabel: "Bridge max queued + running per caller (0 = unlimited)",
     bridgeMaxActiveLabel: "Bridge max active slots per caller (0 = unlimited; excess queues FIFO)",
+    bridgeDefaultTimeoutLabel: "Bridge per-turn wall-clock timeout (ms, 0 = unlimited)",
     gatewayFirstByteTimeoutLabel: "Streaming first-byte / deep reasoning timeout (ms, 0 = unlimited)",
     gatewayStreamIdleTimeoutLabel: "Mid-stream chunk idle timeout (ms, 0 = unlimited)",
     gatewayNonStreamTimeoutLabel: "Non-streaming response timeout (ms, 0 = unlimited)",

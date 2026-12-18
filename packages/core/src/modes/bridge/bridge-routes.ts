@@ -27,6 +27,13 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
         return true;
       }
 
+      if (ctx.pathname === "/api/bridge/run" && ctx.method === "POST") {
+        const body = await ctx.readJsonBody();
+        const result = await service.run(body);
+        ctx.sendJson(200, { ok: true, ...result });
+        return true;
+      }
+
       if (ctx.pathname === "/api/bridge/tasks" && ctx.method === "GET") {
         const caller = ctx.url.searchParams.get("caller") ?? undefined;
         const status = (ctx.url.searchParams.get("status") ?? undefined) as BridgeTaskStatus | undefined;
@@ -116,7 +123,20 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
           turnsCompleted: task.turnsCompleted,
           result: task.lastResult ?? "",
           ...(task.lastError ? { error: task.lastError } : {}),
+          ...(task.worktreePath ? { worktreePath: task.worktreePath } : {}),
+          ...(task.workspaceStatus ? { workspaceStatus: task.workspaceStatus } : {}),
+          ...(task.filesChanged ? { filesChanged: task.filesChanged } : {}),
+          ...(task.diffStat !== undefined ? { diffStat: task.diffStat } : {}),
         });
+        return true;
+      }
+
+      const taskMergeMatch = /^\/api\/bridge\/tasks\/([^/]+)\/merge$/.exec(ctx.pathname);
+      if (taskMergeMatch && ctx.method === "POST") {
+        const ref = decodeURIComponent(taskMergeMatch[1]!);
+        const body = await ctx.readJsonBody();
+        const res = await service.merge(ref, body);
+        ctx.sendJson(200, { ok: res.merge.ok, ...res });
         return true;
       }
 

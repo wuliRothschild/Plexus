@@ -304,6 +304,12 @@ export const BRIDGE_EVENT_PRIORITY: Record<BridgeEventKind, number> = {
   spawned: 9,
 };
 
+export const BridgeWorkspaceModeSchema = z.enum(["inherit", "worktree", "share"]);
+export type BridgeWorkspaceMode = z.infer<typeof BridgeWorkspaceModeSchema>;
+
+export const BridgeWorkspaceStatusSchema = z.enum(["active", "merged", "conflict", "discarded", "cleaned"]);
+export type BridgeWorkspaceStatus = z.infer<typeof BridgeWorkspaceStatusSchema>;
+
 export const BridgeTaskRecordSchema = z
   .object({
     taskId: z.string().min(1).max(128),
@@ -317,13 +323,20 @@ export const BridgeTaskRecordSchema = z
     effort: z.string().max(32).optional(),
     tier: BridgePermissionTierSchema,
     cwd: z.string().min(1).max(1_024),
+    workspaceMode: BridgeWorkspaceModeSchema.default("inherit").optional(),
+    worktreePath: z.string().max(1_024).optional(),
+    repoRoot: z.string().max(1_024).optional(),
+    baseCommit: z.string().max(128).optional(),
+    workspaceStatus: BridgeWorkspaceStatusSchema.optional(),
+    filesChanged: z.array(z.string().max(1_024)).optional(),
+    diffStat: z.string().optional(),
     status: BridgeTaskStatusSchema,
     stalled: z.boolean().default(false),
     turnsCompleted: z.number().int().nonnegative().default(0),
     queuedMessages: z.number().int().nonnegative().default(0),
     lastResult: z.string().optional(),
     lastError: z.string().optional(),
-    timeoutMs: z.number().int().positive().optional(),
+    timeoutMs: z.number().int().nonnegative().optional(),
     createdAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
   })
@@ -352,24 +365,40 @@ export const BridgeSpawnRequestSchema = z
     harnessId: HarnessIdSchema.optional(),
     prompt: z.string().min(1),
     cwd: z.string().min(1).max(1_024).optional(),
+    workspaceMode: BridgeWorkspaceModeSchema.optional(),
     caller: z.string().min(1).max(256).optional(),
     name: z.string().min(1).max(128).optional(),
     role: z.string().min(1).max(128).optional(),
     model: z.string().max(512).optional(),
     effort: z.string().max(32).optional(),
     tier: BridgePermissionTierSchema.optional(),
-    timeoutMs: z.number().int().positive().max(86_400_000).optional(),
+    timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
     systemPrompt: z.string().optional(),
   })
   .strict();
 export type BridgeSpawnRequest = z.infer<typeof BridgeSpawnRequestSchema>;
+
+export const BridgeRunRequestSchema = BridgeSpawnRequestSchema.extend({
+  waitTimeoutMs: z.number().int().nonnegative().max(1_800_000).optional(),
+}).strict();
+export type BridgeRunRequest = z.infer<typeof BridgeRunRequestSchema>;
+
+export const BridgeMergeRequestSchema = z
+  .object({
+    caller: z.string().min(1).max(256).optional(),
+    dryRun: z.boolean().default(false),
+    cleanup: z.boolean().default(true),
+    discard: z.boolean().default(false),
+  })
+  .strict();
+export type BridgeMergeRequest = z.infer<typeof BridgeMergeRequestSchema>;
 
 export const BridgeSendRequestSchema = z
   .object({
     prompt: z.string().optional(),
     tier: BridgePermissionTierSchema.optional(),
     caller: z.string().min(1).max(256).optional(),
-    timeoutMs: z.number().int().positive().max(86_400_000).optional(),
+    timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
   })
   .strict();
 export type BridgeSendRequest = z.infer<typeof BridgeSendRequestSchema>;
@@ -397,7 +426,10 @@ export const BridgeWaitRequestSchema = z
   .object({
     caller: z.string().min(1).max(256).optional(),
     taskIds: z.array(z.string().min(1).max(128)).optional(),
-    timeoutMs: z.number().int().nonnegative().max(600_000).default(30_000),
+    timeoutMs: z.number().int().nonnegative().max(1_800_000).default(30_000),
+    waitAll: z.boolean().optional(),
+    includeResults: z.boolean().optional(),
+    consumeInbox: z.boolean().optional(),
   })
   .strict();
 export type BridgeWaitRequest = z.infer<typeof BridgeWaitRequestSchema>;

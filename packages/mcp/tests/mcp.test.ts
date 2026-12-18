@@ -241,10 +241,75 @@ describe("@plexus/mcp thin MCP server contract", () => {
 
     const bridgeWait = await client.callTool({
       name: "plexus_bridge",
-      arguments: { action: "wait", caller: "claude:sess-9", timeoutMs: 500 },
+      arguments: {
+        action: "wait",
+        caller: "claude:sess-9",
+        timeoutMs: 500,
+        waitAll: true,
+        consumeInbox: true,
+      },
     });
     expect(bridgeWait.isError).toBeFalsy();
     expect(seenRequests.at(-1)!.url).toBe("/api/bridge/wait");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      caller: "claude:sess-9",
+      timeoutMs: 500,
+      waitAll: true,
+      includeResults: true,
+      consumeInbox: true,
+    });
+
+    const bridgeRun = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "run",
+        harnessId: "codex",
+        prompt: "Audit parser",
+        cwd: ".",
+        workspaceMode: "worktree",
+        waitTimeoutMs: 60_000,
+        caller: "claude:sess-9",
+      },
+    });
+    expect(bridgeRun.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/run");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      harnessId: "codex",
+      prompt: "Audit parser",
+      workspaceMode: "worktree",
+      waitTimeoutMs: 60_000,
+    });
+
+    const bridgeMerge = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "merge",
+        taskId: "bt_codex_1234",
+        dryRun: true,
+        cleanup: false,
+        caller: "claude:sess-9",
+      },
+    });
+    expect(bridgeMerge.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/tasks/bt_codex_1234/merge");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      caller: "claude:sess-9",
+      dryRun: true,
+      cleanup: false,
+    });
+
+    // Every parameter on all 9 MCP tools must carry a non-empty JSON Schema description.
+    for (const tool of listedTools.tools) {
+      const props = (tool.inputSchema as { properties?: Record<string, { description?: string }> })
+        .properties;
+      expect(props).toBeDefined();
+      for (const [field, schema] of Object.entries(props ?? {})) {
+        expect(
+          schema.description?.trim().length,
+          `${tool.name}.${field} must have a non-empty .describe(...)`,
+        ).toBeGreaterThan(0);
+      }
+    }
 
     const bridgeInbox = await client.callTool({
       name: "plexus_bridge",

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -11,6 +11,7 @@ import type {
 } from "@plexus/protocol";
 import type { CreateWorkflowCausalityGraph, WorkflowRunState } from "@plexus/workflow-engine/projections";
 import {
+  CreateSessionModal,
   ModelSwitchModal,
   ResizableSplitter,
   SessionComposer,
@@ -852,5 +853,128 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
       />,
     );
     expect(screen.getAllByText(/stepfun\/step-5\$max/).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("supports session rename, branch, per-turn branch, duplicate, live running count, and CreateSessionModal", async () => {
+    const onRenameSession = vi.fn();
+    const onBranchSession = vi.fn();
+    const onDuplicateSession = vi.fn();
+    const onCreateSession = vi.fn();
+
+    const runningSess: SessionRecord = {
+      sessionId: "sess-run-1",
+      harnessId: "dsh",
+      runtimeTier: "L1",
+      modelTarget: { harnessId: "dsh", providerId: "deepseek", modelId: "deepseek-chat" },
+      cwd: "/repo",
+      workspaceMode: "inherit",
+      status: "running",
+      role: "Primary Researcher",
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const idleSess: SessionRecord = {
+      ...runningSess,
+      sessionId: "sess-idle-2",
+      status: "idle",
+      role: "Backup Reviewer",
+    };
+    const entries: SessionTranscriptEntry[] = [
+      {
+        id: "u1",
+        seq: 1,
+        sessionId: "sess-run-1",
+        turnIndex: 0,
+        timestamp: 1001,
+        kind: "user_message",
+        text: "Investigate timeout behavior",
+      },
+      {
+        id: "t1",
+        seq: 2,
+        sessionId: "sess-run-1",
+        turnIndex: 0,
+        timestamp: 1002,
+        kind: "text",
+        text: "Found undici 300s headersTimeout.",
+      },
+    ];
+
+    render(
+      <SessionInspectorView
+        sessions={[runningSess, idleSess]}
+        activeSessionId="sess-run-1"
+        sessionStreams={{}}
+        transcripts={{ "sess-run-1": entries }}
+        hideSessionRail
+        onCreateSession={onCreateSession}
+        onRenameSession={onRenameSession}
+        onBranchSession={onBranchSession}
+        onDuplicateSession={onDuplicateSession}
+      />,
+    );
+
+    expect(screen.getByTestId("sessions-running-count")).toHaveTextContent("1 运行中");
+
+    // Rename inline
+    fireEvent.click(screen.getByTestId("session-rename-btn"));
+    const renameInput = screen.getByTestId("session-rename-input");
+    fireEvent.change(renameInput, { target: { value: "Gateway Investigator" } });
+    fireEvent.submit(renameInput.closest("form")!);
+    expect(onRenameSession).toHaveBeenCalledWith("sess-run-1", "Gateway Investigator");
+
+    // Whole-session branch & duplicate
+    fireEvent.click(screen.getByTestId("session-branch-btn"));
+    expect(onBranchSession).toHaveBeenCalledWith("sess-run-1");
+    await waitFor(() => expect(screen.getByTestId("session-duplicate-btn")).not.toBeDisabled());
+
+    fireEvent.click(screen.getByTestId("session-duplicate-btn"));
+    expect(onDuplicateSession).toHaveBeenCalledWith("sess-run-1");
+    await waitFor(() => expect(screen.getByTestId("session-branch-btn")).not.toBeDisabled());
+
+    // Per-turn branch
+    fireEvent.click(screen.getByTestId("session-branch-turn-0"));
+    expect(onBranchSession).toHaveBeenCalledWith("sess-run-1", { upToTurnIndex: 0 });
+
+    cleanup();
+
+    // CreateSessionModal creates standalone session via RuntimeModelSelector
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const catalog: RuntimeModelCatalogEntry[] = [
+      {
+        harnessId: "antigravity",
+        displayName: "Google Antigravity",
+        available: true,
+        isDefaultExternal: false,
+        models: [
+          {
+            value: "antigravity:antigravity/gemini-4-neon-high",
+            label: "Gemini 4 Neon High",
+            providerId: "antigravity",
+            modelId: "gemini-4-neon-high",
+            source: "native",
+          },
+        ],
+      },
+    ];
+    render(
+      <CreateSessionModal
+        open
+        defaultCwd="/workspace"
+        runtimeCatalog={catalog}
+        onCreate={onCreate}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByTestId("create-session-title-input"), {
+      target: { value: "Antigravity Continuity Check" },
+    });
+    fireEvent.click(screen.getByTestId("create-session-submit-btn"));
+    await Promise.resolve();
+    expect(onCreate).toHaveBeenCalledWith({
+      model: "antigravity:antigravity/gemini-4-neon-high",
+      title: "Antigravity Continuity Check",
+      cwd: "/workspace",
+    });
   });
 });

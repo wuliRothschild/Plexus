@@ -309,6 +309,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     effort TEXT,
     tier TEXT NOT NULL,
     cwd TEXT NOT NULL,
+    workspace_mode TEXT NOT NULL DEFAULT 'inherit',
+    worktree_path TEXT,
+    repo_root TEXT,
+    base_commit TEXT,
+    workspace_status TEXT,
+    files_changed_json TEXT,
+    diff_stat TEXT,
     status TEXT NOT NULL,
     stalled INTEGER NOT NULL DEFAULT 0,
     turns_completed INTEGER NOT NULL DEFAULT 0,
@@ -471,6 +478,33 @@ export class PlexusDatabase {
       const interactionColNames = new Set(interactionCols.map((c) => c.name));
       if (!interactionColNames.has("meta_json")) {
         this.db.exec(`ALTER TABLE plexus_interactions ADD COLUMN meta_json TEXT`);
+      }
+      const bridgeTaskCols = this.db
+        .prepare(`PRAGMA table_info(plexus_bridge_tasks)`)
+        .all() as Array<{ name?: string }>;
+      const bridgeColNames = new Set(bridgeTaskCols.map((c) => c.name));
+      if (!bridgeColNames.has("workspace_mode")) {
+        this.db.exec(
+          `ALTER TABLE plexus_bridge_tasks ADD COLUMN workspace_mode TEXT NOT NULL DEFAULT 'inherit'`,
+        );
+      }
+      if (!bridgeColNames.has("worktree_path")) {
+        this.db.exec(`ALTER TABLE plexus_bridge_tasks ADD COLUMN worktree_path TEXT`);
+      }
+      if (!bridgeColNames.has("repo_root")) {
+        this.db.exec(`ALTER TABLE plexus_bridge_tasks ADD COLUMN repo_root TEXT`);
+      }
+      if (!bridgeColNames.has("base_commit")) {
+        this.db.exec(`ALTER TABLE plexus_bridge_tasks ADD COLUMN base_commit TEXT`);
+      }
+      if (!bridgeColNames.has("workspace_status")) {
+        this.db.exec(`ALTER TABLE plexus_bridge_tasks ADD COLUMN workspace_status TEXT`);
+      }
+      if (!bridgeColNames.has("files_changed_json")) {
+        this.db.exec(`ALTER TABLE plexus_bridge_tasks ADD COLUMN files_changed_json TEXT`);
+      }
+      if (!bridgeColNames.has("diff_stat")) {
+        this.db.exec(`ALTER TABLE plexus_bridge_tasks ADD COLUMN diff_stat TEXT`);
       }
     });
   }

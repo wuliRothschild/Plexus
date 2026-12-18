@@ -471,6 +471,93 @@ export function ensureDshSessionIsolationPatch(opts: {
 }
 
 export const PLEXUS_DSH_GATEWAY_API_KEY_ENV = "PLEXUS_GATEWAY_API_KEY";
+export const ANTIGRAVITY_ISOLATED_APP_DATA_NAME = "antigravity-plexus";
+
+const ANTIGRAVITY_GEMINI_AUTH_FILES = [
+  "google_accounts.json",
+  "installation_id",
+  "settings.json",
+] as const;
+
+const ANTIGRAVITY_APP_AUTH_SOURCES = [
+  { subdir: "antigravity-acp", files: ["acp_token.json", "settings.json"] },
+  { subdir: "antigravity-cli", files: ["antigravity-oauth-token", "settings.json"] },
+] as const;
+
+function copyFileIfChanged(srcPath: string, dstPath: string): void {
+  if (!existsSync(srcPath)) return;
+  try {
+    const srcStat = statSync(srcPath);
+    if (!srcStat.isFile()) return;
+    let needsCopy = true;
+    try {
+      const dstStat = lstatSync(dstPath);
+      if (dstStat.isSymbolicLink()) {
+        unlinkSync(dstPath);
+      } else if (
+        dstStat.isFile() &&
+        dstStat.size === srcStat.size &&
+        Math.abs(dstStat.mtimeMs - srcStat.mtimeMs) < 1_000
+      ) {
+        needsCopy = false;
+      }
+    } catch {
+      // Destination does not exist yet.
+    }
+    if (needsCopy) {
+      mkdirSync(dirname(dstPath), { recursive: true });
+      copyFileSync(srcPath, dstPath);
+      utimesSync(dstPath, srcStat.atime, srcStat.mtime);
+    }
+  } catch {
+    // Skip transient locked/missing auth files cleanly.
+  }
+}
+
+/**
+ * Provisions a private Antigravity `--gemini-dir` / `--app-data-dir` overlay under
+ * `<harnessStateDir>/<harnessId>/gemini/antigravity-plexus` copying only read-only auth
+ * metadata from `~/.gemini` so Plexus-owned Antigravity sessions stay completely invisible
+ * to Antigravity Desktop UI while retaining OAuth credentials.
+ */
+export function ensureAntigravityIsolatedOverlay(opts: {
+  harnessStateDir: string;
+  harnessId?: string;
+  userHomeDir?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}): {
+  isolatedGeminiDir: string;
+  isolatedAppDataDir: string;
+  isolatedBrainDir: string;
+  appDataDirName: string;
+} {
+  const userHome = resolveUserHome(opts.baseEnv, opts.userHomeDir);
+  const safeId = sanitizePathSegment(opts.harnessId ?? "antigravity", "antigravity");
+  const sourceGeminiDir = join(userHome, ".gemini");
+  const isolatedGeminiDir = resolve(opts.harnessStateDir, safeId, "gemini");
+  const isolatedAppDataDir = join(isolatedGeminiDir, ANTIGRAVITY_ISOLATED_APP_DATA_NAME);
+  const isolatedBrainDir = join(isolatedAppDataDir, "brain");
+
+  mkdirSync(isolatedBrainDir, { recursive: true });
+
+  for (const fileName of ANTIGRAVITY_GEMINI_AUTH_FILES) {
+    copyFileIfChanged(join(sourceGeminiDir, fileName), join(isolatedGeminiDir, fileName));
+  }
+  for (const src of ANTIGRAVITY_APP_AUTH_SOURCES) {
+    for (const fileName of src.files) {
+      const dstPath = join(isolatedAppDataDir, fileName);
+      if (fileName === "settings.json" && existsSync(dstPath)) continue;
+      copyFileIfChanged(join(sourceGeminiDir, src.subdir, fileName), dstPath);
+    }
+  }
+
+  return {
+    isolatedGeminiDir,
+    isolatedAppDataDir,
+    isolatedBrainDir,
+    appDataDirName: ANTIGRAVITY_ISOLATED_APP_DATA_NAME,
+  };
+}
 const DSH_VALID_MODALITIES = new Set(["text", "image"]);
 const DSH_STANDARD_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const DSH_GEMINI_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"] as const;
@@ -946,6 +1033,47 @@ export function resolveHarnessSessionIsolation(
       isolatedStateDir,
       isolatedSessionsDir: dataDir,
       sourceHomeDir: join(userHome, ".config", "opencode"),
+    };
+  }
+
+  if (family === "antigravity") {
+    const hasExplicitGeminiDir = baseArgs.some(
+      (a) =>
+        a === "--gemini-dir" ||
+        a === "--gemini_dir" ||
+        a.startsWith("--gemini-dir=") ||
+        a.startsWith("--gemini_dir="),
+    );
+    const hasExplicitAppDataDir = baseArgs.some(
+      (a) =>
+        a === "--app-data-dir" ||
+        a === "--app_data_dir" ||
+        a.startsWith("--app-data-dir=") ||
+        a.startsWith("--app_data_dir="),
+    );
+    if (hasExplicitGeminiDir || hasExplicitAppDataDir) {
+      return { family, kind: "none", args: baseArgs, envOverrides: {} };
+    }
+    const overlay = ensureAntigravityIsolatedOverlay({
+      harnessStateDir: stateRoot,
+      harnessId: safeId,
+      userHomeDir: userHome,
+      baseEnv,
+    });
+    return {
+      family,
+      kind: "overlay-home",
+      args: [
+        ...baseArgs,
+        "--gemini-dir",
+        overlay.isolatedGeminiDir,
+        "--app-data-dir",
+        overlay.appDataDirName,
+      ],
+      envOverrides: {},
+      isolatedStateDir: overlay.isolatedAppDataDir,
+      isolatedSessionsDir: overlay.isolatedBrainDir,
+      sourceHomeDir: join(userHome, ".gemini"),
     };
   }
 

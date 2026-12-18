@@ -42,12 +42,14 @@ export function renderBridgeGuide(
   const dispatchLines =
     policy.mode === "native"
       ? [
-          '  plexus spawn <harness> "Review auth diff." --tier read --name rev',
-          '  plexus spawn --model <harness:provider/model$effort> "Inspect parser edge cases."',
+          '  plexus run <harness> "Review auth diff." --tier read  # one-shot spawn + wait + result',
+          '  plexus spawn <harness> "Implement parser." --worktree --name parser',
+          '  plexus spawn --model <harness:provider/model$effort> "Inspect edge cases."',
           "  plexus spawn <harness> -f task.md                    # read prompt from file (`-` for stdin)",
         ]
       : [
-          '  plexus spawn "Inspect parser edge cases."            # routes to configured default target',
+          '  plexus run "Inspect parser edge cases."              # one-shot on default target',
+          '  plexus spawn "Implement parser." --worktree --name parser',
           '  plexus spawn <harness> "Review auth diff." --tier read --name rev',
           "  plexus spawn -f task.md                              # read prompt from file (`-` for stdin)",
         ];
@@ -58,12 +60,13 @@ export function renderBridgeGuide(
     "",
     "Dispatch",
     ...dispatchLines,
-    "  Options: --harness, --model, --effort, --tier <read|work|full>, --name, --role, --cwd, --timeout 30m",
-    "  plexus models [--refresh]                            # list configured harnesses and models",
+    "  Options: --harness, --model, --effort, --tier <read|work|full>, --worktree, --name, --role, --cwd, --timeout <0=unlimited>",
+    "  plexus models [--refresh]                            # list configured harnesses, models, and live gateway health",
     "",
-    "Wait and collect",
-    "  plexus wait [--timeout 5m] [--task <id|alias>]       # blocks without consuming cursors",
+    "Wait, collect, and merge",
+    "  plexus wait [--wait-all] [--include-results] [--consume-inbox] [--timeout 5m] [--task <id|alias>]",
     "  plexus inbox [--max-tokens 4500] [--task <id|alias>] # collects unread events exact-once",
+    "  plexus merge <id|alias> [--dry-run] [--discard] [--no-cleanup] # inspect/apply/discard detached worktree",
     `  Host cadence (${host}): ${cadence}`,
     "  Exit codes: 0 ready/success, 1 error, 3 wait timed out, 4 nothing unread and nothing running.",
     "",

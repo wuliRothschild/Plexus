@@ -12,6 +12,8 @@ export const MAX_HANDOFF_BUDGET_RATIO = 0.8;
 export const DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER = 65535;
 /** Default simultaneously executing bridge tasks per caller (`0` = unlimited active slots). */
 export const DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER = 0;
+/** Default per-turn wall-clock timeout for bridge tasks in ms (`0` = unlimited). */
+export const DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS = 0;
 
 /** Default gateway timeouts in milliseconds (`0` = unlimited / no premature cutoff). */
 export const DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS = 0;
@@ -39,6 +41,13 @@ export const BridgeRuntimeSettingsSchema = z
       .min(0)
       .max(1_000_000)
       .default(DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER),
+    /** Default per-turn wall-clock timeout in ms (`0` = unlimited; no premature kill while progressing). */
+    defaultTimeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(86_400_000)
+      .default(DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS),
   })
   .strict();
 export type BridgeRuntimeSettings = z.infer<typeof BridgeRuntimeSettingsSchema>;
@@ -47,6 +56,7 @@ export function defaultBridgeRuntimeSettings(): BridgeRuntimeSettings {
   return {
     maxConcurrentPerCaller: DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
     maxActivePerCaller: DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
+    defaultTimeoutMs: DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS,
   };
 }
 

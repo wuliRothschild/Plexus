@@ -363,6 +363,7 @@ describe("Antigravity L1 Connect JSON, CLI fallback & strict sovereignty", () =>
 
     const adapter = new AntigravityHarnessAdapter({
       env: {},
+      useAcp: false,
       appDataDir,
       pollIntervalMs: 15,
       pollTimeoutMs: 5_000,
@@ -411,69 +412,17 @@ describe("Antigravity L1 Connect JSON, CLI fallback & strict sovereignty", () =>
     expect(sidecarCalls[0]).not.toHaveProperty("model");
   });
 
-  it("omits model 'default', unwraps top-level GetConversation, extracts transcript reply, and auto-archives ephemeral fallback conversations", async () => {
+  it("fails explicitly instead of creating and deleting throwaway conversations when no in-place continuation channel is available", async () => {
     const appDataDir = mkdtempSync(join(tmpdir(), "plexus-agy-fb-"));
     cleanups.push(() => rmSync(appDataDir, { recursive: true, force: true }));
 
-    const createBodies: Array<Record<string, unknown>> = [];
-    const archivedIds: string[] = [];
-    const turnConvId = "ephemeral-turn-conv-9";
+    const methodsCalled: string[] = [];
 
     const lsServer = createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (c: Buffer) => chunks.push(c));
-      req.on("end", () => {
-        const body = chunks.length
-          ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>)
-          : {};
-        const method = (req.url ?? "").replace("/product.v1.ConversationService/", "");
-
-        if (method === "SendMessage") {
-          res.writeHead(404, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ code: "unimplemented" }));
-          return;
-        }
-        if (method === "CreateConversation") {
-          createBodies.push(body);
-          const logsDir = join(appDataDir, "brain", turnConvId, ".system_generated", "logs");
-          mkdirSync(logsDir, { recursive: true });
-          writeFileSync(
-            join(logsDir, "transcript.jsonl"),
-            `${JSON.stringify({
-              step_index: 1,
-              source: "MODEL",
-              type: "PLANNER_RESPONSE",
-              content: "Real answer from fallback transcript",
-              input_tokens: 22,
-              output_tokens: 11,
-            })}\n`,
-          );
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ id: turnConvId }));
-          return;
-        }
-        if (method === "GetConversation") {
-          // Top-level Conversation payload (no nested `conversation` property).
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              id: turnConvId,
-              state: { summary: "User echoed prompt", runState: "RUN_STATE_IDLE" },
-            }),
-          );
-          return;
-        }
-        if (method === "UpdateConversation") {
-          if (body.archived === true && typeof body.conversationId === "string") {
-            archivedIds.push(body.conversationId);
-          }
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: true }));
-          return;
-        }
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end("{}");
-      });
+      const method = (req.url ?? "").replace("/product.v1.ConversationService/", "");
+      methodsCalled.push(method);
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: "unimplemented" }));
     });
     await new Promise<void>((r) => lsServer.listen(0, "127.0.0.1", () => r()));
     cleanups.push(() => new Promise<void>((r) => lsServer.close(() => r())));
@@ -508,21 +457,139 @@ describe("Antigravity L1 Connect JSON, CLI fallback & strict sovereignty", () =>
 
     const outcome = await adapter.runtime.sendTurn({
       sessionId: "fb-1",
-      prompt: "User echoed prompt",
+      prompt: "Continue in place",
     });
 
-    expect(outcome.status).toBe("completed");
-    expect(outcome.text).toBe("Real answer from fallback transcript");
-    expect(outcome.inputTokens).toBe(22);
-    expect(outcome.outputTokens).toBe(11);
-    expect(createBodies).toHaveLength(1);
-    expect(createBodies[0]).not.toHaveProperty("model");
-    expect(archivedIds).toEqual([turnConvId]);
+    expect(outcome.status).toBe("failed");
+    expect(outcome.error).toMatch(/in-place continuation unavailable/i);
+    expect(methodsCalled).toEqual(["SendMessage"]);
+    expect(methodsCalled).not.toContain("CreateConversation");
+    expect(methodsCalled).not.toContain("UpdateConversation");
+    expect(methodsCalled).not.toContain("DeleteConversation");
 
-    // Direct helper smoke check.
-    const parsed = readAntigravityTranscriptTurn(turnConvId, appDataDir);
+    // Transcript helper still reads valid JSONL cleanly when present.
+    const logsDir = join(appDataDir, "brain", "conv-tr-1", ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "Direct transcript reply",
+        input_tokens: 22,
+        output_tokens: 11,
+      })}\n`,
+    );
+    const parsed = readAntigravityTranscriptTurn("conv-tr-1", appDataDir);
     expect(parsed.foundResponse).toBe(true);
-    expect(parsed.text).toBe("Real answer from fallback transcript");
+    expect(parsed.text).toBe("Direct transcript reply");
+  });
+
+  it("routes Plexus-owned Antigravity sessions to isolated ACP and native desktop sessions to native ACP in place", async () => {
+    const isolatedCalls: string[] = [];
+    const nativeCalls: string[] = [];
+
+    const makeMockAcp = (log: string[], nativePrefix: string) => ({
+      capabilities: async () => ({
+        harnessId: "antigravity" as const,
+        displayName: "Mock Antigravity ACP",
+        tiers: ["L1" as const],
+        nativeRuntimeAvailable: true,
+        nativeUiPushAvailable: false,
+        supportsNativeDeepLink: true,
+        ownedModelPrefixes: ["antigravity/"],
+      }),
+      runtime: {
+        harnessId: "antigravity" as const,
+        tier: "L1" as const,
+        isAvailable: async () => true,
+        ownsModel: () => true,
+        spawnSession: async (input: { sessionId: string; cwd: string; modelTarget: any; role?: string }) => {
+          log.push(`spawn:${input.sessionId}`);
+          return {
+            sessionId: input.sessionId,
+            harnessId: "antigravity" as const,
+            runtimeTier: "L1" as const,
+            modelTarget: input.modelTarget,
+            nativeSessionId: `${nativePrefix}-conv-1`,
+            cwd: input.cwd,
+            workspaceMode: "inherit" as const,
+            status: "idle" as const,
+            role: input.role,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+        },
+        resumeSession: async (input: { sessionId: string; nativeSessionId: string; cwd: string; modelTarget?: any; nativeUnrestricted?: boolean }) => {
+          log.push(`resume:${input.nativeSessionId}:unrestricted=${Boolean(input.nativeUnrestricted)}`);
+          return {
+            sessionId: input.sessionId,
+            harnessId: "antigravity" as const,
+            runtimeTier: "L1" as const,
+            modelTarget: input.modelTarget ?? {
+              harnessId: "antigravity",
+              providerId: "antigravity",
+              modelId: "default",
+            },
+            nativeSessionId: input.nativeSessionId,
+            cwd: input.cwd,
+            workspaceMode: "inherit" as const,
+            status: "idle" as const,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+        },
+        sendTurn: async (input: { sessionId: string; prompt: string }, onEvent?: (e: any) => void) => {
+          log.push(`turn:${input.sessionId}:${input.prompt}`);
+          onEvent?.({ kind: "token", data: { delta: `reply:${input.prompt}` } });
+          return { status: "completed" as const, text: `reply:${input.prompt}`, inputTokens: 10, outputTokens: 5, totalTokens: 15 };
+        },
+        cancelSession: async (sessionId: string) => {
+          log.push(`cancel:${sessionId}`);
+        },
+        getSessionStatus: async () => undefined,
+      },
+      dispose: async () => {
+        log.push("dispose");
+      },
+    });
+
+    const adapter = new AntigravityHarnessAdapter({
+      isolatedAcpAdapter: makeMockAcp(isolatedCalls, "iso"),
+      nativeAcpAdapter: makeMockAcp(nativeCalls, "native"),
+      env: {},
+    });
+
+    // 1) Plexus-owned session spawns on isolated ACP.
+    const owned = await adapter.runtime.spawnSession({
+      sessionId: "sess-owned-1",
+      cwd: ".",
+      modelTarget: { harnessId: "antigravity", providerId: "antigravity", modelId: "default" },
+    });
+    expect(owned.nativeSessionId).toBe("iso-conv-1");
+    expect(owned.nativeDeepLink).toBe("conversation://iso-conv-1");
+    const ownedTurn = await adapter.runtime.sendTurn({ sessionId: "sess-owned-1", prompt: "hello isolated" });
+    expect(ownedTurn.status).toBe("completed");
+    expect(ownedTurn.text).toBe("reply:hello isolated");
+
+    // 2) Bound Desktop native session resumes in place on native ACP (`--app-data-dir antigravity`).
+    const bound = await adapter.runtime.resumeSession({
+      sessionId: "grp_room_agy-1",
+      nativeSessionId: "968d6c69-eb09-4599-bba7-2e7805c28659",
+      cwd: ".",
+      nativeUnrestricted: true,
+    });
+    expect(bound.nativeSessionId).toBe("968d6c69-eb09-4599-bba7-2e7805c28659");
+    const boundTurn = await adapter.runtime.sendTurn({ sessionId: "grp_room_agy-1", prompt: "上一句我说的是什么" });
+    expect(boundTurn.status).toBe("completed");
+    expect(boundTurn.text).toBe("reply:上一句我说的是什么");
+
+    expect(isolatedCalls).toEqual(["spawn:sess-owned-1", "turn:sess-owned-1:hello isolated"]);
+    expect(nativeCalls).toEqual([
+      "resume:968d6c69-eb09-4599-bba7-2e7805c28659:unrestricted=true",
+      "turn:grp_room_agy-1:上一句我说的是什么",
+    ]);
   });
 
   it("fails explicitly when neither Connect RPC nor agy CLI is available", async () => {

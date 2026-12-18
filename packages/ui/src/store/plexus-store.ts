@@ -181,6 +181,7 @@ export interface PlexusUiState {
   appendGroupMessage: (groupId: string, message: GroupMessage) => void;
   setTeamRuns: (runs: TeamRun[]) => void;
   setSessions: (sessions: SessionRecord[]) => void;
+  upsertSession: (session: SessionRecord) => void;
   removeSession: (sessionId: string) => void;
   setEscalations: (items: EscalationItem[]) => void;
   setInteractions: (items: InteractionRequest[]) => void;
@@ -393,6 +394,16 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
     }),
   setTeamRuns: (teamRuns) => set({ teamRuns }),
   setSessions: (sessions) => set({ sessions }),
+  upsertSession: (session) =>
+    set((s) => {
+      const idx = s.sessions.findIndex((item) => item.sessionId === session.sessionId);
+      return {
+        sessions:
+          idx >= 0
+            ? s.sessions.map((item, i) => (i === idx ? session : item))
+            : [session, ...s.sessions],
+      };
+    }),
   removeSession: (sessionId) =>
     set((s) => {
       const nextStreams = { ...s.sessionStreams };

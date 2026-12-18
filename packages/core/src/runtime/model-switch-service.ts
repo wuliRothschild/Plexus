@@ -109,6 +109,7 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
     candidateRoots.push(
       join(stateRoot, safeHarnessId, "sessions"),
       join(stateRoot, safeHarnessId, "projects"),
+      join(stateRoot, safeHarnessId, "gemini", "antigravity-plexus", "brain"),
       join(stateRoot, safeHarnessId),
     );
   }

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { KanbanBoard, SessionRecord, TeamRun } from "@plexus/protocol";
 import type { CreateWorkflowCausalityGraph, WorkflowRunState } from "@plexus/workflow-engine/projections";
 import { usePlexusStore, type SavedWorkflowHubItem, type WorkflowMetaItem } from "@plexus/ui";
-import { App, TopbarConnectionPill } from "../src/App.js";
+import { App, TopbarConnectionPill, TopbarRunningSessionsPill } from "../src/App.js";
 import { WorkbenchSidebar } from "../src/components/WorkbenchSidebar.js";
 import { WorkflowWorkbenchView } from "../src/components/WorkflowWorkbenchView.js";
 import {
@@ -307,5 +307,169 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
         (globalThis as { window?: unknown }).window = prevWindow;
       }
     }
+  });
+
+  it("unifies primary nav total count badges across all resource tabs, exposes unified + 新建 menu, and displays live running session counts in topbar and sessions tab", () => {
+    const completedRun1: WorkflowRunState = { ...mockRun, runId: "wf_1", status: "completed" };
+    const completedRun2: WorkflowRunState = { ...mockRun, runId: "wf_2", status: "completed" };
+    const completedRun3: WorkflowRunState = { ...mockRun, runId: "wf_3", status: "stopped" };
+    const boards: KanbanBoard[] = [
+      {
+        id: "b1",
+        name: "Board 1",
+        cwd: "/repo",
+        wipLimits: {},
+        policy: { readOnlyCoordinator: true, disallowedCoordinatorTools: [], requireReviewGateBeforeDone: false },
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "b2",
+        name: "Board 2",
+        cwd: "/repo",
+        wipLimits: {},
+        policy: { readOnlyCoordinator: true, disallowedCoordinatorTools: [], requireReviewGateBeforeDone: false },
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const teams: TeamRun[] = [
+      {
+        id: "t1",
+        title: "Release Pipeline",
+        cwd: "/repo",
+        specProvider: "openspec",
+        currentStage: "plan",
+        stages: [{ id: "plan", label: "Plan", mode: "manual" }],
+        roles: [],
+        gates: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const sessions: SessionRecord[] = [
+      {
+        sessionId: "sess-running-a",
+        harnessId: "dsh",
+        runtimeTier: "L1",
+        modelTarget: { harnessId: "dsh", providerId: "deepseek", modelId: "deepseek-chat" },
+        cwd: "/repo",
+        workspaceMode: "inherit",
+        status: "running",
+        role: "Worker Alpha",
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+      {
+        sessionId: "sess-running-b",
+        harnessId: "codex",
+        runtimeTier: "L1",
+        modelTarget: { harnessId: "codex", providerId: "openai", modelId: "gpt-5" },
+        cwd: "/repo",
+        workspaceMode: "inherit",
+        status: "running",
+        role: "Worker Beta",
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+      {
+        sessionId: "sess-idle-c",
+        harnessId: "antigravity",
+        runtimeTier: "L1",
+        modelTarget: { harnessId: "antigravity", providerId: "antigravity", modelId: "gemini-4-neon-high" },
+        cwd: "/repo",
+        workspaceMode: "inherit",
+        status: "idle",
+        role: "Idle Reviewer",
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+    ];
+
+    const html = renderToString(
+      React.createElement(WorkbenchSidebar, {
+        activeTab: "sessions",
+        width: 260,
+        navItems: [
+          { id: "workflow", label: "工作流", icon: null },
+          { id: "inbox", label: "待我处理", icon: null },
+          { id: "kanban", label: "看板", icon: null },
+          { id: "groups", label: "群组", icon: null },
+          { id: "teamwork", label: "团队", icon: null },
+          { id: "sessions", label: "会话", icon: null },
+        ],
+        selectedProjectCwd: null,
+        workflowSearch: "",
+        inboxPendingCount: 1,
+        workflowRuns: [completedRun1, completedRun2, completedRun3],
+        workflowMeta: {},
+        kanbanBoards: boards,
+        groups: [],
+        teamRuns: teams,
+        sessions,
+        busyRunActions: {},
+        onNavigateTab: vi.fn(),
+        onNewWorkflow: vi.fn(),
+        onNewSession: vi.fn(),
+        onNewGroup: vi.fn(),
+        onNewKanban: vi.fn(),
+        onNewTeam: vi.fn(),
+        onSelectRun: vi.fn(),
+        onSelectBoard: vi.fn(),
+        onSelectTeam: vi.fn(),
+        onSelectSession: vi.fn(),
+        onSelectProjectCwd: vi.fn(),
+        onChangeSearch: vi.fn(),
+        onStopRun: vi.fn(),
+        onResumeRun: vi.fn(),
+        onRequestDeleteRun: vi.fn(),
+        onDeleteRun: vi.fn(),
+        onReorderRuns: vi.fn(),
+        onAssignGroup: vi.fn(),
+      }),
+    );
+
+    // Every resource tab displays its uniform total count (even when 0 workflows are running!)
+    expect(html).toContain('data-testid="nav-count-workflow"');
+    expect(html).toMatch(/data-testid="nav-count-workflow"[^>]*>3</);
+    expect(html).toMatch(/data-testid="nav-count-inbox"[^>]*>1</);
+    expect(html).toMatch(/data-testid="nav-count-kanban"[^>]*>2</);
+    expect(html).toMatch(/data-testid="nav-count-teamwork"[^>]*>1</);
+    expect(html).toMatch(/data-testid="nav-count-sessions"[^>]*>3</);
+
+    // Unified + 新建 menu button exists + live running sessions badge & filter pills inside Sessions sidebar
+    expect(html).toContain('data-testid="sidebar-new-menu-btn"');
+    expect(html).toContain('data-testid="sidebar-sessions-running-badge"');
+    expect(html).toContain("2 运行中");
+    expect(html).toContain("运行中 (2)");
+    expect(html).toContain("待命 (1)");
+
+    // Top-right titlebar mounts running sessions pill and highlights active running sessions cleanly
+    const appHtml = renderToString(
+      React.createElement(App, { initialTab: "workflow", initialToken: "tok" }),
+    );
+    expect(appHtml).toContain('data-testid="topbar-running-sessions-pill"');
+
+    const activePillHtml = renderToString(
+      React.createElement(TopbarRunningSessionsPill, {
+        count: 2,
+        label: "2 运行中会话",
+        title: "查看正在运行的会话",
+      }),
+    );
+    expect(activePillHtml).toContain('data-testid="topbar-running-sessions-pill"');
+    expect(activePillHtml).toContain('data-active="true"');
+    expect(activePillHtml).toContain('data-running="true"');
+    expect(activePillHtml).toContain("2 运行中会话");
+
+    const idlePillHtml = renderToString(
+      React.createElement(TopbarRunningSessionsPill, {
+        count: 0,
+        label: "0 运行中会话",
+        title: "查看正在运行的会话",
+      }),
+    );
+    expect(idlePillHtml).toContain('data-active="false"');
+    expect(idlePillHtml).toContain("0 运行中会话");
   });
 });

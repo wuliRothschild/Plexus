@@ -544,6 +544,11 @@ export class PlexusDaemon {
     );
   }
 
+  /** True strictly when a live Sidecar (or non-Web-UI) SSE stream is currently listening on the bus. */
+  hasActiveAntigravitySidecarSse(): boolean {
+    return this.antigravitySidecarSseCount > 0 || this.nonUiSseCount > 0;
+  }
+
   getAdapter(harnessId: HarnessId): HarnessAdapter | undefined {
     return this.adapters.get(harnessId);
   }
@@ -1375,11 +1380,19 @@ export class PlexusDaemon {
       return true;
     }
 
+    if (pathname === "/api/gateway/health" && method === "GET") {
+      sendJson(res, 200, { ok: true, health: this.gateway.getHealthSnapshot() });
+      return true;
+    }
+
     if (pathname === "/api/models/catalog" && method === "GET") {
       const refreshParam = url.searchParams.get("refresh");
       const refresh = refreshParam === "1" || refreshParam === "true";
       const catalog = await this.modelCatalog.getCatalog({ refresh });
-      sendJson(res, 200, catalog);
+      sendJson(res, 200, {
+        ...catalog,
+        health: this.gateway.getHealthSnapshot(),
+      });
       return true;
     }
 

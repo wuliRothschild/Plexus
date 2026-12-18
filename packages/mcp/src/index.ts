@@ -181,7 +181,7 @@ export function createPlexusMcpServer(
     "plexus_bridge",
     {
       description:
-        "Delegate subagent tasks over the local Plexus daemon honoring active subagentRouting.mode: in native mode pass explicit harnessId or model (built-in host subagents stay native); in plexus_default or plexus_only mode omitting harnessId and model routes to the configured default target while inheriting active host permissions. Supports spawn, wait (non-consuming), inbox (exact-once), send (steer/resume), status, result, cancel, ask/reply, sibling tell, approve/deny, models, and gc.",
+        "Delegate subagent tasks to any configured Agent Harness over the local Plexus daemon honoring active subagentRouting.mode (in native mode pass explicit harnessId or model; in plexus_default or plexus_only mode omitting them routes to the configured default target while inheriting active host permissions). Use action='run' for one-shot spawn+wait+result; use action='spawn' (with optional workspaceMode='worktree' for isolated detached Git worktrees) -> 'wait(waitAll: true, includeResults: true, consumeInbox: true)' -> 'merge(dryRun/apply/discard)' for parallel multi-worker orchestration. Also supports send (live steer/resume), inbox, status, result, cancel, ask/reply, sibling tell, approve/deny, models (with rolling gateway health), and gc.",
       inputSchema: BRIDGE_TOOL_SCHEMA,
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeBridgeAction(input))),

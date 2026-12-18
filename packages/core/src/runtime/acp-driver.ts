@@ -76,9 +76,9 @@ export interface McpInjectionResult {
 
 export interface AcpDriverOptions {
   profile: HarnessProfile;
-  providers: ProviderRegistryStore;
-  gateway: ModelGateway;
-  getGatewayBaseUrl: () => string | undefined;
+  providers?: ProviderRegistryStore;
+  gateway?: ModelGateway;
+  getGatewayBaseUrl?: () => string | undefined;
   harnessStateDir?: string;
   getMcpServers?: (ctx: {
     sessionId: string;
@@ -435,8 +435,8 @@ export function resolveExecutableCommand(
 export function injectModelGatewayEnv(opts: {
   baseEnv: NodeJS.ProcessEnv;
   profile: HarnessProfile;
-  providers: ProviderRegistryStore;
-  gateway: ModelGateway;
+  providers?: ProviderRegistryStore;
+  gateway?: ModelGateway;
   gatewayBaseUrl?: string;
   sessionId: string;
   target?: ModelTarget;
@@ -451,7 +451,7 @@ export function injectModelGatewayEnv(opts: {
     },
   });
   const inj = opts.profile.modelInjection;
-  if (!inj || inj.mode === "none" || !opts.target) {
+  if (!inj || inj.mode === "none" || !opts.target || !opts.providers || !opts.gateway) {
     return { env };
   }
 
@@ -700,9 +700,9 @@ function supportsAcpSessionClose(caps?: AgentCapabilities): boolean {
  */
 export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
   private readonly profile: HarnessProfile;
-  private readonly providers: ProviderRegistryStore;
-  private readonly gateway: ModelGateway;
-  private readonly getGatewayBaseUrl: () => string | undefined;
+  private readonly providers?: ProviderRegistryStore;
+  private readonly gateway?: ModelGateway;
+  private readonly getGatewayBaseUrl?: () => string | undefined;
   private readonly harnessStateDir?: string;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
@@ -809,7 +809,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     if (target.harnessId === this.profile.id || target.providerId === this.profile.id) {
       return true;
     }
-    if (this.profile.defaultForExternalModels) {
+    if (this.profile.defaultForExternalModels && this.providers) {
       return this.providers.get(target.providerId) !== undefined;
     }
     return false;
@@ -825,7 +825,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       profile: this.profile,
       providers: this.providers,
       gateway: this.gateway,
-      gatewayBaseUrl: this.getGatewayBaseUrl(),
+      gatewayBaseUrl: this.getGatewayBaseUrl?.(),
       sessionId,
       target,
       envOverrides,
@@ -1021,11 +1021,13 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     if (
       !input.nativeUnrestricted &&
       this.harnessStateDir &&
+      this.providers &&
+      this.gateway &&
       detectHarnessIsolationFamily(this.profile) === "dsh"
     ) {
       pruneStaleDshRuntimePatches(this.harnessStateDir, this.profile.id);
       const targetProvider = this.providers.get(input.modelTarget.providerId);
-      const gatewayBaseUrl = this.getGatewayBaseUrl()?.replace(/\/+$/, "");
+      const gatewayBaseUrl = this.getGatewayBaseUrl?.()?.replace(/\/+$/, "");
       if (targetProvider && gatewayBaseUrl) {
         const cleanModelId =
           input.modelTarget.modelId.toLowerCase() === "default"
@@ -1062,7 +1064,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     try {
       child = spawnAcpChild(resolvedCmd, spawnArgs, cwdRoot, env);
     } catch (err) {
-      if (gatewayToken) this.gateway.revokeSessionToken(gatewayToken);
+      if (gatewayToken) this.gateway?.revokeSessionToken(gatewayToken);
       runtimePatchCleanup?.();
       throw err;
     }
@@ -1117,7 +1119,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     child.once("close", (code) => {
       state.closed = true;
       if (state.gatewayToken) {
-        this.gateway.revokeSessionToken(state.gatewayToken);
+        this.gateway?.revokeSessionToken(state.gatewayToken);
         state.gatewayToken = undefined;
       }
       if (state.runtimePatchCleanup) {
@@ -1170,7 +1172,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       return state;
     } catch (err) {
       if (state.gatewayToken) {
-        this.gateway.revokeSessionToken(state.gatewayToken);
+        this.gateway?.revokeSessionToken(state.gatewayToken);
       }
       if (state.runtimePatchCleanup) {
         try {
@@ -1336,17 +1338,11 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
             models?: { availableModels?: Array<{ modelId?: string }> };
           })
         | undefined;
-      if (canResume) {
-        resumeRes = (await state.connection.agent.request(methods.agent.session.resume, {
-          sessionId: input.nativeSessionId,
-          cwd: state.cwdRoot,
-          mcpServers,
-        })) as typeof resumeRes;
-      } else {
+      const loadSessionSafely = async () => {
         // Guard against historical session/update chunk replays streamed during session/load.
         state.suppressSessionUpdates = true;
         try {
-          resumeRes = (await state.connection.agent.request(methods.agent.session.load, {
+          return (await state.connection.agent.request(methods.agent.session.load, {
             sessionId: input.nativeSessionId,
             cwd: state.cwdRoot,
             mcpServers,
@@ -1354,6 +1350,21 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         } finally {
           state.suppressSessionUpdates = false;
         }
+      };
+
+      if (canResume) {
+        try {
+          resumeRes = (await state.connection.agent.request(methods.agent.session.resume, {
+            sessionId: input.nativeSessionId,
+            cwd: state.cwdRoot,
+            mcpServers,
+          })) as typeof resumeRes;
+        } catch (resumeErr) {
+          if (!canLoad) throw resumeErr;
+          resumeRes = await loadSessionSafely();
+        }
+      } else {
+        resumeRes = await loadSessionSafely();
       }
 
       state.nativeSessionId = input.nativeSessionId;
@@ -1888,34 +1899,35 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     };
     state.activeTurn = turnState;
 
-    const unsubscribeGatewayTelemetry = this.gateway.subscribeSessionTelemetry(input.sessionId, {
-      onActivity: (evt) => {
-        const phase =
-          evt.phase === "first_byte" || evt.phase === "streaming" ? "llm_streaming" : evt.phase;
-        turnState.onEvent?.({
-          kind: "status",
-          data: {
-            phase,
-            source: "gateway",
-            providerId: evt.providerId,
-            modelId: evt.modelId,
-            ...(evt.bytesReceived !== undefined ? { bytesReceived: evt.bytesReceived } : {}),
-          },
-        });
-      },
-      onUsage: (evt) => {
-        turnState.gatewayRequestCount += 1;
-        turnState.gatewayUsageSum = addStructuredUsage(turnState.gatewayUsageSum, evt.usage, 1);
-        turnState.onEvent?.({
-          kind: "usage",
-          data: {
-            ...turnState.gatewayUsageSum,
-            modelRequestCount: Math.max(turnState.gatewayRequestCount, turnState.stepCount),
-            source: "provider",
-          },
-        });
-      },
-    });
+    const unsubscribeGatewayTelemetry =
+      this.gateway?.subscribeSessionTelemetry(input.sessionId, {
+        onActivity: (evt) => {
+          const phase =
+            evt.phase === "first_byte" || evt.phase === "streaming" ? "llm_streaming" : evt.phase;
+          turnState.onEvent?.({
+            kind: "status",
+            data: {
+              phase,
+              source: "gateway",
+              providerId: evt.providerId,
+              modelId: evt.modelId,
+              ...(evt.bytesReceived !== undefined ? { bytesReceived: evt.bytesReceived } : {}),
+            },
+          });
+        },
+        onUsage: (evt) => {
+          turnState.gatewayRequestCount += 1;
+          turnState.gatewayUsageSum = addStructuredUsage(turnState.gatewayUsageSum, evt.usage, 1);
+          turnState.onEvent?.({
+            kind: "usage",
+            data: {
+              ...turnState.gatewayUsageSum,
+              modelRequestCount: Math.max(turnState.gatewayRequestCount, turnState.stepCount),
+              source: "provider",
+            },
+          });
+        },
+      }) ?? (() => {});
 
     let promptDispatched = false;
     const onAbort = () => {
@@ -2041,7 +2053,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
   private async terminateChildProcess(state: ActiveAcpSession): Promise<void> {
     if (state.gatewayToken) {
-      this.gateway.revokeSessionToken(state.gatewayToken);
+      this.gateway?.revokeSessionToken(state.gatewayToken);
       state.gatewayToken = undefined;
     }
     if (state.runtimePatchCleanup) {

@@ -202,6 +202,25 @@ export interface PlexusApiClient {
   ): Promise<WorkflowRunNodeResult>;
   listSkills(cwd?: string): Promise<{ skills: SkillCatalogItem[] }>;
   listSessions(): Promise<{ sessions: SessionRecord[] }>;
+  createSession(input: {
+    harnessId?: string;
+    model?: string;
+    title?: string;
+    cwd?: string;
+    systemPrompt?: string;
+  }): Promise<{ ok: boolean; session: SessionRecord }>;
+  renameSession(
+    sessionId: string,
+    title: string,
+  ): Promise<{ ok: boolean; session: SessionRecord }>;
+  branchSession(
+    sessionId: string,
+    opts?: { upToTurnIndex?: number; upToSeq?: number; title?: string; model?: string },
+  ): Promise<{ ok: boolean; session: SessionRecord; entries: SessionTranscriptEntry[] }>;
+  duplicateSession(
+    sessionId: string,
+    opts?: { title?: string; includeTranscript?: boolean },
+  ): Promise<{ ok: boolean; session: SessionRecord; entries: SessionTranscriptEntry[] }>;
   getSessionTranscript(
     sessionId: string,
     opts?: { afterSeq?: number; limit?: number },
@@ -552,6 +571,39 @@ export function createPlexusClient(
     },
     listSessions() {
       return request<{ sessions: SessionRecord[] }>("/api/sessions");
+    },
+    createSession(input) {
+      return request<{ ok: boolean; session: SessionRecord }>("/api/sessions/create", {
+        method: "POST",
+        body: JSON.stringify(input),
+      });
+    },
+    renameSession(sessionId, title) {
+      return request<{ ok: boolean; session: SessionRecord }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ title }),
+        },
+      );
+    },
+    branchSession(sessionId, opts = {}) {
+      return request<{ ok: boolean; session: SessionRecord; entries: SessionTranscriptEntry[] }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/branch`,
+        {
+          method: "POST",
+          body: JSON.stringify(opts),
+        },
+      );
+    },
+    duplicateSession(sessionId, opts = {}) {
+      return request<{ ok: boolean; session: SessionRecord; entries: SessionTranscriptEntry[] }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/duplicate`,
+        {
+          method: "POST",
+          body: JSON.stringify(opts),
+        },
+      );
     },
     getSessionTranscript(sessionId, opts) {
       const params = new URLSearchParams();
@@ -987,6 +1039,7 @@ export function createPlexusClient(
           bridge: {
             maxConcurrentPerCaller: 65535,
             maxActivePerCaller: 0,
+            defaultTimeoutMs: 0,
           },
         }),
         safeJson<{ gateway: GatewayTimeoutSettings }>("/api/settings/gateway", {

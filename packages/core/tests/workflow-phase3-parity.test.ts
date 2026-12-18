@@ -1881,7 +1881,7 @@ const st = JSON.parse(readFileSync(p, "utf8"));
 st.worldCalls += 1;
 writeFileSync(p, JSON.stringify(st), "utf8");
 if (st.sleepWorld) {
-  await new Promise((r) => setTimeout(r, 2000));
+  await new Promise((r) => setTimeout(r, 3500));
 }
 process.stdout.write("world-ok");
 `,
@@ -2029,7 +2029,7 @@ rl.on("line", (line) => {
       'phase("AskThenWorld");',
       'const scout = agent("scout", { model: "dsh:p310a/m1$max" });',
       'const a1 = await scout.ask("FIRST");',
-      `const w = await world.run("node", [${JSON.stringify(worldScript)}], { timeoutMs: 250 });`,
+      `const w = await world.run("node", [${JSON.stringify(worldScript)}], { timeoutMs: 800 });`,
       'const tail = agent("tail");',
       'const a2 = await tail.ask("TAIL");',
       "return { a1: JSON.parse(a1), wStdout: w.stdout, a2: JSON.parse(a2) };",

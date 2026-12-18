@@ -12,6 +12,24 @@ import {
 import { resolveProviderApiKey, type ProviderRegistryStore } from "../config/providers.js";
 import { normalizeTokenUsage, type NormalizedTokenUsage } from "../runtime/usage.js";
 import { normalizeTimerDelayMs, resolveGatewayTimeoutSettings } from "./timeout-policy.js";
+import {
+  fetchWithPreFirstByteRetry,
+  requestUpstreamHttp,
+} from "./upstream-http.js";
+
+export interface GatewayModelHealthEntry {
+  providerId: string;
+  modelId: string;
+  status: "healthy" | "degraded" | "unhealthy";
+  successCount: number;
+  errorCount: number;
+  consecutiveErrors: number;
+  avgLatencyMs?: number;
+  lastLatencyMs?: number;
+  lastSuccessAt?: number;
+  lastErrorAt?: number;
+  lastError?: string;
+}
 
 export interface GatewayTokenMeta {
   sessionId: string;
@@ -57,6 +75,10 @@ export interface ModelGatewayOptions {
   streamIdleTimeoutMs?: number;
   /** Minimum interval between repeated `streaming` activity heartbeat emissions per request. */
   activityThrottleMs?: number;
+  /** Maximum pre-first-byte attempts for transient network/5xx errors (default `3`). */
+  upstreamMaxAttempts?: number;
+  /** Base exponential backoff delay in ms for pre-first-byte retries (default `750`). */
+  retryBaseDelayMs?: number;
 }
 
 const DEFAULT_ACTIVITY_THROTTLE_MS = 1_500;
@@ -877,15 +899,34 @@ export class ModelGateway {
   private readonly env?: NodeJS.ProcessEnv;
   private readonly timeoutOverrides: Partial<GatewayTimeoutSettings>;
   private readonly activityThrottleMs: number;
+  private readonly upstreamMaxAttempts: number;
+  private readonly retryBaseDelayMs: number;
   private readonly sessionTokens = new Map<string, GatewayTokenMeta>();
   private readonly telemetryListeners = new Map<string, Set<GatewaySessionTelemetryListener>>();
+  private readonly modelHealth = new Map<
+    string,
+    {
+      providerId: string;
+      modelId: string;
+      successCount: number;
+      errorCount: number;
+      consecutiveErrors: number;
+      totalLatencyMs: number;
+      lastLatencyMs?: number;
+      lastSuccessAt?: number;
+      lastErrorAt?: number;
+      lastError?: string;
+    }
+  >();
 
   constructor(options: ModelGatewayOptions) {
     this.providers = options.providers;
     this.validateDaemonToken = options.validateDaemonToken;
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.getTimeoutSettings = options.getTimeoutSettings;
     this.env = options.env;
+    this.fetchImpl =
+      options.fetchImpl ??
+      ((input, init) => requestUpstreamHttp(input, init, this.env ?? process.env));
+    this.getTimeoutSettings = options.getTimeoutSettings;
     this.timeoutOverrides = {
       ...(options.firstByteTimeoutMs !== undefined
         ? { firstByteTimeoutMs: options.firstByteTimeoutMs }
@@ -898,6 +939,73 @@ export class ModelGateway {
         : {}),
     };
     this.activityThrottleMs = options.activityThrottleMs ?? DEFAULT_ACTIVITY_THROTTLE_MS;
+    this.upstreamMaxAttempts = Math.max(1, Math.min(5, Math.round(options.upstreamMaxAttempts ?? 3)));
+    this.retryBaseDelayMs = Math.max(0, Math.round(options.retryBaseDelayMs ?? 750));
+  }
+
+  private recordHealthSuccess(providerId: string, modelId: string, latencyMs: number): void {
+    const key = `${providerId}/${modelId}`;
+    const prev = this.modelHealth.get(key) ?? {
+      providerId,
+      modelId,
+      successCount: 0,
+      errorCount: 0,
+      consecutiveErrors: 0,
+      totalLatencyMs: 0,
+    };
+    const safeLatency = Math.max(0, Math.round(latencyMs));
+    prev.successCount += 1;
+    prev.consecutiveErrors = 0;
+    prev.totalLatencyMs += safeLatency;
+    prev.lastLatencyMs = safeLatency;
+    prev.lastSuccessAt = Date.now();
+    this.modelHealth.set(key, prev);
+  }
+
+  private recordHealthFailure(providerId: string, modelId: string, errorMessage: string): void {
+    const key = `${providerId}/${modelId}`;
+    const prev = this.modelHealth.get(key) ?? {
+      providerId,
+      modelId,
+      successCount: 0,
+      errorCount: 0,
+      consecutiveErrors: 0,
+      totalLatencyMs: 0,
+    };
+    prev.errorCount += 1;
+    prev.consecutiveErrors += 1;
+    prev.lastErrorAt = Date.now();
+    prev.lastError = errorMessage.slice(0, 280);
+    this.modelHealth.set(key, prev);
+  }
+
+  /** Returns rolling runtime health & latency telemetry across observed provider/model pairs. */
+  getHealthSnapshot(): GatewayModelHealthEntry[] {
+    const out: GatewayModelHealthEntry[] = [];
+    for (const entry of this.modelHealth.values()) {
+      const status: GatewayModelHealthEntry["status"] =
+        entry.consecutiveErrors >= 3
+          ? "unhealthy"
+          : entry.consecutiveErrors > 0
+            ? "degraded"
+            : "healthy";
+      out.push({
+        providerId: entry.providerId,
+        modelId: entry.modelId,
+        status,
+        successCount: entry.successCount,
+        errorCount: entry.errorCount,
+        consecutiveErrors: entry.consecutiveErrors,
+        ...(entry.successCount > 0
+          ? { avgLatencyMs: Math.round(entry.totalLatencyMs / entry.successCount) }
+          : {}),
+        ...(entry.lastLatencyMs !== undefined ? { lastLatencyMs: entry.lastLatencyMs } : {}),
+        ...(entry.lastSuccessAt !== undefined ? { lastSuccessAt: entry.lastSuccessAt } : {}),
+        ...(entry.lastErrorAt !== undefined ? { lastErrorAt: entry.lastErrorAt } : {}),
+        ...(entry.lastError ? { lastError: entry.lastError } : {}),
+      });
+    }
+    return out;
   }
 
   /** Resolves the live single-source timeout policy shared by ModelGateway and DSH projections. */
@@ -1170,18 +1278,38 @@ export class ModelGateway {
     }
 
     try {
+      const requestStartedAt = Date.now();
       let upstreamRes: Response;
       try {
-        upstreamRes = await this.fetchImpl(endpoint, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(outbound),
-          signal: upstreamAc.signal,
-        });
+        upstreamRes = await fetchWithPreFirstByteRetry(
+          () =>
+            this.fetchImpl(endpoint, {
+              method: "POST",
+              headers,
+              body: JSON.stringify(outbound),
+              signal: upstreamAc.signal,
+            }),
+          {
+            maxAttempts: this.upstreamMaxAttempts,
+            baseDelayMs: this.retryBaseDelayMs,
+            signal: upstreamAc.signal,
+            onRetry: () => {
+              if (sessionId) {
+                this.emitSessionActivity({
+                  sessionId,
+                  providerId: profile.id,
+                  modelId,
+                  phase: "retryable_error",
+                });
+              }
+            },
+          },
+        );
       } catch (err) {
         if (headerTimer) clearTimeout(headerTimer);
         if (clientClosed || res.writableEnded) return;
         if (firstByteTimedOut) {
+          this.recordHealthFailure(profile.id, modelId, `Upstream first-byte timeout after ${firstByteLimit}ms`);
           if (sessionId) {
             this.emitSessionActivity({
               sessionId,
@@ -1199,6 +1327,7 @@ export class ModelGateway {
           return;
         }
         const msg = redactSecret(err instanceof Error ? err.message : String(err), upstreamKey);
+        this.recordHealthFailure(profile.id, modelId, msg || "Upstream fetch failed");
         if (sessionId) {
           this.emitSessionActivity({
             sessionId,
@@ -1214,6 +1343,7 @@ export class ModelGateway {
       if (!upstreamRes.ok) {
         if (headerTimer) clearTimeout(headerTimer);
         const errText = redactSecret(await upstreamRes.text(), upstreamKey);
+        this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errText || upstreamRes.statusText}`);
         if (sessionId && (upstreamRes.status === 429 || upstreamRes.status >= 500 || upstreamRes.status === 408)) {
           this.emitSessionActivity({
             sessionId,
@@ -1227,6 +1357,8 @@ export class ModelGateway {
         }
         return;
       }
+
+      this.recordHealthSuccess(profile.id, modelId, Date.now() - requestStartedAt);
 
       const contentType = upstreamRes.headers.get("content-type") ?? "application/json; charset=utf-8";
       const isSse = contentType.toLowerCase().includes("text/event-stream");
@@ -1762,14 +1894,22 @@ export class ModelGateway {
       outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
     }
 
-    const upstreamRes = await this.fetchImpl(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(outbound),
-    });
+    const startedAt = Date.now();
+    const upstreamRes = await fetchWithPreFirstByteRetry(
+      () =>
+        this.fetchImpl(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(outbound),
+        }),
+      { maxAttempts: this.upstreamMaxAttempts, baseDelayMs: this.retryBaseDelayMs },
+    );
     if (!upstreamRes.ok) {
-      return { errorStatus: upstreamRes.status, errorMessage: await upstreamRes.text() };
+      const errMsg = await upstreamRes.text();
+      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
+    this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);
 
     const contentType = upstreamRes.headers.get("content-type") ?? "";
     if (!contentType.includes("text/event-stream")) {
@@ -1946,14 +2086,22 @@ export class ModelGateway {
       outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
     }
 
-    const upstreamRes = await this.fetchImpl(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(outbound),
-    });
+    const startedAt = Date.now();
+    const upstreamRes = await fetchWithPreFirstByteRetry(
+      () =>
+        this.fetchImpl(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(outbound),
+        }),
+      { maxAttempts: this.upstreamMaxAttempts, baseDelayMs: this.retryBaseDelayMs },
+    );
     if (!upstreamRes.ok) {
-      return { errorStatus: upstreamRes.status, errorMessage: await upstreamRes.text() };
+      const errMsg = await upstreamRes.text();
+      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
+    this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);
 
     const contentType = upstreamRes.headers.get("content-type") ?? "";
     if (!contentType.includes("text/event-stream")) {
@@ -2108,14 +2256,22 @@ export class ModelGateway {
       outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
     }
 
-    const upstreamRes = await this.fetchImpl(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(outbound),
-    });
+    const startedAt = Date.now();
+    const upstreamRes = await fetchWithPreFirstByteRetry(
+      () =>
+        this.fetchImpl(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(outbound),
+        }),
+      { maxAttempts: this.upstreamMaxAttempts, baseDelayMs: this.retryBaseDelayMs },
+    );
     if (!upstreamRes.ok) {
-      return { errorStatus: upstreamRes.status, errorMessage: await upstreamRes.text() };
+      const errMsg = await upstreamRes.text();
+      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
+    this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);
 
     let text = "";
     let inputTokens = 0;
@@ -2258,14 +2414,22 @@ export class ModelGateway {
       outbound = deepMergePlainObjects(outbound, reqData.reasoningPatch);
     }
 
-    const upstreamRes = await this.fetchImpl(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(outbound),
-    });
+    const startedAt = Date.now();
+    const upstreamRes = await fetchWithPreFirstByteRetry(
+      () =>
+        this.fetchImpl(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(outbound),
+        }),
+      { maxAttempts: this.upstreamMaxAttempts, baseDelayMs: this.retryBaseDelayMs },
+    );
     if (!upstreamRes.ok) {
-      return { errorStatus: upstreamRes.status, errorMessage: await upstreamRes.text() };
+      const errMsg = await upstreamRes.text();
+      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
+    this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);
 
     let text = "";
     let inputTokens = 0;

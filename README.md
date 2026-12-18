@@ -34,7 +34,7 @@ Every group member stays a strictly native session with zero Plexus-imposed perm
 
 ### Universal agent bridge (`plexus-bridge`)
 
-`BridgeService` lets any host agent or terminal user spawn, steer, resume, inspect, message, approve, and cancel subagents across any configured harness without writing a workflow script. Tasks form hierarchical trees with monotonic permission tiers (`read` < `work` < `full`), decoupled non-consuming `wait` and exact-once cursor `inbox` delivery, peer `tell` notes, and lead-workspace `cwd` alignment.
+`BridgeService` lets any host agent or terminal user run, spawn, steer, resume, inspect, message, approve, merge, and cancel subagents across any configured harness without writing a workflow script. Tasks support detached Git worktree isolation (`worktree` / `share`) with atomic `merge` (`dryRun` / `apply` / `discard`), one-shot `run`, batch `wait` (`waitAll` + `includeResults`), hierarchical trees with monotonic permission tiers (`read` < `work` < `full`), decoupled `wait` and exact-once cursor `inbox` delivery, peer `tell` notes, automatic recovery from transient drops or incomplete outputs, and lead-workspace `cwd` alignment.
 
 Default subagent routing (`native`, `plexus_default`, `plexus_only`) is enforced strictly through native host lifecycle hooks (`SessionStart` / `PreToolUse` / DSH Cordis) with anti-recursion guards (`PLEXUS_BRIDGE_TASK_ID`) and never edits `AGENTS.md` or `CLAUDE.md`.
 
@@ -56,11 +56,11 @@ Teamwork runs open N-stage engineering pipelines defined by `StageSpec[]`, pairi
 
 ### Native harness drivers, session isolation, and local model gateway
 
-Plexus connects to runtimes through first-class native drivers: generic ACP stdio (`AcpHarnessAdapter` for DeepSeek Harness, Kimi Code, Hermes Agent, OpenCode, Gemini CLI), `codex-app-server` (`CodexAppServerHarnessAdapter`), `claude-stream-json` (`ClaudeStreamJsonHarnessAdapter`), `zcode-app-server`, Antigravity (L1 Connect driver plus L2 Sidecar plugin), and a generic MCP worker-pull bridge (`plexus_session`).
+Plexus connects to runtimes through first-class native drivers: generic ACP stdio (`AcpHarnessAdapter` for DeepSeek Harness, Kimi Code, Hermes Agent, OpenCode, Gemini CLI), `codex-app-server` (`CodexAppServerHarnessAdapter`), `claude-stream-json` (`ClaudeStreamJsonHarnessAdapter`), `zcode-app-server`, Antigravity (official `agy acp` L1 runtime with in-place continuation plus L2 Sidecar plugin), and a generic MCP worker-pull bridge (`plexus_session`).
 
-All Plexus-managed subagent sessions isolate their native state under `<PLEXUS_HOME>/harness-state/<harnessId>/` using each harness's official override mechanism (`--patch`, `ZCODE_SESSION_DB_PATH`, `CODEX_HOME`, `KIMI_CODE_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_DATA_HOME`), keeping native client session lists clean while remaining fully inspectable inside Plexus.
+All Plexus-managed subagent sessions isolate their native state under `<PLEXUS_HOME>/harness-state/<harnessId>/` using each harness's official override mechanism (`--patch`, `ZCODE_SESSION_DB_PATH`, `--gemini-dir` + `--app-data-dir antigravity-plexus`, `CODEX_HOME`, `KIMI_CODE_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_DATA_HOME`), keeping native client session lists clean while remaining fully inspectable inside Plexus.
 
-Configured external providers route through `/gateway/:providerId/*` inside `PlexusDaemon`. Child harness processes receive short-lived per-session local tokens; raw upstream API keys never enter the child environment. Each provider model entry supports custom context window, max output tokens, input modalities (`text`, `image`, `video`, `pdf`), capabilities, ordered custom reasoning levels, and declarative JSON reasoning parameter mapping across OpenAI, OpenAI Responses, Anthropic, and Gemini endpoints.
+Configured external providers route through `/gateway/:providerId/*` inside `PlexusDaemon` over a zero-timeout-ceiling HTTP/HTTPS transport with pre-first-byte retry and rolling health telemetry. Child harness processes receive short-lived per-session local tokens; raw upstream API keys never enter the child environment. Each provider model entry supports custom context window, max output tokens, input modalities (`text`, `image`, `video`, `pdf`), capabilities, ordered custom reasoning levels, and declarative JSON reasoning parameter mapping across OpenAI, OpenAI Responses, Anthropic, and Gemini endpoints.
 
 ### Cross-runtime model switching
 
@@ -68,7 +68,7 @@ The cascading selector (`GET /api/models/catalog`) discovers runtimes, models, a
 
 ### Unified workbench and desktop shell
 
-All eight workbench views (Workflows, Needs You, Kanban, Groups, Team, Sessions, Models & Runtimes, and Settings) share one design system built around frosted view headers, collapsible panels, resizable display viewports with top-right corner drag grips, ambient overlay scrollbars, and unified multimodal conversation primitives shared across Sessions and Groups. The three-pane shell supports 20% to 80% drag-resizable splits, right-click workflow context menus with inline rename, three themes (`slate`, `obsidian`, `light`), three motion levels (`full`, `subtle`, `reduced`), and OS deep links into native client sessions.
+All eight workbench views (Workflows, Needs You, Kanban, Groups, Team, Sessions, Models & Runtimes, and Settings) share one design system built around frosted view headers, unified navigation count badges, live running-session indicators in both the titlebar and Sessions view, a unified `+ New` menu (Workflow, Session, Group, Kanban, Team), full session lifecycle controls (create, rename, whole-session and per-turn branch, duplicate, delete), collapsible panels, resizable display viewports with top-right corner drag grips, ambient overlay scrollbars, and unified multimodal conversation primitives shared across Sessions and Groups. The three-pane shell supports 20% to 80% drag-resizable splits, right-click context menus with inline rename, three themes (`slate`, `obsidian`, `light`), three motion levels (`full`, `subtle`, `reduced`), and OS deep links into native client sessions.
 
 The Tauri 2 desktop binary enforces single-instance startup via `tauri-plugin-single-instance`, self-heals automatically when the local daemon restarts on a new ephemeral port, and hides the window and tray icon immediately on quit while tearing down the daemon on a background thread.
 

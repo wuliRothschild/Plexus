@@ -222,6 +222,10 @@ export {
   type RuntimeModelSelectorProps,
 } from "./components/sessions/RuntimeModelSelector.js";
 export {
+  CreateSessionModal,
+  type CreateSessionModalProps,
+} from "./components/sessions/CreateSessionModal.js";
+export {
   ModelSwitchModal,
   type ModelSwitchModalProps,
 } from "./components/sessions/ModelSwitchModal.js";

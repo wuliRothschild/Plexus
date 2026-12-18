@@ -34,7 +34,7 @@ Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复�
 
 ### 通用子代理桥（`plexus-bridge`）
 
-`BridgeService` 允许任意宿主代理或终端用户无需编写工作流脚本，直接跨任意已配置 Harness 派生、引导、续跑、查看、通讯、审批与取消子代理。任务支持层级树结构、单调递减权限分级（`read` < `work` < `full`）、不消耗游标的 `wait` 与精确一次 `inbox` 投递、同级 `tell` 通信，以及主代理工作区 `cwd` 自动对齐。
+`BridgeService` 允许任意宿主代理或终端用户无需编写工作流脚本，直接跨任意已配置 Harness 执行单次 `run`、派生、引导、续跑、查看、通讯、审批、合并与取消子代理。任务支持独立 Git worktree 隔离（`worktree` / `share`）与原子补丁合并（`merge` 支持 `dryRun` / `apply` / `discard`）、批量 `wait`（`waitAll` 与 `includeResults`）、层级树结构、单调递减权限分级（`read` < `work` < `full`）、不消耗游标的 `wait` 与精确一次 `inbox` 投递、同级 `tell` 通信、断线/残缺输出自动续跑，以及主代理工作区 `cwd` 自动对齐。
 
 默认子代理路由（`native` / `plexus_default` / `plexus_only`）完全通过宿主原生生命周期 Hooks（`SessionStart` / `PreToolUse` / DSH Cordis）实现，内置 `PLEXUS_BRIDGE_TASK_ID` 防递归保护，绝不修改用户任何 `AGENTS.md` 或 `CLAUDE.md`。
 
@@ -56,11 +56,11 @@ Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复�
 
 ### 原生 Harness 驱动、会话隔离与本地模型网关
 
-Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`，覆盖 DeepSeek Harness、Kimi Code、Hermes Agent、OpenCode、Gemini CLI）、`codex-app-server`（`CodexAppServerHarnessAdapter`）、`claude-stream-json`（`ClaudeStreamJsonHarnessAdapter`）、`zcode-app-server`、Antigravity（L1 Connect 驱动与 L2 Sidecar 插件），以及通用 MCP Worker-Pull 桥（`plexus_session`）。
+Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`，覆盖 DeepSeek Harness、Kimi Code、Hermes Agent、OpenCode、Gemini CLI）、`codex-app-server`（`CodexAppServerHarnessAdapter`）、`claude-stream-json`（`ClaudeStreamJsonHarnessAdapter`）、`zcode-app-server`、Antigravity（官方 `agy acp` L1 原地续跑驱动与 L2 Sidecar 插件），以及通用 MCP Worker-Pull 桥（`plexus_session`）。
 
-所有由 Plexus 派生托管的子代理会话均通过各 Harness 官方隔离接口（`--patch`、`ZCODE_SESSION_DB_PATH`、`CODEX_HOME`、`KIMI_CODE_HOME`、`CLAUDE_CONFIG_DIR`、`HERMES_HOME`、`XDG_DATA_HOME`）独立存放于 `<PLEXUS_HOME>/harness-state/<harnessId>/`，不会污染原生客户端会话列表，同时可在 Plexus 内完整查看与续跑。
+所有由 Plexus 派生托管的子代理会话均通过各 Harness 官方隔离接口（`--patch`、`ZCODE_SESSION_DB_PATH`、`--gemini-dir` + `--app-data-dir antigravity-plexus`、`CODEX_HOME`、`KIMI_CODE_HOME`、`CLAUDE_CONFIG_DIR`、`HERMES_HOME`、`XDG_DATA_HOME`）独立存放于 `<PLEXUS_HOME>/harness-state/<harnessId>/`，不会污染原生客户端会话列表，同时可在 Plexus 内完整查看与续跑。
 
-用户配置的外部模型提供方经由 `PlexusDaemon` 内部 `/gateway/:providerId/*` 路由。子进程只拿到按会话签发的一次性本地临时令牌，真实上游 API Key 不会写入子进程环境。每个模型条目支持单独配置上下文窗口、最大输出 Token、输入模态（`text`、`image`、`video`、`pdf`）、协议能力开关、有序自定义推理等级以及声明式 JSON 推理参数映射，覆盖 OpenAI、OpenAI Responses、Anthropic 与 Gemini 协议。
+用户配置的外部模型提供方经由 `PlexusDaemon` 内部 `/gateway/:providerId/*` 路由，底层使用无 300 秒隐式超时上限的 HTTP/HTTPS 传输层，支持首字前瞬时断线自动重试与滑动窗口健康遥测。子进程只拿到按会话签发的一次性本地临时令牌，真实上游 API Key 不会写入子进程环境。每个模型条目支持单独配置上下文窗口、最大输出 Token、输入模态（`text`、`image`、`video`、`pdf`）、协议能力开关、有序自定义推理等级以及声明式 JSON 推理参数映射，覆盖 OpenAI、OpenAI Responses、Anthropic 与 Gemini 协议。
 
 ### 跨运行时切模
 
@@ -68,7 +68,7 @@ Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`�
 
 ### 统一工作台与桌面壳
 
-全部八个视图（工作流、待我处理、看板、群组、团队、会话、模型与运行时、设置）共用一套界面组件与多模态对话原语，包含磨砂顶栏、可折叠面板、带右上角条纹三角拖拽角标的展示视口以及靠近浮现的覆盖式滚动条。三栏布局支持 20% 到 80% 手动拖拽调宽，工作流卡片支持右键菜单与原地重命名，提供石板钛灰、深邃曜石与明净浅色三套主题和三档动效（`full`、`subtle`、`reduced`），同时支持通过系统协议直达原生客户端会话窗口。
+全部八个视图（工作流、待我处理、看板、群组、团队、会话、模型与运行时、设置）共用一套界面组件与多模态对话原语，包含磨砂顶栏、统一的一级导航计数、右上角标题栏与会话视图双处实时运行中会话计数、统一 `+ 新建` 菜单（工作流 / 会话 / 群组 / 看板 / 团队）、完整会话生命周期操作（新建、重命名、整段与逐轮次分支、复制、删除）、可折叠面板、带右上角条纹三角拖拽角标的展示视口以及靠近浮现的覆盖式滚动条。三栏布局支持 20% 到 80% 手动拖拽调宽，卡片支持右键菜单与原地重命名，提供石板钛灰、深邃曜石与明净浅色三套主题和三档动效（`full`、`subtle`、`reduced`），同时支持通过系统协议直达原生客户端会话窗口。
 
 Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行；守护进程端口变更或重启时自动探测重连并保持界面状态不丢失；从托盘菜单退出时立即隐藏窗口与托盘图标，并在后台线程幂等清理守护进程，避免界面卡顿。
 

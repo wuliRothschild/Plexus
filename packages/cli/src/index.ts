@@ -605,6 +605,51 @@ export async function runCli(
     daemon.registerBuiltinAdapter(
       new AntigravityHarnessAdapter({
         getRuntimeContext: () => daemon.getAntigravityRuntimeContext(),
+        harnessStateDir: daemon.paths.harnessStateDir,
+        onBeforeFileWrite: (sessionId, absPath) => {
+          daemon.turnRollback.recordBeforeWrite(sessionId, absPath);
+        },
+        onPermissionRequest: (req, signal) => {
+          const meta = daemon.sessions.getWithMetadata(req.sessionId);
+          const bridgeTaskId =
+            typeof meta?.metadata?.bridgeTaskId === "string"
+              ? meta.metadata.bridgeTaskId
+              : undefined;
+          if (bridgeTaskId) {
+            return daemon.bridge.routePermissionRequest(bridgeTaskId, req, signal);
+          }
+          const raised = daemon.interactions.raise({
+            interactionId: req.requestId,
+            scope: meta?.scopeId ?? `session:${req.sessionId}`,
+            sourceKind: "acp_permission",
+            sessionId: req.sessionId,
+            parentSessionId: req.parentSessionId,
+            actorName: meta?.session.role ?? "antigravity",
+            title: req.title,
+            prompt: req.title,
+            context: req.toolCall ? JSON.stringify(req.toolCall, null, 2) : undefined,
+            options: req.options.map((opt) => ({
+              value: opt.optionId,
+              label: opt.name,
+              optionId: opt.optionId,
+              kind:
+                opt.kind === "allow_once" ||
+                opt.kind === "allow_always" ||
+                opt.kind === "reject_once" ||
+                opt.kind === "reject_always"
+                  ? opt.kind
+                  : undefined,
+            })),
+          });
+          return raised
+            .waitForDecision(signal)
+            .then((decision) =>
+              decision.outcome === "selected" || decision.outcome === "answered"
+                ? { outcome: "selected" as const, optionId: decision.optionId ?? decision.value ?? req.options[0]?.optionId ?? "" }
+                : { outcome: "cancelled" as const },
+            )
+            .catch(() => ({ outcome: "cancelled" as const }));
+        },
       }),
       "antigravity",
     );
@@ -649,10 +694,12 @@ export async function runCli(
   }
 
   const BRIDGE_COMMANDS = new Set([
+    "run",
     "spawn",
     "send",
     "wait",
     "inbox",
+    "merge",
     "status",
     "result",
     "cancel",
@@ -689,6 +736,9 @@ export async function runCli(
       }
       const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
       const taskIds = parseTaskFilterFlags(multiFlags);
+      const waitAll = flags["wait-all"] === true || flags.all === true;
+      const includeResults = flags["include-results"] === true || flags.results === true;
+      const consumeInbox = flags["consume-inbox"] === true || flags.consume === true;
       const waited = (await apiRequest(
         { url: conn.url, token: conn.token },
         "POST",
@@ -697,6 +747,9 @@ export async function runCli(
           caller,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(taskIds ? { taskIds } : {}),
+          ...(waitAll ? { waitAll: true } : {}),
+          ...(includeResults ? { includeResults: true } : {}),
+          ...(consumeInbox ? { consumeInbox: true } : {}),
         },
         callerHeaders,
       )) as { exitCode: number; lines?: string[]; hint?: string };
@@ -714,6 +767,7 @@ export async function runCli(
     const bridgeTarget = await resolveTarget(flags, paths, bridgeAutoAttach, io, env);
 
     switch (group) {
+      case "run":
       case "spawn": {
         let harnessId = flagStr(flags, "harness");
         let promptPositional = positional.slice(1);
@@ -726,24 +780,52 @@ export async function runCli(
           }
         }
         const prompt = readPromptInput(promptPositional, flags);
-        if (!prompt) throw new Error("plexus spawn requires a prompt (positional, -f <file>, or -)");
+        if (!prompt) throw new Error(`plexus ${group} requires a prompt (positional, -f <file>, or -)`);
         const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const waitTimeoutMs = parseDurationMs(flagStr(flags, "wait-timeout"));
+        const workspaceModeRaw =
+          flagStr(flags, "workspace-mode") ?? (flags.worktree === true ? "worktree" : undefined);
+        const payload = {
+          ...(harnessId ? { harnessId } : {}),
+          prompt,
+          cwd: resolve(flagStr(flags, "cwd") ?? process.cwd()),
+          ...(workspaceModeRaw ? { workspaceMode: workspaceModeRaw } : {}),
+          caller,
+          ...(flagStr(flags, "name") ? { name: flagStr(flags, "name") } : {}),
+          ...(flagStr(flags, "role") ? { role: flagStr(flags, "role") } : {}),
+          ...(flagStr(flags, "tier") ? { tier: flagStr(flags, "tier") as BridgePermissionTier } : {}),
+          ...(flagStr(flags, "model") ? { model: flagStr(flags, "model") } : {}),
+          ...(flagStr(flags, "effort") ? { effort: flagStr(flags, "effort") } : {}),
+          ...(flagStr(flags, "system") ? { systemPrompt: flagStr(flags, "system") } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(group === "run" && waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
+        };
+        const res = (await apiRequest(
+          bridgeTarget,
+          "POST",
+          group === "run" ? "/api/bridge/run" : "/api/bridge/spawn",
+          payload,
+          callerHeaders,
+        )) as { result?: string };
+        if (group === "run" && flags.json !== true && flags.raw === true) {
+          io.stdout(res.result ?? "");
+        } else {
+          io.stdout(JSON.stringify(res, null, 2));
+        }
+        return 0;
+      }
+      case "merge": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus merge requires <taskId|alias> [--dry-run] [--discard] [--no-cleanup]");
         const res = await apiRequest(
           bridgeTarget,
           "POST",
-          "/api/bridge/spawn",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/merge`,
           {
-            ...(harnessId ? { harnessId } : {}),
-            prompt,
-            cwd: resolve(flagStr(flags, "cwd") ?? process.cwd()),
             caller,
-            ...(flagStr(flags, "name") ? { name: flagStr(flags, "name") } : {}),
-            ...(flagStr(flags, "role") ? { role: flagStr(flags, "role") } : {}),
-            ...(flagStr(flags, "tier") ? { tier: flagStr(flags, "tier") as BridgePermissionTier } : {}),
-            ...(flagStr(flags, "model") ? { model: flagStr(flags, "model") } : {}),
-            ...(flagStr(flags, "effort") ? { effort: flagStr(flags, "effort") } : {}),
-            ...(flagStr(flags, "system") ? { systemPrompt: flagStr(flags, "system") } : {}),
-            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(flags["dry-run"] === true ? { dryRun: true } : {}),
+            ...(flags.discard === true ? { discard: true } : {}),
+            ...(flags["no-cleanup"] === true ? { cleanup: false } : {}),
           },
           callerHeaders,
         );

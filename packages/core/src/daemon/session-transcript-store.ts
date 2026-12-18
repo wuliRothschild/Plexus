@@ -327,6 +327,68 @@ export class SessionTranscriptStore {
     return Number(res.changes ?? 0);
   }
 
+  /**
+   * Copies transcript rows from `sourceSessionId` into `targetSessionId`, optionally bounded
+   * inclusively by `upToTurnIndex` or `upToSeq`, assigning fresh event IDs while preserving
+   * exact chronological ordering and turn indices.
+   */
+  copyTranscript(
+    sourceSessionId: string,
+    targetSessionId: string,
+    opts?: { upToTurnIndex?: number; upToSeq?: number; scopeId?: string; publish?: boolean },
+  ): SessionTranscriptEntry[] {
+    const clauses = ["session_id = ?"];
+    const params: SQLInputValue[] = [sourceSessionId];
+    if (opts?.upToTurnIndex !== undefined) {
+      clauses.push("(turn_index IS NULL OR turn_index <= ?)");
+      params.push(opts.upToTurnIndex);
+    }
+    if (opts?.upToSeq !== undefined) {
+      clauses.push("seq <= ?");
+      params.push(opts.upToSeq);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT seq, id, session_id, turn_index, kind, payload_json, created_at
+         FROM plexus_session_events
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY seq ASC`,
+      )
+      .all(...params) as unknown as RawTranscriptRow[];
+
+    const copied: SessionTranscriptEntry[] = [];
+    this.db.transaction(() => {
+      for (const row of rows) {
+        const freshId = `tx_${randomUUID().slice(0, 12)}`;
+        const res = this.db.run(
+          `INSERT INTO plexus_session_events (
+            id, session_id, turn_index, kind, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+          freshId,
+          targetSessionId,
+          row.turn_index,
+          row.kind,
+          row.payload_json,
+          row.created_at,
+        );
+        const decoded = decodeTranscriptRow({
+          ...row,
+          id: freshId,
+          seq: Number(res.lastInsertRowid),
+          session_id: targetSessionId,
+        });
+        if (decoded) copied.push(decoded);
+      }
+    });
+
+    if (opts?.publish) {
+      for (const entry of copied) {
+        this.publishTranscriptEvent(entry, opts.scopeId, false);
+      }
+    }
+    return copied;
+  }
+
   private lookupLastUnansweredUserTurn(sessionId: string):
     | {
         maxTurn: number;

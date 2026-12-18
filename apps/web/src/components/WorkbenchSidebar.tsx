@@ -6,12 +6,17 @@ import {
   ChevronRight,
   FolderPlus,
   GripVertical,
+  Kanban,
+  MessagesSquare,
   Pause,
   Play,
   Plus,
   Search,
   Settings,
+  Terminal,
   Trash2,
+  Users,
+  Workflow,
 } from "lucide-react";
 import {
   ContextMenu,
@@ -56,6 +61,7 @@ export interface WorkbenchSidebarProps {
   selectedGroupId?: string;
   selectedTeamId?: string;
   selectedSessionId?: string;
+  sessionStatusFilter?: "all" | "running" | "idle";
   selectedProjectCwd: string | null;
   workflowSearch: string;
   inboxPendingCount: number;
@@ -69,7 +75,10 @@ export interface WorkbenchSidebarProps {
   confirmDeleteSidebarRunId?: string;
   onNavigateTab: (tab: WorkbenchTabId) => void;
   onNewWorkflow: () => void;
+  onNewSession?: () => void;
   onNewGroup?: () => void;
+  onNewKanban?: () => void;
+  onNewTeam?: () => void;
   onSelectRun: (runId: string) => void;
   onSelectBoard: (boardId: string) => void;
   onSelectGroup?: (groupId: string) => void;
@@ -79,6 +88,10 @@ export interface WorkbenchSidebarProps {
   onDeleteGroup?: (groupId: string) => void;
   onSelectTeam: (teamId: string) => void;
   onSelectSession: (sessionId: string) => void;
+  onChangeSessionStatusFilter?: (filter: "all" | "running" | "idle") => void;
+  onRenameSession?: (sessionId: string, title: string) => void;
+  onBranchSession?: (sessionId: string) => void;
+  onDuplicateSession?: (sessionId: string) => void;
   onCancelSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
   onCopySessionId?: (sessionId: string) => void;
@@ -148,6 +161,7 @@ export function WorkbenchSidebar({
   selectedGroupId,
   selectedTeamId,
   selectedSessionId,
+  sessionStatusFilter,
   selectedProjectCwd,
   workflowSearch,
   inboxPendingCount,
@@ -161,7 +175,10 @@ export function WorkbenchSidebar({
   confirmDeleteSidebarRunId,
   onNavigateTab,
   onNewWorkflow,
+  onNewSession,
   onNewGroup,
+  onNewKanban,
+  onNewTeam,
   onSelectRun,
   onSelectBoard,
   onSelectGroup,
@@ -171,6 +188,10 @@ export function WorkbenchSidebar({
   onDeleteGroup,
   onSelectTeam,
   onSelectSession,
+  onChangeSessionStatusFilter,
+  onRenameSession,
+  onBranchSession,
+  onDuplicateSession,
   onCancelSession,
   onDeleteSession,
   onCopySessionId,
@@ -202,7 +223,27 @@ export function WorkbenchSidebar({
     x: number;
     y: number;
   } | null>(null);
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const newMenuRef = useRef<HTMLDivElement>(null);
   const { preview, schedulePreview, hidePreview } = useDelayedHoverPreview();
+
+  useEffect(() => {
+    if (!newMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (newMenuRef.current && !newMenuRef.current.contains(e.target as Node)) {
+        setNewMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setNewMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [newMenuOpen]);
 
   const getBoardId = useCallback((b: KanbanBoard) => b.id, []);
   const [orderedBoards, setBoardOrder] = usePersistedOrder("kanban-boards", kanbanBoards, getBoardId);
@@ -243,8 +284,16 @@ export function WorkbenchSidebar({
 
   const allRunIds = useMemo(() => grouped.allItems.map((item) => item.runId), [grouped.allItems]);
   const activeWorkflowCount = useMemo(
-    () => grouped.allItems.filter((item) => item.run.status === "running").length,
-    [grouped.allItems],
+    () => workflowRuns.filter((run) => getEffectiveWorkflowStatus(run) === "running").length,
+    [workflowRuns],
+  );
+  const workingGroupsCount = useMemo(
+    () => groups.filter((g) => !g.paused && g.members.some((m) => m.state === "working")).length,
+    [groups],
+  );
+  const runningSessionsCount = useMemo(
+    () => sessions.filter((s) => s.status === "running").length,
+    [sessions],
   );
 
   const toggleGroup = (key: string) => {
@@ -291,26 +340,138 @@ export function WorkbenchSidebar({
       data-testid="workbench-sidebar"
       onMouseLeave={hidePreview}
     >
-      <button
-        type="button"
-        className="plexus-agy-new-btn"
-        onClick={onNewWorkflow}
-        data-testid="sidebar-new-workflow"
-      >
-        <span className="plexus-agy-new-btn-dot" aria-hidden="true">
-          <Plus size={14} />
-        </span>
-        <span>{msg.app.newWorkflowBtn}</span>
-      </button>
+      <div className="plexus-new-menu-wrap" ref={newMenuRef}>
+        <button
+          type="button"
+          className="plexus-agy-new-btn"
+          aria-haspopup="menu"
+          aria-expanded={newMenuOpen}
+          onClick={() => setNewMenuOpen((v) => !v)}
+          data-testid="sidebar-new-menu-btn"
+        >
+          <span className="plexus-row-nowrap" style={{ gap: 8 }}>
+            <span className="plexus-agy-new-btn-dot" aria-hidden="true">
+              <Plus size={14} />
+            </span>
+            <span>{msg.app.newWorkflowBtn}</span>
+          </span>
+          <ChevronDown
+            size={12}
+            aria-hidden="true"
+            style={{
+              color: "var(--plexus-muted)",
+              transform: newMenuOpen ? "rotate(180deg)" : undefined,
+              transition: "transform 140ms var(--plexus-ease)",
+            }}
+          />
+        </button>
+
+        {newMenuOpen ? (
+          <div
+            className="plexus-new-menu"
+            role="menu"
+            aria-label={msg.app.newWorkflowBtn}
+            data-testid="sidebar-new-menu"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="plexus-new-menu-item"
+              data-testid="create-menu-workflow"
+              onClick={() => {
+                setNewMenuOpen(false);
+                onNewWorkflow();
+              }}
+            >
+              <Workflow size={13} />
+              <span>{msg.app.createMenuWorkflow}</span>
+            </button>
+            {onNewSession ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="plexus-new-menu-item"
+                data-testid="create-menu-session"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onNewSession();
+                }}
+              >
+                <Terminal size={13} />
+                <span>{msg.app.createMenuSession}</span>
+              </button>
+            ) : null}
+            {onNewGroup ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="plexus-new-menu-item"
+                data-testid="create-menu-group"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onNewGroup();
+                }}
+              >
+                <MessagesSquare size={13} />
+                <span>{msg.app.createMenuGroup}</span>
+              </button>
+            ) : null}
+            {onNewKanban ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="plexus-new-menu-item"
+                data-testid="create-menu-kanban"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onNewKanban();
+                }}
+              >
+                <Kanban size={13} />
+                <span>{msg.app.createMenuKanban}</span>
+              </button>
+            ) : null}
+            {onNewTeam ? (
+              <button
+                type="button"
+                role="menuitem"
+                className="plexus-new-menu-item"
+                data-testid="create-menu-team"
+                onClick={() => {
+                  setNewMenuOpen(false);
+                  onNewTeam();
+                }}
+              >
+                <Users size={13} />
+                <span>{msg.app.createMenuTeam}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
 
       <nav className="plexus-agy-nav" aria-label={msg.app.tabs.workflow}>
         {navItems.map((item) => {
           const isSelected = activeTab === item.id;
           let countBadge: number | undefined;
-          if (item.id === "workflow" && activeWorkflowCount > 0) countBadge = activeWorkflowCount;
-          if (item.id === "inbox" && inboxPendingCount > 0) countBadge = inboxPendingCount;
-          if (item.id === "groups" && groups.length > 0) countBadge = groups.length;
-          if (item.id === "sessions" && sessions.length > 0) countBadge = sessions.length;
+          let hasActivePulse = false;
+          if (item.id === "workflow") {
+            if (workflowRuns.length > 0) countBadge = workflowRuns.length;
+            hasActivePulse = activeWorkflowCount > 0;
+          } else if (item.id === "inbox") {
+            if (inboxPendingCount > 0) countBadge = inboxPendingCount;
+            hasActivePulse = inboxPendingCount > 0;
+          } else if (item.id === "kanban") {
+            if (kanbanBoards.length > 0) countBadge = kanbanBoards.length;
+          } else if (item.id === "groups") {
+            if (groups.length > 0) countBadge = groups.length;
+            hasActivePulse = workingGroupsCount > 0;
+          } else if (item.id === "teamwork") {
+            if (teamRuns.length > 0) countBadge = teamRuns.length;
+          } else if (item.id === "sessions") {
+            if (sessions.length > 0) countBadge = sessions.length;
+            hasActivePulse = runningSessionsCount > 0;
+          }
 
           return (
             <button
@@ -326,8 +487,22 @@ export function WorkbenchSidebar({
                 <span className="plexus-row-title-ellipsis">{item.label}</span>
               </span>
               {countBadge !== undefined ? (
-                <span className="plexus-badge" style={{ fontSize: 10, padding: "1px 6px" }}>
-                  {countBadge}
+                <span className="plexus-nav-badge-group">
+                  {hasActivePulse ? (
+                    <span
+                      className="plexus-status-dot"
+                      data-status="running"
+                      data-running="true"
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <span
+                    className="plexus-badge"
+                    data-testid={`nav-count-${item.id}`}
+                    style={{ fontSize: 10, padding: "1px 6px" }}
+                  >
+                    {countBadge}
+                  </span>
                 </span>
               ) : null}
             </button>
@@ -665,7 +840,20 @@ export function WorkbenchSidebar({
         <div className="plexus-agy-sidebar-section" data-testid="sidebar-kanban-context">
           <div className="plexus-agy-sidebar-section-head">
             <span>{msg.kanban.title}</span>
-            <span className="plexus-badge">{orderedBoards.length}</span>
+            <div className="plexus-row-gap" style={{ gap: 4 }}>
+              <span className="plexus-badge">{orderedBoards.length}</span>
+              {onNewKanban ? (
+                <button
+                  type="button"
+                  className="plexus-btn-xs"
+                  title={msg.app.createMenuKanban}
+                  data-testid="sidebar-new-kanban"
+                  onClick={onNewKanban}
+                >
+                  <Plus size={11} />
+                </button>
+              ) : null}
+            </div>
           </div>
           <div className="plexus-agy-sidebar-list">
             {orderedBoards.map((board) => (
@@ -823,7 +1011,20 @@ export function WorkbenchSidebar({
         <div className="plexus-agy-sidebar-section" data-testid="sidebar-teamwork-context">
           <div className="plexus-agy-sidebar-section-head">
             <span>{msg.teamwork.title}</span>
-            <span className="plexus-badge">{orderedTeams.length}</span>
+            <div className="plexus-row-gap" style={{ gap: 4 }}>
+              <span className="plexus-badge">{orderedTeams.length}</span>
+              {onNewTeam ? (
+                <button
+                  type="button"
+                  className="plexus-btn-xs"
+                  title={msg.app.createMenuTeam}
+                  data-testid="sidebar-new-team"
+                  onClick={onNewTeam}
+                >
+                  <Plus size={11} />
+                </button>
+              ) : null}
+            </div>
           </div>
           <div className="plexus-agy-sidebar-list">
             {orderedTeams.map((team) => (
@@ -858,9 +1059,15 @@ export function WorkbenchSidebar({
         <SidebarSessionsSection
           sessions={sessions}
           selectedSessionId={selectedSessionId}
+          controlledStatusFilter={sessionStatusFilter}
+          onChangeStatusFilter={onChangeSessionStatusFilter}
           msg={msg}
           locale={locale}
           onSelectSession={onSelectSession}
+          onNewSession={onNewSession}
+          onRenameSession={onRenameSession}
+          onBranchSession={onBranchSession}
+          onDuplicateSession={onDuplicateSession}
           onCancelSession={onCancelSession}
           onDeleteSession={onDeleteSession}
           onCopySessionId={onCopySessionId}
@@ -970,9 +1177,15 @@ export function WorkbenchSidebar({
 function SidebarSessionsSection({
   sessions,
   selectedSessionId,
+  controlledStatusFilter,
+  onChangeStatusFilter,
   msg,
   locale,
   onSelectSession,
+  onNewSession,
+  onRenameSession,
+  onBranchSession,
+  onDuplicateSession,
   onCancelSession,
   onDeleteSession,
   onCopySessionId,
@@ -981,9 +1194,15 @@ function SidebarSessionsSection({
 }: {
   sessions: SessionRecord[];
   selectedSessionId?: string;
+  controlledStatusFilter?: "all" | "running" | "idle";
+  onChangeStatusFilter?: (filter: "all" | "running" | "idle") => void;
   msg: ReturnType<typeof getMessages>;
   locale: string;
   onSelectSession: (sessionId: string) => void;
+  onNewSession?: () => void;
+  onRenameSession?: (sessionId: string, title: string) => void;
+  onBranchSession?: (sessionId: string) => void;
+  onDuplicateSession?: (sessionId: string) => void;
   onCancelSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
   onCopySessionId?: (sessionId: string) => void;
@@ -994,8 +1213,15 @@ function SidebarSessionsSection({
   hidePreview: () => void;
 }) {
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "running" | "idle">("all");
+  const [internalFilter, setInternalFilter] = useState<"all" | "running" | "idle">("all");
+  const statusFilter = controlledStatusFilter ?? internalFilter;
+  const setStatusFilter = (next: "all" | "running" | "idle") => {
+    setInternalFilter(next);
+    onChangeStatusFilter?.(next);
+  };
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [sessionContextMenu, setSessionContextMenu] = useState<{
     sessionId: string;
     x: number;
@@ -1004,6 +1230,12 @@ function SidebarSessionsSection({
 
   const getSessionId = useCallback((s: SessionRecord) => s.sessionId, []);
   const [orderedSessions, setSessionOrder] = usePersistedOrder("sessions", sessions, getSessionId);
+
+  const runningCount = useMemo(
+    () => orderedSessions.filter((s) => s.status === "running").length,
+    [orderedSessions],
+  );
+  const idleCount = orderedSessions.length - runningCount;
 
   const sessionStatusLabel = (st: SessionRecord["status"]) => {
     if (st === "running") return msg.sessions.runningStatus;
@@ -1029,6 +1261,7 @@ function SidebarSessionsSection({
   const sessionSortable = useSortableList({
     scope: "sidebar-sessions",
     ids: useMemo(() => filteredSessions.map((s) => s.sessionId), [filteredSessions]),
+    disabled: renamingSessionId !== null,
     onReorder: (nextVisibleIds) => {
       const visibleSet = new Set(nextVisibleIds);
       const hidden = orderedSessions.map((s) => s.sessionId).filter((id) => !visibleSet.has(id));
@@ -1042,8 +1275,31 @@ function SidebarSessionsSection({
   return (
     <div className="plexus-agy-sidebar-section" data-testid="sidebar-sessions-context">
       <div className="plexus-agy-sidebar-section-head">
-        <span>{msg.sessions.title}</span>
-        <span className="plexus-badge">{filteredSessions.length}</span>
+        <span className="plexus-row-nowrap" style={{ gap: 6 }}>
+          <span>{msg.sessions.title}</span>
+          <span
+            className="plexus-badge"
+            data-status={runningCount > 0 ? "running" : "idle"}
+            data-testid="sidebar-sessions-running-badge"
+            style={{ fontSize: 10, padding: "0 5px" }}
+          >
+            {msg.sessions.runningCountLabel.replace("{count}", String(runningCount))}
+          </span>
+        </span>
+        <div className="plexus-row-gap" style={{ gap: 4 }}>
+          <span className="plexus-badge">{filteredSessions.length}</span>
+          {onNewSession ? (
+            <button
+              type="button"
+              className="plexus-btn-xs"
+              title={msg.sessions.newSessionBtn}
+              data-testid="sidebar-new-session"
+              onClick={onNewSession}
+            >
+              <Plus size={11} />
+            </button>
+          ) : null}
+        </div>
       </div>
       <div className="plexus-sidebar-tools">
         <div style={{ position: "relative" }}>
@@ -1071,29 +1327,33 @@ function SidebarSessionsSection({
           <button
             type="button"
             className={`plexus-filter-pill ${statusFilter === "all" ? "is-active" : ""}`}
+            data-testid="sessions-filter-all"
             onClick={() => setStatusFilter("all")}
           >
-            {msg.sessions.filterAll}
+            {`${msg.sessions.filterAll} (${orderedSessions.length})`}
           </button>
           <button
             type="button"
             className={`plexus-filter-pill ${statusFilter === "running" ? "is-active" : ""}`}
+            data-testid="sessions-filter-running"
             onClick={() => setStatusFilter("running")}
           >
-            {msg.sessions.runningStatus}
+            {`${msg.sessions.runningStatus} (${runningCount})`}
           </button>
           <button
             type="button"
             className={`plexus-filter-pill ${statusFilter === "idle" ? "is-active" : ""}`}
+            data-testid="sessions-filter-idle"
             onClick={() => setStatusFilter("idle")}
           >
-            {msg.sessions.idleStatus}
+            {`${msg.sessions.idleStatus} (${idleCount})`}
           </button>
         </div>
       </div>
       <div className="plexus-agy-sidebar-list" onScroll={hidePreview}>
         {filteredSessions.map((sess) => {
           const confirmingDelete = confirmDeleteId === sess.sessionId;
+          const isRenaming = renamingSessionId === sess.sessionId;
           return (
             <div
               key={sess.sessionId}
@@ -1102,16 +1362,34 @@ function SidebarSessionsSection({
               className="plexus-run-item plexus-sortable-item"
               aria-current={selectedSessionId === sess.sessionId ? "true" : undefined}
               {...sessionSortable.getItemProps(sess.sessionId)}
-              onClick={() => onSelectSession(sess.sessionId)}
+              onClick={() => {
+                if (!isRenaming) onSelectSession(sess.sessionId);
+              }}
+              onDoubleClick={() => {
+                if (!onRenameSession) return;
+                setRenamingSessionId(sess.sessionId);
+                setRenameDraft(sess.role?.trim() || sess.harnessId);
+              }}
               onKeyDown={(e) => {
                 sessionSortable.getItemProps(sess.sessionId).onKeyDown(e);
                 if (!e.defaultPrevented && (e.key === "Enter" || e.key === " ")) {
+                  const t = e.target as HTMLElement;
+                  if (t.tagName === "INPUT" || t.tagName === "BUTTON") return;
                   e.preventDefault();
                   onSelectSession(sess.sessionId);
                 }
               }}
               onContextMenu={(e) => {
-                if (!onDeleteSession && !onCancelSession && !onCopySessionId) return;
+                if (
+                  !onRenameSession &&
+                  !onBranchSession &&
+                  !onDuplicateSession &&
+                  !onDeleteSession &&
+                  !onCancelSession &&
+                  !onCopySessionId
+                ) {
+                  return;
+                }
                 e.preventDefault();
                 hidePreview();
                 setSessionContextMenu({
@@ -1121,6 +1399,7 @@ function SidebarSessionsSection({
                 });
               }}
               onMouseEnter={(e) => {
+                if (isRenaming) return;
                 const el = e.currentTarget;
                 schedulePreview(el, () => ({
                   title: sess.role || sess.harnessId,
@@ -1156,12 +1435,29 @@ function SidebarSessionsSection({
                     data-running={sess.status === "running" ? "true" : "false"}
                     aria-hidden="true"
                   />
-                  <span
-                    className="plexus-row-title-ellipsis"
-                    style={{ fontSize: 12.2, fontWeight: 500 }}
-                  >
-                    {sess.role || sess.harnessId}
-                  </span>
+                  {isRenaming ? (
+                    <InlineRenameInput
+                      value={renameDraft}
+                      placeholder={msg.app.renamePlaceholder}
+                      ariaLabel={msg.sessions.renameBtn}
+                      onChange={setRenameDraft}
+                      onCommit={() => {
+                        const trimmed = renameDraft.trim();
+                        setRenamingSessionId(null);
+                        if (trimmed && trimmed !== (sess.role?.trim() || sess.harnessId)) {
+                          onRenameSession?.(sess.sessionId, trimmed);
+                        }
+                      }}
+                      onCancel={() => setRenamingSessionId(null)}
+                    />
+                  ) : (
+                    <span
+                      className="plexus-row-title-ellipsis"
+                      style={{ fontSize: 12.2, fontWeight: 500 }}
+                    >
+                      {sess.role || sess.harnessId}
+                    </span>
+                  )}
                 </span>
                 <span
                   className="plexus-badge"
@@ -1256,6 +1552,36 @@ function SidebarSessionsSection({
                 ariaLabel={target.role || target.sessionId}
                 onClose={() => setSessionContextMenu(null)}
                 items={[
+                  ...(onRenameSession
+                    ? [
+                        {
+                          id: "rename",
+                          label: msg.sessions.renameBtn,
+                          onSelect: () => {
+                            setRenamingSessionId(target.sessionId);
+                            setRenameDraft(target.role?.trim() || target.harnessId);
+                          },
+                        },
+                      ]
+                    : []),
+                  ...(onBranchSession
+                    ? [
+                        {
+                          id: "branch",
+                          label: msg.sessions.branchBtn,
+                          onSelect: () => onBranchSession(target.sessionId),
+                        },
+                      ]
+                    : []),
+                  ...(onDuplicateSession
+                    ? [
+                        {
+                          id: "duplicate",
+                          label: msg.sessions.duplicateBtn,
+                          onSelect: () => onDuplicateSession(target.sessionId),
+                        },
+                      ]
+                    : []),
                   ...(target.status === "running" && onCancelSession
                     ? [
                         {

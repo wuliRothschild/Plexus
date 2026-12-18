@@ -287,7 +287,7 @@ function hitTestSmallestRect(
   return best ? { el: best.el, rect: best.rect } : null;
 }
 
-function suppressNextClickOnce(): void {
+function suppressNextClickOnce(sourceEl: HTMLElement): void {
   if (typeof window === "undefined") return;
   let cleared = false;
   const cleanup = () => {
@@ -296,13 +296,15 @@ function suppressNextClickOnce(): void {
     window.removeEventListener("click", onClick, true);
   };
   const onClick = (ev: MouseEvent) => {
+    cleanup();
+    if (!sourceEl.isConnected) return;
+    if (!(ev.target instanceof Node) || !sourceEl.contains(ev.target)) return;
     ev.preventDefault();
     ev.stopPropagation();
     ev.stopImmediatePropagation?.();
-    cleanup();
   };
   window.addEventListener("click", onClick, { capture: true });
-  setTimeout(cleanup, 90);
+  setTimeout(cleanup, 0);
 }
 
 interface PointerDragCoreOptions {
@@ -515,7 +517,7 @@ function usePointerSortableCore({
         resetVisualState();
         if (!wasActivated) return;
 
-        suppressNextClickOnce();
+        suppressNextClickOnce(itemEl);
         if (finalItem || (allowGroups && finalGroup)) {
           onCommitDropRef.current({
             sourceId: id,

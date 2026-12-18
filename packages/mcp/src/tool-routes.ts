@@ -369,10 +369,12 @@ export function routeProvidersAction(input: {
 export function routeBridgeAction(
   input: {
     action:
+      | "run"
       | "spawn"
       | "send"
       | "wait"
       | "inbox"
+      | "merge"
       | "status"
       | "result"
       | "cancel"
@@ -402,10 +404,18 @@ export function routeBridgeAction(
     model?: string;
     effort?: string;
     cwd?: string;
+    workspaceMode?: "inherit" | "worktree" | "share";
     systemPrompt?: string;
     caller?: string;
     status?: string;
     timeoutMs?: number;
+    waitTimeoutMs?: number;
+    waitAll?: boolean;
+    includeResults?: boolean;
+    consumeInbox?: boolean;
+    dryRun?: boolean;
+    cleanup?: boolean;
+    discard?: boolean;
     maxTokens?: number;
     maxLines?: number;
     olderThanMs?: number;
@@ -417,6 +427,26 @@ export function routeBridgeAction(
   const taskRef = enc(input.taskId ?? input.name);
 
   switch (input.action) {
+    case "run":
+      return [
+        "POST",
+        "/api/bridge/run",
+        {
+          ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+          prompt: input.prompt ?? input.message ?? "",
+          ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
+          caller,
+          ...(input.name ? { name: input.name } : {}),
+          ...(input.role ? { role: input.role } : {}),
+          ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
+          ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.waitTimeoutMs !== undefined ? { waitTimeoutMs: input.waitTimeoutMs } : {}),
+        },
+      ];
     case "spawn":
       return [
         "POST",
@@ -425,6 +455,7 @@ export function routeBridgeAction(
           ...(input.harnessId ? { harnessId: input.harnessId } : {}),
           prompt: input.prompt ?? input.message ?? "",
           ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
           caller,
           ...(input.name ? { name: input.name } : {}),
           ...(input.role ? { role: input.role } : {}),
@@ -454,6 +485,9 @@ export function routeBridgeAction(
           caller,
           ...(input.taskIds ? { taskIds: input.taskIds } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.waitAll !== undefined ? { waitAll: input.waitAll } : {}),
+          includeResults: input.includeResults ?? true,
+          ...(input.consumeInbox !== undefined ? { consumeInbox: input.consumeInbox } : {}),
         },
       ];
     case "inbox":
@@ -464,6 +498,17 @@ export function routeBridgeAction(
           caller,
           ...(input.taskIds ? { taskIds: input.taskIds } : {}),
           ...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+        },
+      ];
+    case "merge":
+      return [
+        "POST",
+        `/api/bridge/tasks/${taskRef}/merge`,
+        {
+          caller,
+          ...(input.dryRun !== undefined ? { dryRun: input.dryRun } : {}),
+          ...(input.cleanup !== undefined ? { cleanup: input.cleanup } : {}),
+          ...(input.discard !== undefined ? { discard: input.discard } : {}),
         },
       ];
     case "status":

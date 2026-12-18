@@ -10,6 +10,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import {
+  DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS,
   DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
   DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
   DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS,
@@ -100,6 +101,9 @@ export function SettingsView({
   const [bridgeMaxActiveText, setBridgeMaxActiveText] = useState<string>(() =>
     String(bridgeSettings?.maxActivePerCaller ?? DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER),
   );
+  const [bridgeDefaultTimeoutText, setBridgeDefaultTimeoutText] = useState<string>(() =>
+    String(bridgeSettings?.defaultTimeoutMs ?? DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS),
+  );
   const [gatewayFirstByteText, setGatewayFirstByteText] = useState<string>(() =>
     String(gatewaySettings?.firstByteTimeoutMs ?? DEFAULT_GATEWAY_FIRST_BYTE_TIMEOUT_MS),
   );
@@ -116,6 +120,9 @@ export function SettingsView({
     if (!bridgeSettings) return;
     setBridgeMaxConcurrentText(String(bridgeSettings.maxConcurrentPerCaller));
     setBridgeMaxActiveText(String(bridgeSettings.maxActivePerCaller));
+    setBridgeDefaultTimeoutText(
+      String(bridgeSettings.defaultTimeoutMs ?? DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS),
+    );
   }, [bridgeSettings]);
 
   useEffect(() => {
@@ -138,6 +145,7 @@ export function SettingsView({
 
     const maxConcurrentPerCaller = parseNonNegInt(bridgeMaxConcurrentText);
     const maxActivePerCaller = parseNonNegInt(bridgeMaxActiveText);
+    const defaultTimeoutMs = parseNonNegInt(bridgeDefaultTimeoutText);
     const firstByteTimeoutMs = parseNonNegInt(gatewayFirstByteText);
     const streamIdleTimeoutMs = parseNonNegInt(gatewayStreamIdleText);
     const nonStreamTimeoutMs = parseNonNegInt(gatewayNonStreamText);
@@ -145,6 +153,7 @@ export function SettingsView({
     if (
       maxConcurrentPerCaller === null ||
       maxActivePerCaller === null ||
+      defaultTimeoutMs === null ||
       maxConcurrentPerCaller > 1_000_000 ||
       maxActivePerCaller > 1_000_000 ||
       firstByteTimeoutMs === null ||
@@ -157,7 +166,11 @@ export function SettingsView({
 
     try {
       if (onSaveBridgeSettings) {
-        await onSaveBridgeSettings({ maxConcurrentPerCaller, maxActivePerCaller });
+        await onSaveBridgeSettings({
+          maxConcurrentPerCaller,
+          maxActivePerCaller,
+          defaultTimeoutMs,
+        });
       }
       if (onSaveGatewaySettings) {
         await onSaveGatewaySettings({
@@ -546,6 +559,23 @@ export function SettingsView({
                 value={bridgeMaxActiveText}
                 onChange={(e) => {
                   setBridgeMaxActiveText(e.target.value);
+                  setRuntimeSaved(false);
+                  setRuntimeError(null);
+                }}
+              />
+            </label>
+
+            <label className="plexus-field">
+              <span className="plexus-field-label">{msg.bridgeDefaultTimeoutLabel}</span>
+              <input
+                aria-label={msg.bridgeDefaultTimeoutLabel}
+                className="plexus-input"
+                type="number"
+                min="0"
+                step="1000"
+                value={bridgeDefaultTimeoutText}
+                onChange={(e) => {
+                  setBridgeDefaultTimeoutText(e.target.value);
                   setRuntimeSaved(false);
                   setRuntimeError(null);
                 }}

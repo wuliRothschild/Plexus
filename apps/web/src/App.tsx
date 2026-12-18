@@ -33,6 +33,7 @@ import {
   Square,
 } from "lucide-react";
 import {
+  CreateSessionModal,
   GlobalOverlayScrollbars,
   GroupView,
   KanbanBoardView,
@@ -235,6 +236,38 @@ function mapRawApproval(raw: Record<string, unknown>): PendingConfirmWorkflow | 
   };
 }
 
+export function TopbarRunningSessionsPill({
+  count,
+  label,
+  title,
+  onClick,
+}: {
+  count: number;
+  label: string;
+  title: string;
+  onClick?: () => void;
+}) {
+  const active = count > 0;
+  return (
+    <button
+      type="button"
+      className="plexus-telemetry-pill plexus-topbar-sessions-pill"
+      data-active={active ? "true" : "false"}
+      data-testid="topbar-running-sessions-pill"
+      title={title}
+      onClick={onClick}
+    >
+      <span
+        className="plexus-status-dot"
+        data-status={active ? "running" : "idle"}
+        data-running={active ? "true" : "false"}
+        aria-hidden="true"
+      />
+      <span>{label}</span>
+    </button>
+  );
+}
+
 export function TopbarConnectionPill({
   connected,
   working,
@@ -423,6 +456,10 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const [selectedGroupId, setSelectedGroupId] = useState<string | undefined>();
   const [selectedTeamId, setSelectedTeamId] = useState<string | undefined>();
   const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>();
+  const [sessionStatusFilter, setSessionStatusFilter] = useState<"all" | "running" | "idle">("all");
+  const [createSessionModalOpen, setCreateSessionModalOpen] = useState(false);
+  const [createEntityModal, setCreateEntityModal] = useState<"kanban" | "team" | null>(null);
+  const [createEntityName, setCreateEntityName] = useState("");
   const [groupPickerModal, setGroupPickerModal] = useState<
     { mode: "create" } | { mode: "add"; groupId: string } | null
   >(null);
@@ -1054,6 +1091,69 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       ),
     [store.groups],
   );
+  const runningSessionsCount = useMemo(
+    () => store.sessions.filter((s) => s.status === "running").length,
+    [store.sessions],
+  );
+
+  const handleCreateSession = useCallback(
+    async (input: { model?: string; title?: string; cwd?: string; systemPrompt?: string }) => {
+      const res = await client.createSession(input);
+      usePlexusStore.getState().upsertSession(res.session);
+      setSelectedSessionId(res.session.sessionId);
+      setSessionStatusFilter("all");
+      navigateTab("sessions");
+      setStatusNote(msg.sessions.createdNotice);
+    },
+    [client, msg.sessions.createdNotice, navigateTab],
+  );
+
+  const handleRenameSession = useCallback(
+    async (sessionId: string, title: string) => {
+      try {
+        const res = await client.renameSession(sessionId, title);
+        usePlexusStore.getState().upsertSession(res.session);
+        setStatusNote(msg.sessions.renamedNotice);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client, msg.sessions.renamedNotice],
+  );
+
+  const handleBranchSession = useCallback(
+    async (sessionId: string, opts?: { upToTurnIndex?: number }) => {
+      try {
+        const res = await client.branchSession(sessionId, opts);
+        usePlexusStore.getState().upsertSession(res.session);
+        usePlexusStore.getState().setSessionTranscript(res.session.sessionId, res.entries ?? []);
+        setSelectedSessionId(res.session.sessionId);
+        setSessionStatusFilter("all");
+        navigateTab("sessions");
+        setStatusNote(msg.sessions.branchedNotice);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client, msg.sessions.branchedNotice, navigateTab],
+  );
+
+  const handleDuplicateSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const res = await client.duplicateSession(sessionId);
+        usePlexusStore.getState().upsertSession(res.session);
+        usePlexusStore.getState().setSessionTranscript(res.session.sessionId, res.entries ?? []);
+        setSelectedSessionId(res.session.sessionId);
+        setSessionStatusFilter("all");
+        navigateTab("sessions");
+        setStatusNote(msg.sessions.duplicatedNotice);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client, msg.sessions.duplicatedNotice, navigateTab],
+  );
 
   const modalApproval = activeModalApprovalId
     ? store.pendingApprovals.find((a) => (a.approvalId ?? a.scriptHash) === activeModalApprovalId)
@@ -1135,10 +1235,19 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         <div className="plexus-agy-topbar-right">
           <TopbarConnectionPill
             connected={store.connected}
-            working={runningWorkflowsCount > 0 || workingGroupMembersCount > 0}
+            working={runningWorkflowsCount > 0 || workingGroupMembersCount > 0 || runningSessionsCount > 0}
             connectedLabel={msg.app.liveBus}
             connectingLabel={msg.app.connecting}
             onReconnect={isTauri ? () => void handleRefreshWorkspace() : undefined}
+          />
+          <TopbarRunningSessionsPill
+            count={runningSessionsCount}
+            label={msg.app.runningSessionsLabel.replace("{count}", String(runningSessionsCount))}
+            title={msg.app.runningSessionsTitle}
+            onClick={() => {
+              setSessionStatusFilter("running");
+              navigateTab("sessions");
+            }}
           />
           {runningWorkflowsCount > 0 ? (
             <span className="plexus-badge">
@@ -1244,6 +1353,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               selectedGroupId={activeGroupId}
               selectedTeamId={activeTeamId}
               selectedSessionId={effectiveSessionId}
+              sessionStatusFilter={sessionStatusFilter}
               selectedProjectCwd={store.selectedProjectCwd}
               workflowSearch={store.workflowSearch}
               inboxPendingCount={pendingInboxCount}
@@ -1257,14 +1367,22 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               confirmDeleteSidebarRunId={confirmDeleteSidebarRunId}
               onNavigateTab={navigateTab}
               onNewWorkflow={() => {
-                if (activeTab === "groups") {
-                  setGroupPickerModal({ mode: "create" });
-                  return;
-                }
                 navigateTab("workflow");
                 setComposerOpen(true);
               }}
+              onNewSession={() => {
+                if (runtimeCatalog.length === 0) void refreshModelCatalog(false);
+                setCreateSessionModalOpen(true);
+              }}
               onNewGroup={() => setGroupPickerModal({ mode: "create" })}
+              onNewKanban={() => {
+                setCreateEntityName("");
+                setCreateEntityModal("kanban");
+              }}
+              onNewTeam={() => {
+                setCreateEntityName("");
+                setCreateEntityModal("team");
+              }}
               onSelectRun={(runId) => {
                 setSelectedRunId(runId);
                 store.setWorkflowSubView("canvas");
@@ -1304,6 +1422,10 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               }
               onSelectTeam={(teamId) => setSelectedTeamId(teamId)}
               onSelectSession={(sessionId) => setSelectedSessionId(sessionId)}
+              onChangeSessionStatusFilter={(filter) => setSessionStatusFilter(filter)}
+              onRenameSession={(sessionId, title) => void handleRenameSession(sessionId, title)}
+              onBranchSession={(sessionId) => void handleBranchSession(sessionId)}
+              onDuplicateSession={(sessionId) => void handleDuplicateSession(sessionId)}
               onCancelSession={(sessionId) =>
                 void client
                   .cancelSession(sessionId)
@@ -1853,6 +1975,13 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   messages={store.messages}
                   hideSessionRail
                   onSelectSession={(sid) => setSelectedSessionId(sid)}
+                  onCreateSession={() => {
+                    if (runtimeCatalog.length === 0) void refreshModelCatalog(false);
+                    setCreateSessionModalOpen(true);
+                  }}
+                  onRenameSession={handleRenameSession}
+                  onBranchSession={handleBranchSession}
+                  onDuplicateSession={handleDuplicateSession}
                   onOpenSessionNative={(sess) => {
                     void client
                       .openNativeSession(sess.nativeSessionId ?? sess.sessionId, sess.harnessId, {
@@ -2282,6 +2411,121 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
           }}
           onClose={() => setActorSwitchModal(null)}
         />
+      ) : null}
+
+      {/* Create Standalone Session Modal */}
+      {createSessionModalOpen ? (
+        <CreateSessionModal
+          open
+          defaultCwd={store.selectedProjectCwd ?? "."}
+          runtimeCatalog={runtimeCatalog}
+          availableModels={availableModels}
+          catalogLoading={catalogLoading}
+          onRefreshCatalog={() => refreshModelCatalog(true)}
+          onCreate={handleCreateSession}
+          onClose={() => setCreateSessionModalOpen(false)}
+        />
+      ) : null}
+
+      {/* Create Kanban Board / Team Run Modal */}
+      {createEntityModal ? (
+        <div
+          className="plexus-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            createEntityModal === "kanban"
+              ? msg.app.createKanbanModalTitle
+              : msg.app.createTeamModalTitle
+          }
+          data-testid={`create-${createEntityModal}-modal`}
+        >
+          <form
+            className="plexus-modal-card"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const trimmed = createEntityName.trim();
+              if (!trimmed) return;
+              const target = createEntityModal;
+              setCreateEntityModal(null);
+              setCreateEntityName("");
+              if (target === "kanban") {
+                void client
+                  .createKanbanBoard(trimmed)
+                  .then(async (res) => {
+                    setSelectedBoardId(res.board.id);
+                    navigateTab("kanban");
+                    await hydrateAll();
+                  })
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+              } else {
+                void client
+                  .createTeamRun(trimmed)
+                  .then(async (res) => {
+                    setSelectedTeamId(res.run.id);
+                    navigateTab("teamwork");
+                    await hydrateAll();
+                  })
+                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+              }
+            }}
+          >
+            <div className="plexus-row-between">
+              <div className="plexus-row-gap" style={{ gap: 6 }}>
+                {createEntityModal === "kanban" ? (
+                  <Kanban size={15} style={{ color: "var(--plexus-accent)" }} />
+                ) : (
+                  <Users size={15} style={{ color: "var(--plexus-accent)" }} />
+                )}
+                <strong>
+                  {createEntityModal === "kanban"
+                    ? msg.app.createKanbanModalTitle
+                    : msg.app.createTeamModalTitle}
+                </strong>
+              </div>
+              <button
+                type="button"
+                className="plexus-icon-btn"
+                aria-label={msg.workflow.cancelBtn}
+                onClick={() => setCreateEntityModal(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <input
+              type="text"
+              className="plexus-input"
+              data-testid={`create-${createEntityModal}-input`}
+              autoFocus
+              placeholder={
+                createEntityModal === "kanban"
+                  ? msg.kanban.newBoardPlaceholder
+                  : msg.teamwork.newTeamPlaceholder
+              }
+              value={createEntityName}
+              onChange={(e) => setCreateEntityName(e.target.value)}
+            />
+            <div className="plexus-row-between" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="plexus-btn-xs"
+                onClick={() => setCreateEntityModal(null)}
+              >
+                {msg.workflow.cancelBtn}
+              </button>
+              <button
+                type="submit"
+                className="plexus-btn-primary"
+                data-testid={`create-${createEntityModal}-submit`}
+                disabled={!createEntityName.trim()}
+              >
+                {createEntityModal === "kanban"
+                  ? msg.kanban.createBoardBtn
+                  : msg.teamwork.startTeamBtn}
+              </button>
+            </div>
+          </form>
+        </div>
       ) : null}
 
       {/* Native Session Picker Modal (Create Group / Add Native Members) */}

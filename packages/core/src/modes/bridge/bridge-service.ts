@@ -6,6 +6,8 @@ import {
   BRIDGE_TIER_RANK,
   BridgeAskRequestSchema,
   BridgeInboxRequestSchema,
+  BridgeMergeRequestSchema,
+  BridgeRunRequestSchema,
   BridgeSendRequestSchema,
   BridgeSpawnRequestSchema,
   BridgeTaskRecordSchema,
@@ -13,6 +15,7 @@ import {
   BridgeWaitRequestSchema,
   bridgeTierToPermissions,
   canDelegateBridgeTier,
+  DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS,
   DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
   DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
   packBridgeInboxItems,
@@ -24,6 +27,8 @@ import {
   type BridgeRuntimeSettings,
   type BridgeTaskRecord,
   type BridgeTaskStatus,
+  type BridgeWorkspaceMode,
+  type BridgeWorkspaceStatus,
   type ModelTarget,
   type PackedInboxItem,
   type PermissionCeiling,
@@ -36,7 +41,19 @@ import { permissionPolicyToBridgeTier } from "../../config/host-permissions.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
 import { parseNonNegativeIntEnv } from "../../gateway/timeout-policy.js";
 import { cleanupPlexusOwnedNativeSessionArtifacts } from "../../runtime/model-switch-service.js";
+import {
+  detectIncompleteOrDegenerateTurnOutput,
+  isTransientRecoverableTurnError,
+  TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
+} from "../../runtime/turn-recovery.js";
 import { recordTurnRuntimeEvent } from "../../runtime/turn-utils.js";
+import {
+  createBridgeWorktree,
+  inspectBridgeWorktreeDiff,
+  mergeBridgeWorktree,
+  removeBridgeWorktree,
+  type BridgeWorktreeMergeResult,
+} from "./bridge-worktree.js";
 import {
   HostNotifierRegistry,
   buildPendingReminderSummary,
@@ -49,8 +66,11 @@ export interface BridgeServiceOptions {
   maxConcurrentPerCaller?: number;
   /** Optional explicit override for simultaneously executing tasks per caller (`0` = unlimited). */
   maxActivePerCaller?: number;
+  /** Optional explicit override for per-turn wall-clock timeout in ms (`0` = unlimited). */
   defaultTimeoutMs?: number;
   stallTimeoutMs?: number;
+  /** Base backoff delay (ms) before resuming a task after a transient ECONNRESET/5xx crash (default `2000`). */
+  transientRetryBaseMs?: number;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -62,6 +82,10 @@ interface PendingBridgeSlot {
   prompt: string;
   timeoutMs: number;
   cwd: string;
+  workspaceMode: BridgeWorkspaceMode;
+  worktreePath?: string;
+  repoRoot?: string;
+  baseCommit?: string;
   modelTarget: ModelTarget;
   permission: PermissionCeiling;
   permissionPolicy: PermissionPolicy;
@@ -83,6 +107,13 @@ interface RawBridgeTaskRow {
   effort: string | null;
   tier: BridgePermissionTier;
   cwd: string;
+  workspace_mode: BridgeWorkspaceMode | null;
+  worktree_path: string | null;
+  repo_root: string | null;
+  base_commit: string | null;
+  workspace_status: BridgeWorkspaceStatus | null;
+  files_changed_json: string | null;
+  diff_stat: string | null;
   status: BridgeTaskStatus;
   stalled: number;
   turns_completed: number;
@@ -129,9 +160,25 @@ interface ActiveBridgeRun {
 }
 
 const HIGH_REASONING_EFFORTS = new Set(["high", "xhigh", "max"]);
-const EMPTY_RESULT_CONTINUATION_PROMPT =
-  "Your previous step ended after reasoning or tool execution without producing a final visible response. Deliver your complete final answer and findings now based on the work already completed, without repeating finished tool calls.";
 const MAX_FALLBACK_REASONING_CHARS = 4_000;
+const MAX_INCOMPLETE_CONTINUATION_ATTEMPTS = 2;
+const MAX_TRANSIENT_CRASH_RECOVERY_ATTEMPTS = 2;
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolveSleep) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, ms);
+    timer.unref?.();
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolveSleep();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function extractToolTimeoutHintMs(rawArgs: unknown): number | undefined {
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return undefined;
@@ -155,7 +202,8 @@ function computeEffectiveStallTimeoutMs(
   turnTimeoutMs: number,
 ): number {
   const safeBase = Math.max(1, baseStallMs);
-  const maxAllowed = Math.max(safeBase, Math.min(turnTimeoutMs, safeBase * 6));
+  const ceiling = turnTimeoutMs > 0 ? Math.min(turnTimeoutMs, safeBase * 6) : Math.max(safeBase * 6, 1_800_000);
+  const maxAllowed = Math.max(safeBase, ceiling);
   const isHighEffort = Boolean(run.effort && HIGH_REASONING_EFFORTS.has(run.effort.toLowerCase()));
 
   let threshold = safeBase;
@@ -212,6 +260,21 @@ interface PendingBridgeApproval {
   resolved: boolean;
 }
 
+export interface BridgeWaitTaskSummary {
+  taskId: string;
+  name?: string;
+  harnessId: string;
+  modelRef?: string;
+  status: BridgeTaskStatus;
+  turnsCompleted: number;
+  result: string;
+  error?: string;
+  worktreePath?: string;
+  workspaceStatus?: BridgeWorkspaceStatus;
+  filesChanged?: string[];
+  diffStat?: string;
+}
+
 export interface BridgeWaitResult {
   status: "ready" | "timeout" | "idle_empty";
   exitCode: 0 | 3 | 4;
@@ -219,6 +282,19 @@ export interface BridgeWaitResult {
   count: number;
   lines: string[];
   hint: string;
+  tasks?: BridgeWaitTaskSummary[];
+}
+
+export interface BridgeRunResult {
+  task: BridgeTaskRecord;
+  status: BridgeTaskStatus;
+  result: string;
+  error?: string;
+  worktreePath?: string;
+  workspaceStatus?: BridgeWorkspaceStatus;
+  filesChanged?: string[];
+  diffStat?: string;
+  timedOut: boolean;
 }
 
 export interface BridgeInboxResult {
@@ -259,8 +335,19 @@ function parseQueuedPrompts(raw: string | null | undefined): string[] {
   }
 }
 
+function parseFilesChanged(raw: string | null | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function decodeTaskRow(row: RawBridgeTaskRow): BridgeTaskRecord {
   const queued = parseQueuedPrompts(row.queued_json);
+  const filesChanged = parseFilesChanged(row.files_changed_json);
   return BridgeTaskRecordSchema.parse({
     taskId: row.task_id,
     sessionId: row.session_id,
@@ -273,6 +360,13 @@ function decodeTaskRow(row: RawBridgeTaskRow): BridgeTaskRecord {
     ...(row.effort ? { effort: row.effort } : {}),
     tier: row.tier,
     cwd: row.cwd,
+    ...(row.workspace_mode ? { workspaceMode: row.workspace_mode } : {}),
+    ...(row.worktree_path ? { worktreePath: row.worktree_path } : {}),
+    ...(row.repo_root ? { repoRoot: row.repo_root } : {}),
+    ...(row.base_commit ? { baseCommit: row.base_commit } : {}),
+    ...(row.workspace_status ? { workspaceStatus: row.workspace_status } : {}),
+    ...(filesChanged ? { filesChanged } : {}),
+    ...(row.diff_stat !== null && row.diff_stat !== undefined ? { diffStat: row.diff_stat } : {}),
     status: row.status,
     stalled: Boolean(row.stalled),
     turnsCompleted: Number(row.turns_completed),
@@ -308,12 +402,13 @@ function decodeEventRow(row: RawBridgeEventRow): BridgeEventRecord {
  */
 export class BridgeService {
   readonly maxDepth: number;
-  readonly defaultTimeoutMs: number;
   readonly stallTimeoutMs: number;
   readonly notifiers = new HostNotifierRegistry();
 
   private readonly maxConcurrentOverride?: number;
   private readonly maxActiveOverride?: number;
+  private readonly defaultTimeoutOverride?: number;
+  private readonly transientRetryBaseMs: number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly activeRuns = new Map<string, ActiveBridgeRun>();
   private readonly activeSlotCallers = new Map<string, string>();
@@ -330,9 +425,10 @@ export class BridgeService {
     this.maxDepth = opts.maxDepth ?? 4;
     this.maxConcurrentOverride = opts.maxConcurrentPerCaller;
     this.maxActiveOverride = opts.maxActivePerCaller;
+    this.defaultTimeoutOverride = opts.defaultTimeoutMs;
+    this.transientRetryBaseMs = Math.max(0, Math.round(opts.transientRetryBaseMs ?? 2_000));
     this.env = opts.env ?? process.env;
-    this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 30 * 60_000;
-    this.stallTimeoutMs = opts.stallTimeoutMs ?? 120_000;
+    this.stallTimeoutMs = opts.stallTimeoutMs ?? 180_000;
 
     // Default bus accelerator: broadcast bridge events over PlexusDaemon SSE/WebSocket bus.
     this.notifiers.register({
@@ -353,11 +449,12 @@ export class BridgeService {
     this.daemon.registerActiveWorkCounter(() => this.activeSlotCallers.size + this.pendingSlotQueue.size);
   }
 
-  /** Resolves live per-caller concurrency limits (constructor override > env > settings.json > default). */
+  /** Resolves live per-caller concurrency & timeout limits (constructor override > env > settings.json > default). */
   getEffectiveLimits(): BridgeRuntimeSettings {
     const persisted = this.daemon.settings.get().bridge;
     const envMaxConcurrent = parseNonNegativeIntEnv(this.env.PLEXUS_BRIDGE_MAX_CONCURRENT);
     const envMaxActive = parseNonNegativeIntEnv(this.env.PLEXUS_BRIDGE_MAX_ACTIVE);
+    const envDefaultTimeout = parseNonNegativeIntEnv(this.env.PLEXUS_BRIDGE_DEFAULT_TIMEOUT_MS);
     return {
       maxConcurrentPerCaller:
         this.maxConcurrentOverride ??
@@ -369,7 +466,16 @@ export class BridgeService {
         envMaxActive ??
         persisted?.maxActivePerCaller ??
         DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
+      defaultTimeoutMs:
+        this.defaultTimeoutOverride ??
+        envDefaultTimeout ??
+        persisted?.defaultTimeoutMs ??
+        DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS,
     };
+  }
+
+  get defaultTimeoutMs(): number {
+    return this.getEffectiveLimits().defaultTimeoutMs;
   }
 
   get maxConcurrentPerCaller(): number {
@@ -691,14 +797,39 @@ export class BridgeService {
     const now = Date.now();
     const timeoutMs = input.timeoutMs ?? this.defaultTimeoutMs;
     const displayRole = input.role?.trim() || input.name || `${resolvedHarnessId} subagent`;
+    const workspaceMode: BridgeWorkspaceMode = input.workspaceMode ?? "inherit";
+
+    let effectiveCwd = resolvedCwd;
+    let worktreePath: string | undefined;
+    let repoRoot: string | undefined;
+    let baseCommit: string | undefined;
+    let workspaceStatus: BridgeWorkspaceStatus | undefined;
+
+    if (workspaceMode === "worktree" || workspaceMode === "share") {
+      try {
+        const provisioned = await createBridgeWorktree({
+          cwd: resolvedCwd,
+          taskId,
+          worktreesDir: this.daemon.paths.worktreesDir,
+        });
+        effectiveCwd = provisioned.effectiveCwd;
+        worktreePath = provisioned.worktreePath;
+        repoRoot = provisioned.repoRoot;
+        baseCommit = provisioned.baseCommit;
+        workspaceStatus = "active";
+      } catch (err) {
+        throw new BridgeError(400, err instanceof Error ? err.message : String(err));
+      }
+    }
 
     const sessionRecord: SessionRecord = {
       sessionId,
       harnessId: resolvedHarnessId,
       runtimeTier: adapter.runtime.tier,
       modelTarget,
-      cwd: resolvedCwd,
-      workspaceMode: "inherit",
+      cwd: effectiveCwd,
+      workspaceMode: worktreePath ? "share" : "inherit",
+      ...(worktreePath ? { workspacePath: worktreePath } : {}),
       status: "idle",
       ...(parentTask ? { parentSessionId: parentTask.sessionId } : {}),
       role: displayRole,
@@ -706,44 +837,58 @@ export class BridgeService {
       updatedAt: now,
     };
 
-    this.daemon.db.transaction(() => {
-      this.daemon.db.run(
-        `INSERT INTO plexus_bridge_tasks (
-          task_id, session_id, name, caller, parent_task_id, depth, harness_id, model_ref, effort,
-          tier, cwd, status, stalled, turns_completed, queued_json, timeout_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, '[]', ?, ?, ?)`,
-        taskId,
-        sessionId,
-        input.name ?? null,
-        caller,
-        parentTask?.taskId ?? null,
-        depth,
-        resolvedHarnessId,
-        resolvedModel ?? null,
-        resolvedEffort ?? null,
-        effectiveTier,
-        resolvedCwd,
-        timeoutMs,
-        now,
-        now,
-      );
-      this.daemon.sessions.upsert(sessionRecord, {
-        mode: "bridge",
-        scopeId: `bridge:${taskId}`,
-        metadata: {
-          bridgeTaskId: taskId,
-          bridgeCaller: caller,
-          bridgeTier: effectiveTier,
-          plexusOwnedNativeSession: true,
-        },
+    try {
+      this.daemon.db.transaction(() => {
+        this.daemon.db.run(
+          `INSERT INTO plexus_bridge_tasks (
+            task_id, session_id, name, caller, parent_task_id, depth, harness_id, model_ref, effort,
+            tier, cwd, workspace_mode, worktree_path, repo_root, base_commit, workspace_status,
+            status, stalled, turns_completed, queued_json, timeout_ms, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, '[]', ?, ?, ?)`,
+          taskId,
+          sessionId,
+          input.name ?? null,
+          caller,
+          parentTask?.taskId ?? null,
+          depth,
+          resolvedHarnessId,
+          resolvedModel ?? null,
+          resolvedEffort ?? null,
+          effectiveTier,
+          effectiveCwd,
+          workspaceMode,
+          worktreePath ?? null,
+          repoRoot ?? null,
+          baseCommit ?? null,
+          workspaceStatus ?? null,
+          timeoutMs,
+          now,
+          now,
+        );
+        this.daemon.sessions.upsert(sessionRecord, {
+          mode: "bridge",
+          scopeId: `bridge:${taskId}`,
+          metadata: {
+            bridgeTaskId: taskId,
+            bridgeCaller: caller,
+            bridgeTier: effectiveTier,
+            plexusOwnedNativeSession: true,
+            ...(worktreePath ? { worktreePath, repoRoot, baseCommit } : {}),
+          },
+        });
       });
-    });
+    } catch (err) {
+      if (worktreePath) {
+        await removeBridgeWorktree({ repoRoot, worktreePath }).catch(() => {});
+      }
+      throw err;
+    }
 
     this.recordEvent({
       taskId,
       kind: "spawned",
       recipient: caller,
-      summary: `Spawned ${resolvedHarnessId} (${effectiveTier}) task ${input.name ?? taskId}`,
+      summary: `Spawned ${resolvedHarnessId} (${effectiveTier}${worktreePath ? ", worktree" : ""}) task ${input.name ?? taskId}`,
       wakesWait: false,
     });
 
@@ -754,7 +899,11 @@ export class BridgeService {
       harnessId: resolvedHarnessId,
       prompt: input.prompt,
       timeoutMs,
-      cwd: resolvedCwd,
+      cwd: effectiveCwd,
+      workspaceMode,
+      ...(worktreePath ? { worktreePath } : {}),
+      ...(repoRoot ? { repoRoot } : {}),
+      ...(baseCommit ? { baseCommit } : {}),
       modelTarget,
       permission,
       permissionPolicy,
@@ -774,7 +923,7 @@ export class BridgeService {
     try {
       const spawned = await adapter.runtime.spawnSession({
         sessionId,
-        cwd: resolvedCwd,
+        cwd: effectiveCwd,
         modelTarget,
         permission,
         permissionPolicy,
@@ -787,16 +936,24 @@ export class BridgeService {
         },
       });
 
-      this.daemon.sessions.upsert(spawned, {
-        mode: "bridge",
-        scopeId: `bridge:${taskId}`,
-        metadata: {
-          bridgeTaskId: taskId,
-          bridgeCaller: caller,
-          bridgeTier: effectiveTier,
-          plexusOwnedNativeSession: true,
+      this.daemon.sessions.upsert(
+        {
+          ...spawned,
+          workspaceMode: worktreePath ? "share" : spawned.workspaceMode,
+          ...(worktreePath ? { workspacePath: worktreePath } : {}),
         },
-      });
+        {
+          mode: "bridge",
+          scopeId: `bridge:${taskId}`,
+          metadata: {
+            bridgeTaskId: taskId,
+            bridgeCaller: caller,
+            bridgeTier: effectiveTier,
+            plexusOwnedNativeSession: true,
+            ...(worktreePath ? { worktreePath, repoRoot, baseCommit } : {}),
+          },
+        },
+      );
     } catch (err) {
       this.activeSlotCallers.delete(taskId);
       const failAt = Date.now();
@@ -808,6 +965,14 @@ export class BridgeService {
         taskId,
       );
       this.daemon.sessions.updateStatus(sessionId, "failed", failAt);
+      if (worktreePath) {
+        await removeBridgeWorktree({ repoRoot, worktreePath }).catch(() => {});
+        this.daemon.db.run(
+          `UPDATE plexus_bridge_tasks SET workspace_status = 'discarded', updated_at = ? WHERE task_id = ?`,
+          Date.now(),
+          taskId,
+        );
+      }
       this.drainPendingSlotQueue();
       throw err;
     }
@@ -1076,16 +1241,30 @@ export class BridgeService {
         await adapter.runtime.cancelSession(slot.sessionId).catch(() => {});
         return;
       }
-      this.daemon.sessions.upsert(spawned, {
-        mode: "bridge",
-        scopeId: `bridge:${slot.taskId}`,
-        metadata: {
-          bridgeTaskId: slot.taskId,
-          bridgeCaller: slot.caller,
-          bridgeTier: slot.effectiveTier,
-          plexusOwnedNativeSession: true,
+      this.daemon.sessions.upsert(
+        {
+          ...spawned,
+          workspaceMode: slot.worktreePath ? "share" : spawned.workspaceMode,
+          ...(slot.worktreePath ? { workspacePath: slot.worktreePath } : {}),
         },
-      });
+        {
+          mode: "bridge",
+          scopeId: `bridge:${slot.taskId}`,
+          metadata: {
+            bridgeTaskId: slot.taskId,
+            bridgeCaller: slot.caller,
+            bridgeTier: slot.effectiveTier,
+            plexusOwnedNativeSession: true,
+            ...(slot.worktreePath
+              ? {
+                  worktreePath: slot.worktreePath,
+                  repoRoot: slot.repoRoot,
+                  baseCommit: slot.baseCommit,
+                }
+              : {}),
+          },
+        },
+      );
     } catch (err) {
       if (this.disposed || !this.daemon.db.isOpen) return;
       const failAt = Date.now();
@@ -1197,7 +1376,7 @@ export class BridgeService {
             recipient: task.caller,
             summary: `Task ${task.name ?? taskId} has reported no progress for ${idleSec}s (${phaseDetail})`,
             turn: turnNumber,
-            wakesWait: true,
+            wakesWait: runEntry.stallCount === 1 || runEntry.stallCount % 3 === 0,
           });
           armStallTimer();
         }, delayMs);
@@ -1222,23 +1401,124 @@ export class BridgeService {
       await this.daemon.turnRollback.beginTurn({
         sessionId: task.sessionId,
         cwd: task.cwd,
-        workspaceMode: "inherit",
+        workspaceMode: task.worktreePath ? "share" : "inherit",
         turnIndex: turnNumber,
       });
 
       runEntry.lastProgressAt = Date.now();
       armStallTimer();
 
-      runEntry.turnTimer = setTimeout(() => {
-        timedOut = true;
-        abortController.abort();
-      }, timeoutMs);
-      runEntry.turnTimer.unref?.();
+      if (timeoutMs > 0) {
+        runEntry.turnTimer = setTimeout(() => {
+          timedOut = true;
+          abortController.abort();
+        }, timeoutMs);
+        runEntry.turnTimer.unref?.();
+      }
+
+      const unsubscribeGatewayTelemetry = this.daemon.gateway.subscribeSessionTelemetry(
+        task.sessionId,
+        {
+          onActivity: (evt) => {
+            if (this.activeRuns.get(taskId) !== runEntry || this.disposed || !this.daemon.db.isOpen) {
+              return;
+            }
+            if (evt.phase === "request_started") {
+              markProgress(runEntry.inFlightTools.size > 0 ? "running_tool" : "thinking");
+            } else if (evt.phase === "first_byte" || evt.phase === "streaming") {
+              markProgress(runEntry.inFlightTools.size > 0 ? "running_tool" : "streaming");
+            }
+          },
+        },
+      );
 
       let streamedText = false;
       let turnToolCallCount = 0;
       let capturedReasoning = "";
       let resetReasoningOnNextChunk = false;
+
+      const captureWorktreeDiff = async (): Promise<void> => {
+        if (!task.worktreePath || this.disposed || !this.daemon.db.isOpen) return;
+        try {
+          const diff = await inspectBridgeWorktreeDiff({
+            worktreePath: task.worktreePath,
+            baseCommit: task.baseCommit,
+          });
+          if (this.disposed || !this.daemon.db.isOpen) return;
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET files_changed_json = ?, diff_stat = ?, updated_at = ? WHERE task_id = ?`,
+            JSON.stringify(diff.filesChanged),
+            diff.diffStat,
+            Date.now(),
+            taskId,
+          );
+        } catch {
+          // Non-fatal diff inspection error.
+        }
+      };
+
+      const ensureSessionAliveForRecovery = async (): Promise<void> => {
+        const liveStatus = await adapter.runtime.getSessionStatus(task.sessionId).catch(() => undefined);
+        if (liveStatus && liveStatus.status !== "cancelled" && liveStatus.status !== "failed") {
+          return;
+        }
+        const storedSession = this.daemon.sessions.get(task.sessionId);
+        const { permission, permissionPolicy } = bridgeTierToPermissions(task.tier);
+        const target =
+          storedSession?.modelTarget ??
+          this.buildModelTarget(task.harnessId, task.modelRef, task.effort);
+        const bridgeEnvOverrides = {
+          PLEXUS_BRIDGE_TASK_ID: task.taskId,
+          PLEXUS_HOME: this.daemon.paths.homeDir,
+        };
+        const revived =
+          storedSession?.nativeSessionId && adapter.runtime.resumeSession
+            ? await adapter.runtime.resumeSession({
+                sessionId: task.sessionId,
+                nativeSessionId: storedSession.nativeSessionId,
+                cwd: task.cwd,
+                modelTarget: target,
+                permission,
+                permissionPolicy,
+                ...(storedSession.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
+                ...(storedSession.role ? { role: storedSession.role } : {}),
+                envOverrides: bridgeEnvOverrides,
+              })
+            : await adapter.runtime.spawnSession({
+                sessionId: task.sessionId,
+                cwd: task.cwd,
+                modelTarget: target,
+                permission,
+                permissionPolicy,
+                ...(storedSession?.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
+                ...(storedSession?.role ? { role: storedSession.role } : {}),
+                envOverrides: bridgeEnvOverrides,
+              });
+        this.daemon.sessions.upsert(
+          {
+            ...revived,
+            workspaceMode: task.worktreePath ? "share" : revived.workspaceMode,
+            ...(task.worktreePath ? { workspacePath: task.worktreePath } : {}),
+          },
+          {
+            mode: "bridge",
+            scopeId: `bridge:${task.taskId}`,
+            metadata: {
+              bridgeTaskId: task.taskId,
+              bridgeCaller: task.caller,
+              bridgeTier: task.tier,
+              plexusOwnedNativeSession: true,
+              ...(task.worktreePath
+                ? {
+                    worktreePath: task.worktreePath,
+                    repoRoot: task.repoRoot,
+                    baseCommit: task.baseCommit,
+                  }
+                : {}),
+            },
+          },
+        );
+      };
 
       const handleRuntimeEvent = (evt: Parameters<NonNullable<Parameters<typeof adapter.runtime.sendTurn>[1]>>[0]) => {
         if (this.disposed || !this.daemon.db.isOpen) return;
@@ -1303,62 +1583,141 @@ export class BridgeService {
       };
 
       try {
-        let outcome = await adapter.runtime.sendTurn(
-          {
-            sessionId: task.sessionId,
-            prompt,
-            signal: abortController.signal,
-          },
-          handleRuntimeEvent,
-        );
+        let outcome: Awaited<ReturnType<typeof adapter.runtime.sendTurn>> | undefined;
+        let currentTurnPrompt = prompt;
+        let cumulativeToolCalls = 0;
 
-        if (this.disposed || !this.daemon.db.isOpen) return;
+        for (let transientAttempt = 0; transientAttempt <= MAX_TRANSIENT_CRASH_RECOVERY_ATTEMPTS; transientAttempt += 1) {
+          let attemptOutcome: Awaited<ReturnType<typeof adapter.runtime.sendTurn>>;
+          let thrownError: unknown;
+          try {
+            attemptOutcome = await adapter.runtime.sendTurn(
+              {
+                sessionId: task.sessionId,
+                prompt: currentTurnPrompt,
+                signal: abortController.signal,
+              },
+              handleRuntimeEvent,
+            );
+          } catch (err) {
+            thrownError = err;
+            attemptOutcome = {
+              status: "failed",
+              text: "",
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
 
-        // Bounded 1-shot continuation when a reasoning/tool-using turn ends with empty visible text.
-        const initialToolCalls = Math.max(turnToolCallCount, outcome.toolCallCount ?? 0);
-        const initialReasoning = (outcome.lastReasoning ?? capturedReasoning).trim();
-        if (
+          if (this.disposed || !this.daemon.db.isOpen) return;
+          cumulativeToolCalls = Math.max(cumulativeToolCalls, turnToolCallCount, attemptOutcome.toolCallCount ?? 0);
+
+          const isRecoverableFailure =
+            !timedOut &&
+            !abortController.signal.aborted &&
+            attemptOutcome.status === "failed" &&
+            isTransientRecoverableTurnError(attemptOutcome.error ?? (thrownError instanceof Error ? thrownError.message : "")) &&
+            transientAttempt < MAX_TRANSIENT_CRASH_RECOVERY_ATTEMPTS;
+
+          if (!isRecoverableFailure) {
+            if (thrownError !== undefined && attemptOutcome.status === "failed" && !isTransientRecoverableTurnError(attemptOutcome.error)) {
+              throw thrownError;
+            }
+            outcome = attemptOutcome;
+            break;
+          }
+
+          const errSummary = (attemptOutcome.error ?? "transient upstream error").slice(0, 200);
+          const backoffMs = this.transientRetryBaseMs * 2 ** transientAttempt;
+          this.daemon.transcripts.append(
+            {
+              sessionId: task.sessionId,
+              turnIndex: turnNumber,
+              timestamp: Date.now(),
+              kind: "system_notice",
+              code: "transient_retry",
+              message: `Transient upstream interruption (${errSummary}); automatically resuming native session (attempt ${transientAttempt + 1}/${MAX_TRANSIENT_CRASH_RECOVERY_ATTEMPTS})…`,
+            },
+            { scopeId: `bridge:${taskId}` },
+          );
+          runEntry.inFlightTools.clear();
+          markProgress("starting");
+          await sleepAbortable(backoffMs, abortController.signal);
+          if (this.disposed || !this.daemon.db.isOpen || timedOut || abortController.signal.aborted) {
+            outcome = attemptOutcome;
+            break;
+          }
+          try {
+            await ensureSessionAliveForRecovery();
+          } catch {
+            // Let next sendTurn surface any fatal recovery error cleanly.
+          }
+          const hadPriorProgress =
+            cumulativeToolCalls > 0 ||
+            capturedReasoning.trim().length > 0 ||
+            streamedText;
+          currentTurnPrompt = hadPriorProgress ? TRANSIENT_RECOVERY_CONTINUATION_PROMPT : prompt;
+        }
+
+        if (!outcome || this.disposed || !this.daemon.db.isOpen) return;
+
+        // Bounded continuation loop for empty-after-work, malformed DSML/patch markup, or truncated replies.
+        for (
+          let contAttempt = 0;
+          contAttempt < MAX_INCOMPLETE_CONTINUATION_ATTEMPTS &&
           !timedOut &&
           !abortController.signal.aborted &&
-          outcome.status === "completed" &&
-          outcome.text.trim().length === 0 &&
-          (initialToolCalls > 0 || initialReasoning.length > 0)
+          outcome.status === "completed";
+          contAttempt += 1
         ) {
+          const detected = detectIncompleteOrDegenerateTurnOutput({
+            text: outcome.text,
+            toolCallCount: Math.max(cumulativeToolCalls, turnToolCallCount, outcome.toolCallCount ?? 0),
+            reasoningLength: (outcome.lastReasoning ?? capturedReasoning).trim().length,
+          });
+          if (!detected.incomplete || !detected.continuationPrompt) break;
+
           runEntry.inFlightTools.clear();
           markProgress("starting");
           try {
             const continuation = await adapter.runtime.sendTurn(
               {
                 sessionId: task.sessionId,
-                prompt: EMPTY_RESULT_CONTINUATION_PROMPT,
+                prompt: detected.continuationPrompt,
                 signal: abortController.signal,
               },
               handleRuntimeEvent,
             );
             if (this.disposed || !this.daemon.db.isOpen) return;
+            cumulativeToolCalls = Math.max(
+              cumulativeToolCalls,
+              turnToolCallCount,
+              (outcome.toolCallCount ?? 0) + (continuation.toolCallCount ?? 0),
+            );
             if (continuation.status === "completed" && continuation.text.trim().length > 0) {
               outcome = {
                 ...continuation,
                 lastReasoning: continuation.lastReasoning ?? outcome.lastReasoning,
-                toolCallCount: initialToolCalls + (continuation.toolCallCount ?? 0),
+                toolCallCount: cumulativeToolCalls,
               };
             } else if (continuation.status === "cancelled" || timedOut || abortController.signal.aborted) {
               outcome = continuation;
+              break;
             } else {
-              // Continuation also produced empty text or failed transiently: retain completed work for fallback synthesis.
               outcome = {
                 ...outcome,
                 lastReasoning: continuation.lastReasoning ?? outcome.lastReasoning,
-                toolCallCount: initialToolCalls + (continuation.toolCallCount ?? 0),
+                toolCallCount: cumulativeToolCalls,
               };
+              break;
             }
           } catch {
-            // Preserve the completed initial turn's work and synthesize fallback below.
+            break;
           }
         }
 
         const doneAt = Date.now();
         if (timedOut) {
+          await captureWorktreeDiff();
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET status = 'interrupted', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
             `Timed out after ${timeoutMs}ms`,
@@ -1379,6 +1738,7 @@ export class BridgeService {
         }
 
         if (outcome.status === "cancelled" || abortController.signal.aborted) {
+          await captureWorktreeDiff();
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET status = 'cancelled', stalled = 0, updated_at = ? WHERE task_id = ?`,
             doneAt,
@@ -1390,6 +1750,7 @@ export class BridgeService {
         }
 
         if (outcome.status === "failed") {
+          await captureWorktreeDiff();
           const errText = outcome.error ?? "Turn failed";
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET status = 'failed', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
@@ -1411,7 +1772,9 @@ export class BridgeService {
           return;
         }
 
-        const finalToolCalls = Math.max(turnToolCallCount, outcome.toolCallCount ?? 0);
+        await captureWorktreeDiff();
+
+        const finalToolCalls = Math.max(cumulativeToolCalls, turnToolCallCount, outcome.toolCallCount ?? 0);
         const finalReasoning = (outcome.lastReasoning ?? capturedReasoning).trim() || undefined;
         const finalText =
           outcome.text.trim().length > 0
@@ -1463,6 +1826,7 @@ export class BridgeService {
         });
       } catch (err) {
         if (this.disposed || !this.daemon.db.isOpen) return;
+        await captureWorktreeDiff();
         const errText = err instanceof Error ? err.message : String(err);
         const failAt = Date.now();
         this.daemon.db.run(
@@ -1482,6 +1846,7 @@ export class BridgeService {
           wakesWait: true,
         });
       } finally {
+        unsubscribeGatewayTelemetry();
         if (runEntry.turnTimer) clearTimeout(runEntry.turnTimer);
         if (runEntry.stallTimer) clearTimeout(runEntry.stallTimer);
         this.activeRuns.delete(taskId);
@@ -1552,21 +1917,105 @@ export class BridgeService {
     return Number(row.cnt) > 0;
   }
 
+  private collectWaitTaskSummaries(
+    caller: string,
+    taskIds?: readonly string[],
+  ): BridgeWaitTaskSummary[] {
+    const records: BridgeTaskRecord[] =
+      taskIds && taskIds.length > 0
+        ? taskIds
+            .map((tid) => this.getTaskRow(tid))
+            .filter((row): row is RawBridgeTaskRow => Boolean(row))
+            .map(decodeTaskRow)
+        : this.listTasks({ caller });
+    return records.map((t) => ({
+      taskId: t.taskId,
+      ...(t.name ? { name: t.name } : {}),
+      harnessId: t.harnessId,
+      ...(t.modelRef ? { modelRef: t.modelRef } : {}),
+      status: t.status,
+      turnsCompleted: t.turnsCompleted,
+      result: t.lastResult ?? "",
+      ...(t.lastError ? { error: t.lastError } : {}),
+      ...(t.worktreePath ? { worktreePath: t.worktreePath } : {}),
+      ...(t.workspaceStatus ? { workspaceStatus: t.workspaceStatus } : {}),
+      ...(t.filesChanged ? { filesChanged: t.filesChanged } : {}),
+      ...(t.diffStat !== undefined ? { diffStat: t.diffStat } : {}),
+    }));
+  }
+
   /**
-   * Non-consuming wait: never advances cursors.
-   * Exit codes follow Axiopera semantics: `0` = unread actionable events ready, `3` = timed out,
-   * `4` = nothing unread and no active tasks running.
+   * Waits for bridge task progress or full batch settlement.
+   * By default (`waitAll: false`, `consumeInbox: false`), preserves non-consuming Axiopera semantics:
+   * `0` = unread actionable events ready, `3` = timed out, `4` = nothing unread and no active tasks.
+   * When `waitAll: true`, waits until all targeted tasks settle (while still waking immediately on
+   * blocking `approval_request` or `question` events). When `includeResults: true`, attaches each
+   * task's settled output and worktree diff summary; when `consumeInbox: true`, advances cursors once ready.
    */
   async wait(rawInput: unknown): Promise<BridgeWaitResult> {
     const input = BridgeWaitRequestSchema.parse(rawInput);
     const caller = parseCallerIdentity(input.caller ?? "user").raw;
     const resolvedTaskIds = input.taskIds?.map((ref) => this.resolveTask(ref, caller)?.taskId ?? ref);
 
+    const finalize = async (base: BridgeWaitResult): Promise<BridgeWaitResult> => {
+      const enriched: BridgeWaitResult = input.includeResults
+        ? { ...base, tasks: this.collectWaitTaskSummaries(caller, resolvedTaskIds) }
+        : base;
+      if (input.consumeInbox && base.status === "ready") {
+        await this.inbox({
+          caller,
+          ...(resolvedTaskIds ? { taskIds: resolvedTaskIds } : {}),
+        });
+      }
+      return enriched;
+    };
+
     const checkNow = (): BridgeWaitResult | undefined => {
       const unread = this.listUnreadEvents(caller, {
         taskIds: resolvedTaskIds,
         actionableOnly: true,
       });
+      const active = this.hasActiveTasksForCaller(caller, resolvedTaskIds);
+      const blockingUnread = unread.filter(
+        (e) => e.kind === "approval_request" || e.kind === "question",
+      );
+
+      if (input.waitAll) {
+        if (blockingUnread.length > 0) {
+          const summary = buildPendingReminderSummary(caller, blockingUnread);
+          return {
+            status: "ready",
+            exitCode: 0,
+            caller,
+            count: summary.count,
+            lines: summary.lines,
+            hint: summary.hint,
+          };
+        }
+        if (active) {
+          return undefined;
+        }
+        if (unread.length > 0) {
+          const summary = buildPendingReminderSummary(caller, unread);
+          return {
+            status: "ready",
+            exitCode: 0,
+            caller,
+            count: summary.count,
+            lines: summary.lines,
+            hint: summary.hint,
+          };
+        }
+        return {
+          status: "idle_empty",
+          exitCode: 4,
+          caller,
+          count: 0,
+          lines: [],
+          hint: "",
+        };
+      }
+
       if (unread.length > 0) {
         const summary = buildPendingReminderSummary(caller, unread);
         return {
@@ -1578,7 +2027,7 @@ export class BridgeService {
           hint: summary.hint,
         };
       }
-      if (!this.hasActiveTasksForCaller(caller, resolvedTaskIds)) {
+      if (!active) {
         return {
           status: "idle_empty",
           exitCode: 4,
@@ -1592,12 +2041,12 @@ export class BridgeService {
     };
 
     const immediate = checkNow();
-    if (immediate) return immediate;
+    if (immediate) return finalize(immediate);
     if (input.timeoutMs === 0) {
-      return { status: "timeout", exitCode: 3, caller, count: 0, lines: [], hint: "" };
+      return finalize({ status: "timeout", exitCode: 3, caller, count: 0, lines: [], hint: "" });
     }
 
-    return new Promise<BridgeWaitResult>((resolveWait) => {
+    const waited = await new Promise<BridgeWaitResult>((resolveWait) => {
       let done = false;
       const cleanup = () => {
         clearTimeout(timer);
@@ -1634,6 +2083,111 @@ export class BridgeService {
       }
       set.add(onSignal);
     });
+
+    return finalize(waited);
+  }
+
+  /**
+   * One-shot convenience delegation: spawns a subagent task, waits until it settles, consumes its
+   * unread inbox events, and returns the settled text, status, and optional worktree diff directly.
+   */
+  async run(rawInput: unknown): Promise<BridgeRunResult> {
+    const input = BridgeRunRequestSchema.parse(rawInput);
+    const { waitTimeoutMs, ...spawnInput } = input;
+    const spawned = await this.spawn(spawnInput);
+    const waitRes = await this.wait({
+      caller: spawned.caller,
+      taskIds: [spawned.taskId],
+      timeoutMs: waitTimeoutMs ?? 300_000,
+      waitAll: true,
+      includeResults: true,
+      consumeInbox: true,
+    });
+    const latestRow = this.getTaskRow(spawned.taskId);
+    const task = latestRow ? decodeTaskRow(latestRow) : spawned;
+    return {
+      task,
+      status: task.status,
+      result: task.lastResult ?? "",
+      ...(task.lastError ? { error: task.lastError } : {}),
+      ...(task.worktreePath ? { worktreePath: task.worktreePath } : {}),
+      ...(task.workspaceStatus ? { workspaceStatus: task.workspaceStatus } : {}),
+      ...(task.filesChanged ? { filesChanged: task.filesChanged } : {}),
+      ...(task.diffStat !== undefined ? { diffStat: task.diffStat } : {}),
+      timedOut: waitRes.status === "timeout",
+    };
+  }
+
+  /**
+   * Atomically inspects (`dryRun`), applies, or discards an isolated Git worktree owned by a settled
+   * bridge task back into its main repository root.
+   */
+  async merge(
+    taskRef: string,
+    rawInput: unknown = {},
+  ): Promise<{ task: BridgeTaskRecord; merge: BridgeWorktreeMergeResult }> {
+    const input = BridgeMergeRequestSchema.parse(rawInput ?? {});
+    const caller = parseCallerIdentity(input.caller ?? "user").raw;
+    const task = this.resolveTask(taskRef, caller);
+    if (!task) {
+      throw new BridgeError(404, `Bridge task "${taskRef}" not found`);
+    }
+    if (!task.worktreePath || !task.repoRoot) {
+      throw new BridgeError(
+        400,
+        `Bridge task "${task.taskId}" does not have an isolated Git worktree (workspaceMode: "${task.workspaceMode ?? "inherit"}")`,
+      );
+    }
+    if (
+      task.status === "running" ||
+      task.status === "queued" ||
+      this.activeRuns.has(task.taskId) ||
+      this.pendingSlotQueue.has(task.taskId)
+    ) {
+      throw new BridgeError(
+        409,
+        `Cannot merge worktree while task "${task.taskId}" is still active (${task.status})`,
+      );
+    }
+    if (task.workspaceStatus === "merged" || task.workspaceStatus === "discarded") {
+      throw new BridgeError(
+        409,
+        `Worktree for task "${task.taskId}" was already ${task.workspaceStatus}`,
+      );
+    }
+
+    const mergeRes = await mergeBridgeWorktree({
+      repoRoot: task.repoRoot,
+      worktreePath: task.worktreePath,
+      baseCommit: task.baseCommit,
+      dryRun: input.dryRun,
+      cleanup: input.cleanup,
+      discard: input.discard,
+    });
+
+    const nextWorkspaceStatus: BridgeWorkspaceStatus = mergeRes.discarded
+      ? "discarded"
+      : mergeRes.conflict
+        ? "conflict"
+        : !input.dryRun && (mergeRes.applied || mergeRes.empty)
+          ? "merged"
+          : task.workspaceStatus ?? "active";
+
+    this.daemon.db.run(
+      `UPDATE plexus_bridge_tasks
+       SET workspace_status = ?, files_changed_json = ?, diff_stat = ?, updated_at = ?
+       WHERE task_id = ?`,
+      nextWorkspaceStatus,
+      JSON.stringify(mergeRes.filesChanged),
+      mergeRes.diffStat,
+      Date.now(),
+      task.taskId,
+    );
+
+    return {
+      task: decodeTaskRow(this.getTaskRow(task.taskId)!),
+      merge: mergeRes,
+    };
   }
 
   /**
@@ -2117,6 +2671,13 @@ export class BridgeService {
       }
     }
 
+    if (row.worktree_path) {
+      await removeBridgeWorktree({
+        repoRoot: row.repo_root ?? undefined,
+        worktreePath: row.worktree_path,
+      }).catch(() => {});
+    }
+
     this.daemon.db.transaction(() => {
       this.daemon.db.run(`DELETE FROM plexus_bridge_events WHERE task_id = ?`, taskId);
       this.daemon.db.run(`DELETE FROM plexus_bridge_cursors WHERE task_id = ?`, taskId);
@@ -2166,6 +2727,13 @@ export class BridgeService {
           harnessStateDir: this.daemon.paths.harnessStateDir,
         });
         this.daemon.sessions.clearNativeSession(row.session_id);
+      }
+
+      if (row.worktree_path) {
+        void removeBridgeWorktree({
+          repoRoot: row.repo_root ?? undefined,
+          worktreePath: row.worktree_path,
+        }).catch(() => {});
       }
 
       this.daemon.db.run(`DELETE FROM plexus_bridge_tasks WHERE task_id = ?`, row.task_id);

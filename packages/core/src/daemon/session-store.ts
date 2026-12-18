@@ -100,6 +100,20 @@ export class SessionRegistryStore {
     );
   }
 
+  rename(sessionId: string, role: string, updatedAt = Date.now()): SessionRecord | undefined {
+    const trimmed = role.trim();
+    if (!trimmed) return undefined;
+    const existing = this.get(sessionId);
+    if (!existing) return undefined;
+    this.db.run(
+      `UPDATE plexus_sessions SET actor_name = ?, updated_at = ? WHERE session_id = ?`,
+      trimmed,
+      updatedAt,
+      sessionId,
+    );
+    return this.get(sessionId);
+  }
+
   delete(sessionId: string): boolean {
     const existing = this.db
       .prepare(`SELECT 1 FROM plexus_sessions WHERE session_id = ?`)

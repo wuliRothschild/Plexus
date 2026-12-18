@@ -733,7 +733,12 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
 
   readonly runtime: RuntimeDriver;
 
-  constructor(options: AcpDriverOptions & { dataDir?: string }) {
+  constructor(
+    options: AcpDriverOptions &
+      Required<Pick<AcpDriverOptions, "providers" | "gateway" | "getGatewayBaseUrl">> & {
+        dataDir?: string;
+      },
+  ) {
     this.profile = options.profile;
     this.providers = options.providers;
     this.gateway = options.gateway;

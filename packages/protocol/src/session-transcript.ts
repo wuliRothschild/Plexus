@@ -74,6 +74,47 @@ export const SwitchModelRequestSchema = z
   .strict();
 export type SwitchModelRequest = z.infer<typeof SwitchModelRequestSchema>;
 
+export const SessionCreateRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(128).optional(),
+    role: z.string().trim().min(1).max(128).optional(),
+    harnessId: z.string().trim().min(1).max(64).optional(),
+    model: z.string().trim().min(1).max(512).optional(),
+    cwd: z.string().trim().min(1).max(1_024).optional(),
+    systemPrompt: z.string().max(100_000).optional(),
+  })
+  .strict();
+export type SessionCreateRequest = z.infer<typeof SessionCreateRequestSchema>;
+
+export const SessionRenameRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(128).optional(),
+    role: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict()
+  .refine((v) => Boolean(v.title || v.role), {
+    message: "Either title or role is required",
+  });
+export type SessionRenameRequest = z.infer<typeof SessionRenameRequestSchema>;
+
+export const SessionBranchRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(128).optional(),
+    upToTurnIndex: z.number().int().nonnegative().optional(),
+    upToSeq: z.number().int().nonnegative().optional(),
+    model: z.string().trim().min(1).max(512).optional(),
+  })
+  .strict();
+export type SessionBranchRequest = z.infer<typeof SessionBranchRequestSchema>;
+
+export const SessionDuplicateRequestSchema = z
+  .object({
+    title: z.string().trim().min(1).max(128).optional(),
+    includeTranscript: z.boolean().default(true).optional(),
+  })
+  .strict();
+export type SessionDuplicateRequest = z.infer<typeof SessionDuplicateRequestSchema>;
+
 const SessionTranscriptBaseSchema = z.object({
   id: z.string().min(1).max(128),
   seq: z.number().int().nonnegative(),

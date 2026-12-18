@@ -326,6 +326,7 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
         bridgeSettings={{
           maxConcurrentPerCaller: DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
           maxActivePerCaller: 0,
+          defaultTimeoutMs: 0,
         }}
         gatewaySettings={{
           firstByteTimeoutMs: 0,
@@ -339,10 +340,13 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
 
     const maxConcurrentInput = screen.getByLabelText(/Bridge 单调用方并发上限/) as HTMLInputElement;
     expect(maxConcurrentInput.value).toBe("65535");
+    const defaultTimeoutInput = screen.getByLabelText(/Bridge 单轮硬超时上限/) as HTMLInputElement;
+    expect(defaultTimeoutInput.value).toBe("0");
     fireEvent.change(maxConcurrentInput, { target: { value: "128" } });
     fireEvent.change(screen.getByLabelText(/Bridge 同时执行槽位上限/), {
       target: { value: "16" },
     });
+    fireEvent.change(defaultTimeoutInput, { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText(/流式首字/), { target: { value: "0" } });
     fireEvent.change(screen.getByLabelText(/流式传输中段空闲超时/), { target: { value: "600000" } });
 
@@ -352,6 +356,7 @@ describe("@plexus/ui Providers edit & SettingsView", () => {
       expect(onSaveBridgeSettings).toHaveBeenCalledWith({
         maxConcurrentPerCaller: 128,
         maxActivePerCaller: 16,
+        defaultTimeoutMs: 0,
       });
       expect(onSaveGatewaySettings).toHaveBeenCalledWith({
         firstByteTimeoutMs: 0,

@@ -1,5 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, Cpu, ExternalLink, Folder, GripVertical, Square, Terminal, Trash2 } from "lucide-react";
+import {
+  Activity,
+  Copy,
+  Cpu,
+  ExternalLink,
+  Folder,
+  GitBranch,
+  GripVertical,
+  Pencil,
+  Plus,
+  Square,
+  Terminal,
+  Trash2,
+} from "lucide-react";
 import type {
   AgentMessage,
   RuntimeModelCatalogEntry,
@@ -32,6 +45,10 @@ export interface SessionInspectorViewProps {
   /** Hide outer heading & inner session rail when left sidebar already lists sessions. */
   hideSessionRail?: boolean;
   onSelectSession?: (sessionId: string) => void;
+  onCreateSession?: () => void;
+  onRenameSession?: (sessionId: string, title: string) => Promise<void> | void;
+  onBranchSession?: (sessionId: string, opts?: { upToTurnIndex?: number }) => Promise<void> | void;
+  onDuplicateSession?: (sessionId: string) => Promise<void> | void;
   onOpenNativeSession?: (nativeSessionId: string, harnessId: string) => void;
   onOpenSessionNative?: (session: SessionRecord) => Promise<void> | void;
   onCancelSession?: (sessionId: string) => void;
@@ -95,6 +112,10 @@ export function SessionInspectorView({
   messages = [],
   hideSessionRail = false,
   onSelectSession,
+  onCreateSession,
+  onRenameSession,
+  onBranchSession,
+  onDuplicateSession,
   onOpenNativeSession,
   onOpenSessionNative,
   onCancelSession,
@@ -104,14 +125,24 @@ export function SessionInspectorView({
   onSwitchModel,
 }: SessionInspectorViewProps) {
   const locale = usePlexusStore((s) => s.locale);
+  const appMsg = getMessages(locale).app;
   const msg = getMessages(locale).sessions;
   const [switchModalOpen, setSwitchModalOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [railMenu, setRailMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [busyOp, setBusyOp] = useState<"branch" | "duplicate" | null>(null);
 
   useEffect(() => {
     setConfirmDeleteId(null);
+    setEditingTitle(false);
   }, [activeSessionId]);
+
+  const runningSessionsCount = useMemo(
+    () => sessions.filter((s) => s.status === "running").length,
+    [sessions],
+  );
 
   const getSessionId = useCallback((s: SessionRecord) => s.sessionId, []);
   const [orderedSessions, setOrderedSessionIds] = usePersistedOrder(
@@ -171,6 +202,28 @@ export function SessionInspectorView({
           icon={<Terminal size={15} />}
           title={msg.title}
           badge={orderedSessions.length}
+          actions={
+            <div className="plexus-row-gap" style={{ gap: 6 }}>
+              <span
+                className="plexus-badge"
+                data-status={runningSessionsCount > 0 ? "running" : "idle"}
+                data-testid="sessions-running-count"
+              >
+                {msg.runningCountLabel.replace("{count}", String(runningSessionsCount))}
+              </span>
+              {onCreateSession ? (
+                <button
+                  type="button"
+                  className="plexus-btn-xs plexus-btn-primary"
+                  data-testid="sessions-new-btn"
+                  onClick={onCreateSession}
+                >
+                  <Plus size={11} />
+                  <span>{msg.newSessionBtn}</span>
+                </button>
+              ) : null}
+            </div>
+          }
         />
       ) : null}
 
@@ -181,6 +234,18 @@ export function SessionInspectorView({
             <p className="plexus-mono-muted" style={{ margin: 0 }}>
               {msg.emptyHint}
             </p>
+            {onCreateSession ? (
+              <button
+                type="button"
+                className="plexus-btn plexus-btn-primary"
+                style={{ marginTop: 10 }}
+                data-testid="sessions-empty-new-btn"
+                onClick={onCreateSession}
+              >
+                <Plus size={13} />
+                <span>{msg.newSessionBtn}</span>
+              </button>
+            ) : null}
           </div>
         </div>
       ) : (
@@ -198,7 +263,15 @@ export function SessionInspectorView({
                     {...railSortable.getItemProps(s.sessionId)}
                     onClick={() => onSelectSession?.(s.sessionId)}
                     onContextMenu={(e) => {
-                      if (!onDeleteSession && !onCancelSession) return;
+                      if (
+                        !onDeleteSession &&
+                        !onCancelSession &&
+                        !onRenameSession &&
+                        !onBranchSession &&
+                        !onDuplicateSession
+                      ) {
+                        return;
+                      }
                       e.preventDefault();
                       setRailMenu({ sessionId: s.sessionId, x: e.clientX, y: e.clientY });
                     }}
@@ -252,15 +325,90 @@ export function SessionInspectorView({
                       data-running={selected.status === "running" ? "true" : "false"}
                       aria-hidden="true"
                     />
-                    <strong className="sc-head-title">
-                      {selected.role?.trim() || selected.sessionId}
-                    </strong>
+                    {editingTitle && onRenameSession ? (
+                      <form
+                        className="plexus-row-gap"
+                        style={{ gap: 4 }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const trimmed = titleDraft.trim();
+                          setEditingTitle(false);
+                          if (trimmed && trimmed !== (selected.role?.trim() || selected.sessionId)) {
+                            void onRenameSession(selected.sessionId, trimmed);
+                          }
+                        }}
+                      >
+                        <input
+                          type="text"
+                          className="plexus-input sc-head-rename-input"
+                          data-testid="session-rename-input"
+                          aria-label={msg.renameBtn}
+                          placeholder={appMsg.renamePlaceholder}
+                          value={titleDraft}
+                          autoFocus
+                          onChange={(e) => setTitleDraft(e.target.value)}
+                          onBlur={() => {
+                            const trimmed = titleDraft.trim();
+                            setEditingTitle(false);
+                            if (trimmed && trimmed !== (selected.role?.trim() || selected.sessionId)) {
+                              void onRenameSession(selected.sessionId, trimmed);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingTitle(false);
+                            }
+                          }}
+                        />
+                      </form>
+                    ) : (
+                      <>
+                        <strong
+                          className="sc-head-title"
+                          data-testid="session-head-title"
+                          onDoubleClick={() => {
+                            if (!onRenameSession) return;
+                            setTitleDraft(selected.role?.trim() || selected.sessionId);
+                            setEditingTitle(true);
+                          }}
+                        >
+                          {selected.role?.trim() || selected.sessionId}
+                        </strong>
+                        {onRenameSession ? (
+                          <button
+                            type="button"
+                            className="plexus-icon-btn"
+                            style={{ width: 22, height: 22 }}
+                            data-testid="session-rename-btn"
+                            aria-label={msg.renameBtn}
+                            title={msg.renameBtn}
+                            onClick={() => {
+                              setTitleDraft(selected.role?.trim() || selected.sessionId);
+                              setEditingTitle(true);
+                            }}
+                          >
+                            <Pencil size={11} />
+                          </button>
+                        ) : null}
+                      </>
+                    )}
                     <span className="plexus-chip" title={modelLabel(selected)}>
                       {compactModelLabel(selected)}
                     </span>
                     <span className="plexus-badge" data-status={selected.status}>
                       {statusLabel(selected.status)}
                     </span>
+                    {hideSessionRail ? (
+                      <span
+                        className="plexus-badge"
+                        data-status={runningSessionsCount > 0 ? "running" : "idle"}
+                        data-testid="sessions-running-count"
+                        title={appMsg.runningSessionsTitle}
+                      >
+                        {msg.runningCountLabel.replace("{count}", String(runningSessionsCount))}
+                      </span>
+                    ) : null}
                     {usageSummary && usageSummary.totalTokens > 0 ? (
                       <div
                         className="sc-usage-summary"
@@ -319,7 +467,43 @@ export function SessionInspectorView({
                   </div>
                 </div>
 
-                <div className="plexus-row-gap" style={{ gap: 6, flexShrink: 0 }}>
+                <div className="plexus-row-gap" style={{ gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                  {onBranchSession ? (
+                    <button
+                      type="button"
+                      className="plexus-btn-xs"
+                      data-testid="session-branch-btn"
+                      disabled={busyOp !== null}
+                      title={msg.branchBtn}
+                      onClick={() => {
+                        setBusyOp("branch");
+                        void Promise.resolve(onBranchSession(selected.sessionId)).finally(() =>
+                          setBusyOp(null),
+                        );
+                      }}
+                    >
+                      <GitBranch size={11} />
+                      <span>{msg.branchBtn}</span>
+                    </button>
+                  ) : null}
+                  {onDuplicateSession ? (
+                    <button
+                      type="button"
+                      className="plexus-btn-xs"
+                      data-testid="session-duplicate-btn"
+                      disabled={busyOp !== null}
+                      title={msg.duplicateBtn}
+                      onClick={() => {
+                        setBusyOp("duplicate");
+                        void Promise.resolve(onDuplicateSession(selected.sessionId)).finally(() =>
+                          setBusyOp(null),
+                        );
+                      }}
+                    >
+                      <Copy size={11} />
+                      <span>{msg.duplicateBtn}</span>
+                    </button>
+                  ) : null}
                   {onSwitchModel ? (
                     <button
                       type="button"
@@ -399,6 +583,11 @@ export function SessionInspectorView({
                 entries={sessionTranscript}
                 fallbackStreamText={fallbackStream}
                 isRunning={selected.status === "running"}
+                onBranchFromTurn={
+                  onBranchSession
+                    ? (turnIndex) => onBranchSession(selected.sessionId, { upToTurnIndex: turnIndex })
+                    : undefined
+                }
               />
 
               {scopedMessages.length > 0 ? (
@@ -457,6 +646,37 @@ export function SessionInspectorView({
                 ariaLabel={target.role || target.sessionId}
                 onClose={() => setRailMenu(null)}
                 items={[
+                  ...(onRenameSession
+                    ? [
+                        {
+                          id: "rename",
+                          label: msg.renameBtn,
+                          onSelect: () => {
+                            onSelectSession?.(target.sessionId);
+                            setTitleDraft(target.role?.trim() || target.sessionId);
+                            setEditingTitle(true);
+                          },
+                        },
+                      ]
+                    : []),
+                  ...(onBranchSession
+                    ? [
+                        {
+                          id: "branch",
+                          label: msg.branchBtn,
+                          onSelect: () => void onBranchSession(target.sessionId),
+                        },
+                      ]
+                    : []),
+                  ...(onDuplicateSession
+                    ? [
+                        {
+                          id: "duplicate",
+                          label: msg.duplicateBtn,
+                          onSelect: () => void onDuplicateSession(target.sessionId),
+                        },
+                      ]
+                    : []),
                   ...(target.status === "running" && onCancelSession
                     ? [
                         {

@@ -1570,8 +1570,9 @@ export class GroupService {
   ): Promise<void> {
     if (this.disposed || !this.daemon.db.isOpen) return;
 
-    // Tier 2: Antigravity native live conversation push via L2 Sidecar (`agentapi send-message`).
-    if (member.harnessId === "antigravity" && this.daemon.isAntigravitySidecarConnected()) {
+    // Tier 2: Antigravity native live conversation push via L2 Sidecar SSE (`agentapi send-message`).
+    // Require a live Sidecar SSE listener so stale `sidecarUrl` context falls cleanly to Tier 3 (`agy acp`).
+    if (member.harnessId === "antigravity" && this.daemon.hasActiveAntigravitySidecarSse()) {
       this.daemon.bus.publish({
         scope: `group:${group.id}`,
         type: "group.native_wakeup",
