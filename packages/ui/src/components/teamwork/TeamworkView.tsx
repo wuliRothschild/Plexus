@@ -1,5 +1,5 @@
-import React, { useCallback, useMemo } from "react";
-import { Check, GitBranch, GripVertical, ShieldCheck, Users } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Check, GitBranch, GripVertical, ShieldCheck, Trash2, Users } from "lucide-react";
 import {
   DEFAULT_TEAMWORK_STAGE_SPECS,
   resolveTeamStages,
@@ -17,6 +17,8 @@ export interface TeamworkViewProps {
   runs: TeamRun[];
   activeRunId?: string;
   onSelectRun?: (runId: string) => void;
+  onRenameRun?: (runId: string, title: string) => void;
+  onDeleteRun?: (runId: string) => void;
   onAdvanceStage?: (runId: string, nextStage: TeamworkStage) => void;
   onLoopBack?: (runId: string, targetStage: TeamworkStage) => void;
   onDelegateWorkflow?: (runId: string) => void;
@@ -36,6 +38,8 @@ export function TeamworkView({
   runs,
   activeRunId,
   onSelectRun,
+  onRenameRun: _onRenameRun,
+  onDeleteRun,
   onAdvanceStage,
   onLoopBack,
   onDelegateWorkflow,
@@ -46,6 +50,11 @@ export function TeamworkView({
   const allMsg = getMessages(locale);
   const msg = allMsg.teamwork;
   const activeRun = runs.find((r) => r.id === activeRunId) ?? runs[0];
+  const [confirmDeleteRun, setConfirmDeleteRun] = useState(false);
+
+  useEffect(() => {
+    setConfirmDeleteRun(false);
+  }, [activeRun?.id]);
 
   const getRosterId = useCallback((m: TeamRun["roster"][number]) => m.id, []);
   const getGateId = useCallback((g: TeamRun["gates"][number]) => g.id, []);
@@ -192,6 +201,44 @@ export function TeamworkView({
               >
                 {msg.dispatchKanbanBtn}
               </button>
+            ) : null}
+            {onDeleteRun ? (
+              confirmDeleteRun ? (
+                <>
+                  <button
+                    type="button"
+                    className="plexus-btn-danger-xs"
+                    data-testid="team-confirm-delete-run-btn"
+                    onClick={() => {
+                      setConfirmDeleteRun(false);
+                      onDeleteRun(activeRun.id);
+                    }}
+                  >
+                    <Trash2 size={11} />
+                    <span>{msg.confirmDeleteTeamBtn}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="plexus-btn-xs"
+                    aria-label="Cancel delete team run"
+                    onClick={() => setConfirmDeleteRun(false)}
+                  >
+                    ×
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="plexus-btn-xs"
+                  data-testid="team-delete-run-btn"
+                  aria-label={msg.deleteTeamAction}
+                  title={msg.deleteTeamAction}
+                  onClick={() => setConfirmDeleteRun(true)}
+                >
+                  <Trash2 size={11} />
+                  <span>{msg.deleteTeamAction}</span>
+                </button>
+              )
             ) : null}
           </>
         }

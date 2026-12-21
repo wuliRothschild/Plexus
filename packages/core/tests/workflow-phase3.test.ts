@@ -108,7 +108,7 @@ describe("Phase 3 Workflow: within() pools, rich ask choices, dynamic ContextHan
           }
           inFlight += 1;
           maxObserved = Math.max(maxObserved, inFlight);
-          await new Promise((r) => setTimeout(r, 35));
+          await new Promise((r) => setTimeout(r, 120));
           inFlight -= 1;
 
           if (input.prompt.includes("ask-rich-escalate") && !input.prompt.includes("Human response")) {

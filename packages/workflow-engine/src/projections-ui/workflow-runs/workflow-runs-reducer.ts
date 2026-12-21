@@ -205,8 +205,12 @@ function applyWorkflowRunEvent(
       // 出生阶段（追记 2026-09-09）：`actor-created` 是 actor 的出生事件，戳只在这里到，
       // 没有后续事件可以携带或改写它。
       const phaseName = boundedPhaseName(nonEmptyString(payload.phaseName));
-      const { actorSessionId } = derived;
-      const actor = workflowActorEntry(ref, payload.name, phaseName, actorSessionId, payload.model);
+      const existingActor = run.actors.find(
+        (item) => item.siteId === ref.siteId && item.ordinal === ref.ordinal,
+      );
+      const actorSessionId = derived.actorSessionId ?? existingActor?.sessionId;
+      const actorModel = payload.model ?? existingActor?.model;
+      const actor = workflowActorEntry(ref, payload.name, phaseName, actorSessionId, actorModel);
       // 表满时给这个活的新人腾位（workflow-runs-eviction.ts）；腾不出位就照旧拒新。
       // 重放的事件既不腾位也不入座（后者只在**溢出过的** run 上收紧，见 admitsNewEntry）。
       const seated = derived.advancesWaterMark ? withRoomForActor(run, ref, derived.limits) : run;

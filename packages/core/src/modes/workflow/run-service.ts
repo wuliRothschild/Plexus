@@ -96,11 +96,18 @@ function isProviderBannerResultNotSubmitted(node: {
   kind: string;
   error?: { code?: string; message?: string; finalText?: string };
 }): boolean {
-  return (
-    node.kind === "ask" &&
-    node.error?.code === "ResultNotSubmitted" &&
+  if (node.kind !== "ask" || node.error?.code !== "ResultNotSubmitted") {
+    return false;
+  }
+  if (
     typeof node.error.finalText === "string" &&
     detectProviderErrorBannerInText(node.error.finalText) !== undefined
+  ) {
+    return true;
+  }
+  return (
+    typeof node.error.message === "string" &&
+    detectProviderErrorBannerInText(node.error.message) !== undefined
   );
 }
 
@@ -556,7 +563,9 @@ export class WorkflowRunService {
         runCode === "Interrupted" || runCode === "ProviderStop"
           ? nodesRecoverable
           : replayOrderCorrupted ||
-            ((runCode === undefined || runCode === "DriverError") &&
+            ((runCode === undefined ||
+              runCode === "DriverError" ||
+              runCode === "ResultNotSubmitted") &&
               failedNodes.length > 0 &&
               nodesRecoverable);
       if (!runRecoverable) {
@@ -1013,9 +1022,13 @@ export class WorkflowRunService {
           resumedFrom: existing.resumedFrom,
           subagentModel: this.getEffectiveSubagentModel(runId),
         });
-        const nextState = reduceWorkflowRunsState(this.liveProjectionState, env);
-        if (nextState) {
-          this.liveProjectionState = nextState;
+        // Only reduce into liveProjectionState when this run is already live-tracked in memory;
+        // otherwise avoid inserting an unseeded skeleton run and let projectColdRunState build it cleanly.
+        if (this.liveProjectionState.runs.some((r) => r.runId === runId)) {
+          const nextState = reduceWorkflowRunsState(this.liveProjectionState, env);
+          if (nextState) {
+            this.liveProjectionState = nextState;
+          }
         }
         if (this.daemon.db.isOpen) {
           this.daemon.bus.publish({
@@ -1090,6 +1103,7 @@ export class WorkflowRunService {
     return overlayActorResolvedModels(
       live,
       this.daemon.journal.listActors(runId, { withPersona: false }),
+      this.daemon.journal.listNodes(runId, { kinds: ["ask"], withResult: false }),
     );
   }
 

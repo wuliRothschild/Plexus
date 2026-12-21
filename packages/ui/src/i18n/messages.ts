@@ -182,6 +182,9 @@ export interface PlexusMessages {
     artifactsUnit: string;
     tasksUnit: string;
     turnToolLabel: string;
+    turnToolsSummary: string;
+    turnOnlyLabel: string;
+    truncatedGraphNotice: string;
     sessionBtn: string;
     holeHoverPrefix: string;
     holeHoverSuffix: string;
@@ -308,6 +311,13 @@ export interface PlexusMessages {
     sessionBtn: string;
     dispatchToMemberLabel: string;
     dispatchBtn: string;
+    renameBoardAction: string;
+    deleteBoardAction: string;
+    confirmDeleteBoardBtn: string;
+    copyBoardId: string;
+    copiedBoardId: string;
+    boardRenamedNotice: string;
+    boardDeletedNotice: string;
   };
   group: {
     title: string;
@@ -403,6 +413,13 @@ export interface PlexusMessages {
     pending: string;
     verifierPrefix: string;
     sessionBtn: string;
+    renameTeamAction: string;
+    deleteTeamAction: string;
+    confirmDeleteTeamBtn: string;
+    copyTeamId: string;
+    copiedTeamId: string;
+    teamRenamedNotice: string;
+    teamDeletedNotice: string;
   };
   sessions: {
     title: string;
@@ -471,6 +488,9 @@ export interface PlexusMessages {
     renameBtn: string;
     branchBtn: string;
     branchFromTurnBtn: string;
+    branchHereBtn: string;
+    confirmBranchHereBtn: string;
+    cancelBranchHereBtn: string;
     duplicateBtn: string;
     createdNotice: string;
     renamedNotice: string;
@@ -856,6 +876,9 @@ const ZH_CN: PlexusMessages = {
     artifactsUnit: "产物",
     tasksUnit: "任务",
     turnToolLabel: "第 {turn} 轮 · {tool}",
+    turnToolsSummary: "第 {turn} 轮 · {tools} 次工具调用",
+    turnOnlyLabel: "第 {turn} 轮",
+    truncatedGraphNotice: "工作流节点数超出静态图展示上限，后续阶段已基于实时运行状态自动补全展示。",
     sessionBtn: "会话",
     holeHoverPrefix: "待填节点",
     holeHoverSuffix: "· 由主代理补全",
@@ -1023,6 +1046,13 @@ const ZH_CN: PlexusMessages = {
     sessionBtn: "会话",
     dispatchToMemberLabel: "派发给群成员",
     dispatchBtn: "派发",
+    renameBoardAction: "重命名",
+    deleteBoardAction: "删除看板",
+    confirmDeleteBoardBtn: "确认删除",
+    copyBoardId: "复制看板 ID",
+    copiedBoardId: "已复制看板 ID",
+    boardRenamedNotice: "已重命名看板",
+    boardDeletedNotice: "已删除看板",
   },
   group: {
     title: "群组",
@@ -1128,6 +1158,13 @@ const ZH_CN: PlexusMessages = {
     pending: "待检查",
     verifierPrefix: "检查者：",
     sessionBtn: "会话",
+    renameTeamAction: "重命名",
+    deleteTeamAction: "删除团队任务",
+    confirmDeleteTeamBtn: "确认删除",
+    copyTeamId: "复制团队 ID",
+    copiedTeamId: "已复制团队 ID",
+    teamRenamedNotice: "已重命名团队任务",
+    teamDeletedNotice: "已删除团队任务",
   },
   sessions: {
     title: "会话",
@@ -1196,6 +1233,9 @@ const ZH_CN: PlexusMessages = {
     renameBtn: "重命名",
     branchBtn: "分支",
     branchFromTurnBtn: "从此分支",
+    branchHereBtn: "从此分支",
+    confirmBranchHereBtn: "确认分支",
+    cancelBranchHereBtn: "取消",
     duplicateBtn: "复制会话",
     createdNotice: "已创建新会话",
     renamedNotice: "已重命名会话",
@@ -1581,6 +1621,9 @@ const EN: PlexusMessages = {
     artifactsUnit: "artifacts",
     tasksUnit: "tasks",
     turnToolLabel: "turn {turn} · {tool}",
+    turnToolsSummary: "turn {turn} · {tools} tool calls",
+    turnOnlyLabel: "turn {turn}",
+    truncatedGraphNotice: "Workflow exceeded static graph bounds; trailing phases are rendered live from runtime state.",
     sessionBtn: "Session",
     holeHoverPrefix: "Node",
     holeHoverSuffix: "· lead agent fills",
@@ -1748,6 +1791,13 @@ const EN: PlexusMessages = {
     sessionBtn: "Session",
     dispatchToMemberLabel: "Dispatch to member",
     dispatchBtn: "Dispatch",
+    renameBoardAction: "Rename",
+    deleteBoardAction: "Delete Board",
+    confirmDeleteBoardBtn: "Confirm Delete",
+    copyBoardId: "Copy Board ID",
+    copiedBoardId: "Board ID copied",
+    boardRenamedNotice: "Board renamed",
+    boardDeletedNotice: "Board deleted",
   },
   group: {
     title: "Groups",
@@ -1853,6 +1903,13 @@ const EN: PlexusMessages = {
     pending: "pending",
     verifierPrefix: "verifier: ",
     sessionBtn: "Session",
+    renameTeamAction: "Rename",
+    deleteTeamAction: "Delete Team Run",
+    confirmDeleteTeamBtn: "Confirm Delete",
+    copyTeamId: "Copy Team ID",
+    copiedTeamId: "Team ID copied",
+    teamRenamedNotice: "Team run renamed",
+    teamDeletedNotice: "Team run deleted",
   },
   sessions: {
     title: "Sessions",
@@ -1921,6 +1978,9 @@ const EN: PlexusMessages = {
     renameBtn: "Rename",
     branchBtn: "Branch",
     branchFromTurnBtn: "Branch from here",
+    branchHereBtn: "Branch here",
+    confirmBranchHereBtn: "Confirm",
+    cancelBranchHereBtn: "Cancel",
     duplicateBtn: "Duplicate",
     createdNotice: "Session created",
     renamedNotice: "Session renamed",

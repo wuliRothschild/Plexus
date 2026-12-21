@@ -1157,4 +1157,197 @@ describe("@plexus/ui workflow components", () => {
     expect(screen.getByTestId("transcript-reports-list")).toBeInTheDocument();
     expect(screen.getByTestId("rv-handle-transcript-reports")).toBeInTheDocument();
   });
+
+  it("makes first agent pill avatar clickable, renders turn/tool stats without lastTool, shows truncation banner, and guards store watermarks/tombstones", () => {
+    const onOpenSession = vi.fn();
+    const cachedFirstRun: WorkflowRunState = {
+      ...sampleRun,
+      actors: [
+        {
+          siteId: "lane-arch",
+          ordinal: 1,
+          name: "Architect",
+          sessionId: "sess-first-actor",
+          status: "completed",
+          phaseName: "Plan Phase",
+        },
+        {
+          siteId: "lane-impl",
+          ordinal: 1,
+          name: "Implementer",
+          sessionId: "sess-second-actor",
+          status: "running",
+          phaseName: "Execute Phase",
+        },
+      ],
+      nodes: [
+        {
+          siteId: "step-plan",
+          ordinal: 1,
+          phase: "settled",
+          outcome: "ok",
+          cached: true,
+          actorSiteId: "lane-arch",
+          actorOrdinal: 1,
+          phaseName: "Plan Phase",
+          turn: 12,
+          toolCalls: 14,
+        },
+      ],
+    };
+
+    const truncatedGraph: CreateWorkflowCausalityGraph = {
+      ...sampleGraph,
+      truncated: true,
+    };
+
+    render(
+      <WorkflowRunSidePane
+        run={cachedFirstRun}
+        graph={truncatedGraph}
+        onOpenSession={onOpenSession}
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-truncated-banner")).toBeInTheDocument();
+    // Expand first phase if collapsed by default (done phase collapses by default)
+    const phaseBtns = screen.getAllByRole("button", { name: /Plan Phase/ });
+    if (phaseBtns[0]?.getAttribute("aria-expanded") === "false") {
+      fireEvent.click(phaseBtns[0]!);
+    }
+
+    const pills = screen.getAllByTestId("workflow-agent-pill");
+    const firstPill = pills.find((el) => el.textContent?.includes("Architect"));
+    expect(firstPill).toBeDefined();
+    expect(firstPill?.tagName).toBe("BUTTON");
+    fireEvent.click(firstPill!);
+    expect(onOpenSession).toHaveBeenCalledWith("sess-first-actor");
+    expect(screen.getByText("第 12 轮 · 14 次工具调用")).toBeInTheDocument();
+
+    // Store watermark protection: raw workflow.run-caps-changed with global bus seq 208400 must NOT
+    // poison run.lastEventSequence so subsequent journal-sequenced workflow.progress still applies.
+    usePlexusStore.setState({
+      deletedSessionIds: {},
+      deletedRunIds: {},
+      deletedBoardIds: {},
+      deletedGroupIds: {},
+      deletedTeamIds: {},
+      workflowRuns: {
+        revision: 1,
+        runs: [
+          {
+            ...sampleRun,
+            lastEventSequence: 5,
+            concurrencyCeiling: 4,
+            concurrency: { cap: 4, ceiling: 4, limit: 4 },
+          },
+        ],
+      },
+      sessions: [
+        {
+          sessionId: "sess-del-1",
+          harnessId: "dsh",
+          runtimeTier: "L1",
+          modelTarget: { harnessId: "dsh", providerId: "dsh", modelId: "m1" },
+          cwd: ".",
+          workspaceMode: "inherit",
+          status: "idle",
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      kanbanBoards: [
+        {
+          id: "board-grp-1",
+          name: "Group Board",
+          policy: { readOnlyCoordinator: true, disallowedCoordinatorTools: [] },
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      groups: [
+        {
+          id: "grp-1",
+          name: "Alpha",
+          cwd: ".",
+          boardId: "board-grp-1",
+          paused: false,
+          members: [],
+          channels: [{ name: "main", archived: false, createdAt: 1 }],
+          loopGuard: {
+            enabled: true,
+            maxAutonomousEvents: 12,
+            windowMs: 60_000,
+            cooldownMs: 30_000,
+            state: "open",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 208400,
+      scope: "run:dwfrun-ui-001",
+      type: "workflow.run-caps-changed",
+      payload: {
+        runId: "dwfrun-ui-001",
+        event: { type: "run-caps-changed", runId: "dwfrun-ui-001", caps: { maxConcurrency: 2 } },
+      },
+      createdAt: Date.now(),
+    });
+    expect(usePlexusStore.getState().workflowRuns.runs[0]?.lastEventSequence).toBe(5);
+
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 208401,
+      scope: "run:dwfrun-ui-001",
+      type: "workflow.progress",
+      payload: {
+        runId: "dwfrun-ui-001",
+        envelope: {
+          runId: "dwfrun-ui-001",
+          sequence: 6,
+          eventType: "run-caps-changed",
+          payload: { type: "run-caps-changed", runId: "dwfrun-ui-001", caps: { maxConcurrency: 8 } },
+        },
+      },
+      createdAt: Date.now(),
+    });
+    expect(usePlexusStore.getState().workflowRuns.runs[0]?.concurrency?.limit).toBe(8);
+
+    // Tombstone blocks late session.updated resurrection after deletion.
+    usePlexusStore.getState().removeSession("sess-del-1");
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 208402,
+      scope: "session:sess-del-1",
+      type: "session.updated",
+      payload: {
+        session: {
+          sessionId: "sess-del-1",
+          harnessId: "dsh",
+          runtimeTier: "L1",
+          modelTarget: { harnessId: "dsh", providerId: "dsh", modelId: "m1" },
+          cwd: ".",
+          workspaceMode: "inherit",
+          status: "running",
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      },
+      createdAt: Date.now(),
+    });
+    expect(usePlexusStore.getState().sessions.some((s) => s.sessionId === "sess-del-1")).toBe(false);
+
+    // group.deleted cascades linked board removal in store.
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 208403,
+      scope: "global",
+      type: "group.deleted",
+      payload: { groupId: "grp-1", deletedBoardId: "board-grp-1" },
+      createdAt: Date.now(),
+    });
+    expect(usePlexusStore.getState().groups).toHaveLength(0);
+    expect(usePlexusStore.getState().kanbanBoards).toHaveLength(0);
+  });
 });

@@ -202,27 +202,41 @@ export interface RunWorkflowOptions {
 }
 
 function createLocalPoolAcquirer(): (pool: string, limit: number, signal?: AbortSignal) => Promise<() => void> {
-  const buckets = new Map<string, { limit: number; active: number; waiters: Array<() => void> }>();
+  const buckets = new Map<
+    string,
+    { active: number; waiters: Array<{ limit: number; grant: () => void }> }
+  >();
+  const pump = (pool: string) => {
+    const bucket = buckets.get(pool);
+    if (!bucket) return;
+    let i = 0;
+    while (i < bucket.waiters.length) {
+      const candidate = bucket.waiters[i]!;
+      if (bucket.active < candidate.limit) {
+        bucket.waiters.splice(i, 1);
+        candidate.grant();
+        continue;
+      }
+      i += 1;
+    }
+    if (bucket.active === 0 && bucket.waiters.length === 0) {
+      buckets.delete(pool);
+    }
+  };
   return (pool, rawLimit, signal) => {
     const limit = Math.max(1, Math.floor(rawLimit));
     let bucket = buckets.get(pool);
     if (!bucket) {
-      bucket = { limit, active: 0, waiters: [] };
+      bucket = { active: 0, waiters: [] };
       buckets.set(pool, bucket);
     }
-    bucket.limit = Math.min(bucket.limit, limit);
     const release = () => {
-      if (!bucket) return;
-      bucket.active = Math.max(0, bucket.active - 1);
-      while (bucket.active < bucket.limit && bucket.waiters.length > 0) {
-        const next = bucket.waiters.shift()!;
-        next();
-      }
-      if (bucket.active === 0 && bucket.waiters.length === 0) {
-        buckets.delete(pool);
-      }
+      const current = buckets.get(pool);
+      if (!current) return;
+      current.active = Math.max(0, current.active - 1);
+      pump(pool);
     };
-    if (bucket.active < bucket.limit) {
+    if (bucket.active < limit) {
       bucket.active += 1;
       return Promise.resolve(release);
     }
@@ -231,18 +245,22 @@ function createLocalPoolAcquirer(): (pool: string, limit: number, signal?: Abort
         reject(new Error(`Pool "${pool}" wait aborted`));
         return;
       }
+      const waiter = {
+        limit,
+        grant: () => {
+          signal?.removeEventListener("abort", onAbort);
+          bucket!.active += 1;
+          resolve(release);
+        },
+      };
       const onAbort = () => {
-        const idx = bucket!.waiters.indexOf(grant);
+        const idx = bucket!.waiters.indexOf(waiter);
         if (idx >= 0) bucket!.waiters.splice(idx, 1);
+        pump(pool);
         reject(new Error(`Pool "${pool}" wait aborted`));
       };
-      const grant = () => {
-        signal?.removeEventListener("abort", onAbort);
-        bucket!.active += 1;
-        resolve(release);
-      };
       signal?.addEventListener("abort", onAbort, { once: true });
-      bucket!.waiters.push(grant);
+      bucket!.waiters.push(waiter);
     });
   };
 }

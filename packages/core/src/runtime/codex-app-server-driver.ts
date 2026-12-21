@@ -438,6 +438,20 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       },
     });
 
+    // If another idle Plexus session already holds a writer handle for this exact native thread,
+    // release it first so `thread/resume` never collides with our own previous handle.
+    if (resumeThreadId) {
+      for (const [existingId, existingState] of [...this.sessions.entries()]) {
+        if (
+          existingId !== input.sessionId &&
+          existingState.threadId === resumeThreadId &&
+          !existingState.activeTurn
+        ) {
+          await this.terminateSession(existingId).catch(() => {});
+        }
+      }
+    }
+
     const baseArgs = isolation.args.length > 0 ? [...isolation.args] : ["app-server"];
     const args = [...mcpCliArgs, ...baseArgs];
     const child = spawnIsolatedProcess(resolvedCmd, args, {
@@ -506,6 +520,9 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
 
     child.once("close", (code, signal) => {
       state.closed = true;
+      if (this.sessions.get(input.sessionId) === state) {
+        this.sessions.delete(input.sessionId);
+      }
       if (state.mcpCleanup) {
         try {
           state.mcpCleanup();
@@ -535,46 +552,72 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       }
     });
 
-    await this.sendRpc(state, "initialize", {
-      clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
-      capabilities: { experimentalApi: true },
-    });
-    writeJsonRpc(child, { jsonrpc: "2.0", method: "initialized", params: {} });
+    try {
+      await this.sendRpc(state, "initialize", {
+        clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
+        capabilities: { experimentalApi: true },
+      });
+      writeJsonRpc(child, { jsonrpc: "2.0", method: "initialized", params: {} });
 
-    const sandbox = codexSandboxForPolicy(permissionPolicy);
-    const approvalPolicy = codexApprovalPolicyFor(permissionPolicy);
-    const modelParam =
-      input.modelTarget.modelId && input.modelTarget.modelId !== "default"
-        ? { model: input.modelTarget.modelId }
-        : {};
+      const sandbox = codexSandboxForPolicy(permissionPolicy);
+      const approvalPolicy = codexApprovalPolicyFor(permissionPolicy);
+      const modelParam =
+        input.modelTarget.modelId && input.modelTarget.modelId !== "default"
+          ? { model: input.modelTarget.modelId }
+          : {};
 
-    const threadRes = asObj(
-      resumeThreadId
-        ? await this.sendRpc(state, "thread/resume", {
-            threadId: resumeThreadId,
-            cwd: input.cwd,
-            ...(nativeUnrestricted ? {} : { sandbox, approvalPolicy }),
-            ...modelParam,
-          })
-        : await this.sendRpc(state, "thread/start", {
-            cwd: input.cwd,
-            sandbox,
-            approvalPolicy,
-            ...modelParam,
-            ...(input.systemPrompt?.trim() ? { baseInstructions: input.systemPrompt.trim() } : {}),
-          }),
-    );
+      const resumeWithWriterBackoff = async () => {
+        const retryDelays = [350, 750, 1_500];
+        let lastErr: unknown;
+        for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+          try {
+            return await this.sendRpc(state, "thread/resume", {
+              threadId: resumeThreadId,
+              cwd: input.cwd,
+              ...(nativeUnrestricted ? {} : { sandbox, approvalPolicy }),
+              ...modelParam,
+            });
+          } catch (err) {
+            lastErr = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            const isWriterLock = /already\s+has\s+an\s+active\s+writer/i.test(msg);
+            if (!isWriterLock || attempt >= retryDelays.length || state.closed) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]!));
+          }
+        }
+        throw lastErr;
+      };
 
-    const threadObj = asObj(threadRes?.thread);
-    const threadId =
-      (typeof threadObj?.id === "string" && threadObj.id) ||
-      (typeof threadRes?.threadId === "string" && threadRes.threadId) ||
-      resumeThreadId ||
-      `codex_${randomUUID()}`;
+      const threadRes = asObj(
+        resumeThreadId
+          ? await resumeWithWriterBackoff()
+          : await this.sendRpc(state, "thread/start", {
+              cwd: input.cwd,
+              sandbox,
+              approvalPolicy,
+              ...modelParam,
+              ...(input.systemPrompt?.trim() ? { baseInstructions: input.systemPrompt.trim() } : {}),
+            }),
+      );
 
-    state.threadId = threadId;
-    state.record = { ...state.record, nativeSessionId: threadId, updatedAt: Date.now() };
-    return state.record;
+      const threadObj = asObj(threadRes?.thread);
+      const threadId =
+        (typeof threadObj?.id === "string" && threadObj.id) ||
+        (typeof threadRes?.threadId === "string" && threadRes.threadId) ||
+        resumeThreadId ||
+        `codex_${randomUUID()}`;
+
+      state.threadId = threadId;
+      state.record = { ...state.record, nativeSessionId: threadId, updatedAt: Date.now() };
+      return state.record;
+    } catch (err) {
+      // Atomic teardown on initialize or thread/resume failure: never leave an unloaded
+      // handle or orphaned app-server process in `this.sessions`.
+      await this.terminateSession(input.sessionId).catch(() => {});
+      throw err;
+    }
   }
 
   private async resumeSessionImpl(input: ResumeSessionInput): Promise<SessionRecord> {
@@ -901,9 +944,17 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
           }
         })
         .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          const staleThread = /thread\s+not\s+found/i.test(msg);
           if (state.activeTurn && !state.activeTurn.settled) {
             state.activeTurn.settled = true;
             state.activeTurn = undefined;
+            if (staleThread) {
+              void this.terminateSession(input.sessionId)
+                .catch(() => {})
+                .finally(() => reject(err));
+              return;
+            }
             reject(err);
           }
         });
@@ -930,6 +981,14 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     if (state.gatewayToken) {
       this.gateway.revokeSessionToken(state.gatewayToken);
       state.gatewayToken = undefined;
+    }
+    if (state.mcpCleanup) {
+      try {
+        state.mcpCleanup();
+      } catch {
+        // Ignore MCP token cleanup errors.
+      }
+      state.mcpCleanup = undefined;
     }
     for (const ac of state.pendingApprovals.values()) ac.abort();
     state.pendingApprovals.clear();

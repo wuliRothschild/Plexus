@@ -267,6 +267,56 @@ export class TeamworkService {
     });
   }
 
+  renameRun(teamRunId: string, title: string): TeamRun {
+    const trimmed = title.trim();
+    if (!trimmed) {
+      throw new Error("Team run title cannot be empty");
+    }
+    const existing = this.getRun(teamRunId);
+    if (!existing) throw new Error(`Unknown team run "${teamRunId}"`);
+    this.daemon.db.run(
+      `UPDATE plexus_team_runs SET title = ?, updated_at = ? WHERE team_run_id = ?`,
+      trimmed,
+      Date.now(),
+      teamRunId,
+    );
+    const updated = this.getRun(teamRunId)!;
+    this.daemon.bus.publish({
+      scope: `team:${teamRunId}`,
+      type: "team.run_updated",
+      payload: { teamRunId, teamRun: updated },
+    });
+    return updated;
+  }
+
+  deleteRun(teamRunId: string): boolean {
+    const existing = this.getRun(teamRunId);
+    if (!existing) return false;
+    const deleted = this.daemon.db.transaction(() => {
+      this.daemon.db.run(`DELETE FROM plexus_team_roles WHERE team_run_id = ?`, teamRunId);
+      const { changes } = this.daemon.db.run(
+        `DELETE FROM plexus_team_runs WHERE team_run_id = ?`,
+        teamRunId,
+      );
+      return Number(changes) > 0;
+    });
+    if (!deleted) return false;
+    if (this.daemon.db.isOpen) {
+      for (const item of this.daemon.interactions.list({
+        scope: `team:${teamRunId}`,
+        statuses: ["pending", "escalated"],
+      })) {
+        this.daemon.interactions.cancel(item.interactionId, "Team run deleted");
+      }
+    }
+    this.daemon.bus.publish({
+      scope: "global",
+      type: "team.run_deleted",
+      payload: { teamRunId },
+    });
+    return true;
+  }
+
   assignRole(teamRunId: string, member: TeamMember): TeamRun {
     return this.daemon.db.transaction(() => {
       const run = this.getRun(teamRunId);
@@ -600,6 +650,30 @@ export class TeamworkService {
           return true;
         }
         ctx.sendJson(200, { run });
+        return true;
+      }
+      if (getMatch && ctx.method === "PATCH") {
+        const id = decodeURIComponent(getMatch[1]!);
+        try {
+          const body = await ctx.readJsonBody<{ title?: string; name?: string }>();
+          const nextTitle = (body.title ?? body.name ?? "").trim();
+          const run = this.renameRun(id, nextTitle);
+          ctx.sendJson(200, { ok: true, run });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const status = message.startsWith("Unknown team run") ? 404 : 400;
+          ctx.sendJson(status, { ok: false, error: message });
+        }
+        return true;
+      }
+      if (getMatch && ctx.method === "DELETE") {
+        const id = decodeURIComponent(getMatch[1]!);
+        const deleted = this.deleteRun(id);
+        if (!deleted) {
+          ctx.sendJson(404, { ok: false, error: `Team run "${id}" not found` });
+          return true;
+        }
+        ctx.sendJson(200, { ok: true, deleted: true, teamRunId: id });
         return true;
       }
       const roleMatch = /^\/api\/teamwork\/runs\/([^/]+)\/roles$/.exec(ctx.pathname);

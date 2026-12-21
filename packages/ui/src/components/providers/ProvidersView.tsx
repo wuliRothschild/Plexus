@@ -140,7 +140,7 @@ export function ProvidersView({
     setRoutingTarget(subagentRouting.defaultTarget ?? "");
     setRoutingTier(subagentRouting.defaultTier);
     setRoutingStrict(subagentRouting.strictIntercept);
-    setRoutingExemptText(subagentRouting.exemptBuiltins.join(", "));
+    setRoutingExemptText((subagentRouting.exemptBuiltins ?? []).join(", "));
   }, [subagentRouting]);
 
   const mergedRuntimeCatalog = useMemo<RuntimeModelCatalogEntry[]>(() => {
@@ -432,7 +432,7 @@ export function ProvidersView({
     setHarnessName(profile.displayName);
     setTransport(profile.transport);
     setCommand(profile.command);
-    setArgsText(profile.args.join(" "));
+    setArgsText((profile.args ?? []).join(" "));
     setInjectionMode(profile.modelInjection?.mode ?? "none");
     setBaseUrlEnv(profile.modelInjection?.baseUrlEnv ?? "");
     setApiKeyEnv(profile.modelInjection?.apiKeyEnv ?? "");
@@ -875,7 +875,7 @@ export function ProvidersView({
                           </td>
                           <td>
                             <span className="plexus-badge">
-                              {live ? live.tiers.join(" + ") : "L1"}
+                              {live ? (live.tiers ?? ["L1"]).join(" + ") : "L1"}
                             </span>
                           </td>
                           <td>
@@ -895,12 +895,12 @@ export function ProvidersView({
                               title={
                                 h.transport === "host-mcp-pull"
                                   ? "mcp"
-                                  : [h.command, ...h.args].filter(Boolean).join(" ")
+                                  : [h.command, ...(h.args ?? [])].filter(Boolean).join(" ")
                               }
                             >
                               {h.transport === "host-mcp-pull"
                                 ? "mcp"
-                                : [h.command, ...h.args].filter(Boolean).join(" ")}
+                                : [h.command, ...(h.args ?? [])].filter(Boolean).join(" ")}
                             </span>
                           </td>
                           {hasHarnessActions ? (
@@ -962,7 +962,7 @@ export function ProvidersView({
                           </div>
                         </td>
                         <td>
-                          <span className="plexus-badge">{a.tiers.join(" + ")}</span>
+                          <span className="plexus-badge">{(a.tiers ?? ["L1"]).join(" + ")}</span>
                         </td>
                         <td>
                           <span
@@ -1664,9 +1664,9 @@ export function ProvidersView({
                           <td className="plexus-mono-muted">
                             <span
                               className="plexus-path-trunc"
-                              title={[srv.command, ...srv.args].join(" ")}
+                              title={[srv.command, ...(srv.args ?? [])].join(" ")}
                             >
-                              {[srv.command, ...srv.args].join(" ")}
+                              {[srv.command, ...(srv.args ?? [])].join(" ")}
                             </span>
                           </td>
                           <td className="plexus-mono-muted">

@@ -7,7 +7,7 @@
     {
       "name": "plexus",
       "source": "./plugins/plexus",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "description": "Coordinate native agents with Plexus and verify the local bridge, workflows, groups, boards and teams."
     }
   ]

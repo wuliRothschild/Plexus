@@ -232,6 +232,65 @@ export class KanbanService {
     return rows.map(decodeBoardRow);
   }
 
+  renameBoard(boardId: string, name: string): KanbanBoard {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw new Error("Board name cannot be empty");
+    }
+    const existing = this.getBoard(boardId);
+    if (!existing) {
+      throw new Error(`Unknown board "${boardId}"`);
+    }
+    const now = Date.now();
+    this.daemon.db.run(
+      `UPDATE plexus_kanban_boards SET name = ?, updated_at = ? WHERE board_id = ?`,
+      trimmed,
+      now,
+      boardId,
+    );
+    const updated = this.getBoard(boardId)!;
+    this.daemon.bus.publish({
+      scope: `kanban:${boardId}`,
+      type: "kanban.board_updated",
+      payload: { board: updated },
+    });
+    return updated;
+  }
+
+  deleteBoard(boardId: string): boolean {
+    const existing = this.getBoard(boardId);
+    if (!existing) return false;
+    const deleted = this.daemon.db.transaction(() => {
+      const cards = this.daemon.db
+        .prepare(`SELECT card_id FROM plexus_kanban_cards WHERE board_id = ?`)
+        .all(boardId) as Array<{ card_id: string }>;
+      for (const c of cards) {
+        this.daemon.db.run(`DELETE FROM plexus_kanban_leases WHERE card_id = ?`, c.card_id);
+      }
+      this.daemon.db.run(`DELETE FROM plexus_kanban_cards WHERE board_id = ?`, boardId);
+      const { changes } = this.daemon.db.run(
+        `DELETE FROM plexus_kanban_boards WHERE board_id = ?`,
+        boardId,
+      );
+      return Number(changes) > 0;
+    });
+    if (!deleted) return false;
+    if (this.daemon.db.isOpen) {
+      for (const item of this.daemon.interactions.list({
+        scope: `kanban:${boardId}`,
+        statuses: ["pending", "escalated"],
+      })) {
+        this.daemon.interactions.cancel(item.interactionId, "Kanban board deleted");
+      }
+    }
+    this.daemon.bus.publish({
+      scope: "global",
+      type: "kanban.board_deleted",
+      payload: { boardId },
+    });
+    return true;
+  }
+
   getCoordinatorDisallowedTools(boardId: string): string[] {
     const board = this.getBoard(boardId);
     if (!board || !board.policy.readOnlyCoordinator) return [];
@@ -680,6 +739,28 @@ export class KanbanService {
           return true;
         }
         ctx.sendJson(200, { board, cards: this.listCards(boardId) });
+        return true;
+      }
+      if (boardMatch && ctx.method === "PATCH") {
+        const boardId = decodeURIComponent(boardMatch[1]!);
+        try {
+          const body = await ctx.readJsonBody<{ name?: string }>();
+          const board = this.renameBoard(boardId, String(body.name ?? ""));
+          ctx.sendJson(200, { ok: true, board });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctx.sendJson(msg.startsWith("Unknown board") ? 404 : 400, { ok: false, error: msg });
+        }
+        return true;
+      }
+      if (boardMatch && ctx.method === "DELETE") {
+        const boardId = decodeURIComponent(boardMatch[1]!);
+        const deleted = this.deleteBoard(boardId);
+        if (!deleted) {
+          ctx.sendJson(404, { ok: false, error: `Board "${boardId}" not found` });
+          return true;
+        }
+        ctx.sendJson(200, { ok: true, deleted: true, boardId });
         return true;
       }
 

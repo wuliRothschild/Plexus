@@ -550,13 +550,43 @@ export class GroupService {
     if (!existing) return false;
     await this.pauseGroup(groupId);
     this.loopGuard.delete(groupId);
+
+    // Clean up mirror session rows strictly owned by this group (never touch user native sessions).
+    const mirrorSessions = this.daemon.sessions.list({ scopeId: `group:${groupId}` });
+    for (const mirror of mirrorSessions) {
+      const adapter = this.daemon.getAdapter(mirror.harnessId);
+      if (adapter?.runtime.terminateSession) {
+        await Promise.resolve(adapter.runtime.terminateSession(mirror.sessionId)).catch(() => {});
+      }
+      this.daemon.transcripts.deleteBySession(mirror.sessionId);
+      this.daemon.sessions.delete(mirror.sessionId);
+      this.daemon.bus.publish({
+        scope: `group:${groupId}`,
+        type: "session.deleted",
+        senderId: mirror.sessionId,
+        payload: { sessionId: mirror.sessionId },
+      });
+    }
+
     const { changes } = this.daemon.db.run(`DELETE FROM plexus_groups WHERE group_id = ?`, groupId);
     if (Number(changes) === 0) return false;
     cleanupManagedAttachments(this.daemon.paths.groupAttachmentsDir, groupId);
+
+    // Cascade-delete the group's dedicated 1:1 Kanban board when no other remaining group references it.
+    let deletedBoardId: string | undefined;
+    if (existing.boardId) {
+      const otherRef = this.daemon.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM plexus_groups WHERE board_id = ?`)
+        .get(existing.boardId) as { cnt: number } | undefined;
+      if ((otherRef?.cnt ?? 0) === 0 && this.kanban.deleteBoard(existing.boardId)) {
+        deletedBoardId = existing.boardId;
+      }
+    }
+
     this.daemon.bus.publish({
       scope: "global",
       type: "group.deleted",
-      payload: { groupId },
+      payload: { groupId, ...(deletedBoardId ? { deletedBoardId } : {}) },
     });
     return true;
   }
@@ -1684,8 +1714,7 @@ export class GroupService {
       this.setMemberState(group.id, member.alias, "working");
 
       try {
-        const live = await adapter.runtime.getSessionStatus(sessionId);
-        if (!live || live.status === "failed" || live.status === "cancelled") {
+        const ensureResumed = async () => {
           if (!adapter.runtime.resumeSession) {
             throw new Error(
               `Harness "${member.harnessId}" does not support native session resume`,
@@ -1699,39 +1728,61 @@ export class GroupService {
             role: member.alias,
             nativeUnrestricted: true,
           });
+        };
+
+        const live = await adapter.runtime.getSessionStatus(sessionId);
+        let resumedFresh = false;
+        if (!live || live.status === "failed" || live.status === "cancelled") {
+          await ensureResumed();
+          resumedFresh = true;
         }
 
-        const outcome = await adapter.runtime.sendTurn(
-          {
-            sessionId,
-            prompt,
-            ...(delivery && delivery.runtimeImages.length > 0
-              ? { images: delivery.runtimeImages }
-              : {}),
-            ...(delivery && delivery.runtimeFiles.length > 0
-              ? { files: delivery.runtimeFiles }
-              : {}),
-            ...(delivery && delivery.requestedSkills.length > 0
-              ? { skills: delivery.requestedSkills }
-              : {}),
-            signal: abortController.signal,
-          },
-          (evt) => {
-            if (!this.daemon.db.isOpen) return;
-            this.daemon.bus.publish({
-              scope: `group:${group.id}`,
-              type: "group.member_stream",
-              senderId: member.alias,
-              payload: {
-                groupId: group.id,
-                alias: member.alias,
-                channel: message.channel,
-                kind: evt.kind,
-                data: evt.data,
-              },
-            });
-          },
-        );
+        const dispatchTurn = () =>
+          adapter.runtime.sendTurn(
+            {
+              sessionId,
+              prompt,
+              ...(delivery && delivery.runtimeImages.length > 0
+                ? { images: delivery.runtimeImages }
+                : {}),
+              ...(delivery && delivery.runtimeFiles.length > 0
+                ? { files: delivery.runtimeFiles }
+                : {}),
+              ...(delivery && delivery.requestedSkills.length > 0
+                ? { skills: delivery.requestedSkills }
+                : {}),
+              signal: abortController.signal,
+            },
+            (evt) => {
+              if (!this.daemon.db.isOpen) return;
+              this.daemon.bus.publish({
+                scope: `group:${group.id}`,
+                type: "group.member_stream",
+                senderId: member.alias,
+                payload: {
+                  groupId: group.id,
+                  alias: member.alias,
+                  channel: message.channel,
+                  kind: evt.kind,
+                  data: evt.data,
+                },
+              });
+            },
+          );
+
+        let outcome;
+        try {
+          outcome = await dispatchTurn();
+        } catch (turnErr) {
+          const turnErrMsg = turnErr instanceof Error ? turnErr.message : String(turnErr);
+          if (!resumedFresh && /thread\s+not\s+found/i.test(turnErrMsg) && !abortController.signal.aborted) {
+            await adapter.runtime.terminateSession?.(sessionId).catch(() => {});
+            await ensureResumed();
+            outcome = await dispatchTurn();
+          } else {
+            throw turnErr;
+          }
+        }
 
         if (!this.daemon.db.isOpen) return;
         this.daemon.db.run(
@@ -1790,6 +1841,12 @@ export class GroupService {
       } finally {
         if (this.activeTurns.get(turnKey)?.abortController === abortController) {
           this.activeTurns.delete(turnKey);
+        }
+        // Release idle Codex app-server handles immediately after each group turn so
+        // the native Codex thread's single-writer lock is never left held between turns
+        // or while the user interacts with the thread in Codex Desktop.
+        if (member.harnessId === "codex" && adapter.runtime.terminateSession) {
+          await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
         }
       }
     });
@@ -1861,8 +1918,18 @@ export class GroupService {
           return true;
         }
         if (ctx.method === "DELETE") {
+          const priorBoardId = this.getGroup(groupId)?.boardId;
           const deleted = await this.deleteGroup(groupId);
-          ctx.sendJson(deleted ? 200 : 404, { ok: deleted, deleted, groupId });
+          const deletedBoardId =
+            deleted && priorBoardId && !this.kanban.getBoard(priorBoardId)
+              ? priorBoardId
+              : undefined;
+          ctx.sendJson(deleted ? 200 : 404, {
+            ok: deleted,
+            deleted,
+            groupId,
+            ...(deletedBoardId ? { deletedBoardId } : {}),
+          });
           return true;
         }
       }

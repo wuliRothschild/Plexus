@@ -81,16 +81,21 @@ export interface WorkbenchSidebarProps {
   onNewTeam?: () => void;
   onSelectRun: (runId: string) => void;
   onSelectBoard: (boardId: string) => void;
+  onRenameBoard?: (boardId: string, name: string) => void;
+  onDeleteBoard?: (boardId: string) => void;
+  onCopyBoardId?: (boardId: string) => void;
   onSelectGroup?: (groupId: string) => void;
   onRenameGroup?: (groupId: string, name: string) => void;
   onPauseGroup?: (groupId: string) => void;
   onResumeGroup?: (groupId: string) => void;
   onDeleteGroup?: (groupId: string) => void;
   onSelectTeam: (teamId: string) => void;
+  onRenameTeam?: (teamId: string, title: string) => void;
+  onDeleteTeam?: (teamId: string) => void;
+  onCopyTeamId?: (teamId: string) => void;
   onSelectSession: (sessionId: string) => void;
   onChangeSessionStatusFilter?: (filter: "all" | "running" | "idle") => void;
   onRenameSession?: (sessionId: string, title: string) => void;
-  onBranchSession?: (sessionId: string) => void;
   onDuplicateSession?: (sessionId: string) => void;
   onCancelSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
@@ -181,16 +186,21 @@ export function WorkbenchSidebar({
   onNewTeam,
   onSelectRun,
   onSelectBoard,
+  onRenameBoard,
+  onDeleteBoard,
+  onCopyBoardId,
   onSelectGroup,
   onRenameGroup,
   onPauseGroup,
   onResumeGroup,
   onDeleteGroup,
   onSelectTeam,
+  onRenameTeam,
+  onDeleteTeam,
+  onCopyTeamId,
   onSelectSession,
   onChangeSessionStatusFilter,
   onRenameSession,
-  onBranchSession,
   onDuplicateSession,
   onCancelSession,
   onDeleteSession,
@@ -218,8 +228,25 @@ export function WorkbenchSidebar({
   const [contextMenu, setContextMenu] = useState<{ runId: string; x: number; y: number } | null>(null);
   const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
   const [groupRenameDraft, setGroupRenameDraft] = useState("");
+  const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<string | null>(null);
   const [groupContextMenu, setGroupContextMenu] = useState<{
     groupId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [renamingBoardId, setRenamingBoardId] = useState<string | null>(null);
+  const [boardRenameDraft, setBoardRenameDraft] = useState("");
+  const [confirmDeleteBoardId, setConfirmDeleteBoardId] = useState<string | null>(null);
+  const [boardContextMenu, setBoardContextMenu] = useState<{
+    boardId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [renamingTeamId, setRenamingTeamId] = useState<string | null>(null);
+  const [teamRenameDraft, setTeamRenameDraft] = useState("");
+  const [confirmDeleteTeamId, setConfirmDeleteTeamId] = useState<string | null>(null);
+  const [teamContextMenu, setTeamContextMenu] = useState<{
+    teamId: string;
     x: number;
     y: number;
   } | null>(null);
@@ -250,7 +277,11 @@ export function WorkbenchSidebar({
   const boardSortable = useSortableList({
     scope: "sidebar-kanban-boards",
     ids: useMemo(() => orderedBoards.map((b) => b.id), [orderedBoards]),
+    disabled: renamingBoardId !== null,
     onReorder: (nextIds) => setBoardOrder(nextIds),
+    onDragStateChange: (id) => {
+      if (id) hidePreview();
+    },
   });
 
   const getGroupId = useCallback((g: GroupRoom) => g.id, []);
@@ -260,6 +291,9 @@ export function WorkbenchSidebar({
     ids: useMemo(() => orderedGroups.map((g) => g.id), [orderedGroups]),
     disabled: renamingGroupId !== null,
     onReorder: (nextIds) => setGroupOrder(nextIds),
+    onDragStateChange: (id) => {
+      if (id) hidePreview();
+    },
   });
 
   const getTeamId = useCallback((t: TeamRun) => t.id, []);
@@ -267,7 +301,11 @@ export function WorkbenchSidebar({
   const teamSortable = useSortableList({
     scope: "sidebar-team-runs",
     ids: useMemo(() => orderedTeams.map((t) => t.id), [orderedTeams]),
+    disabled: renamingTeamId !== null,
     onReorder: (nextIds) => setTeamOrder(nextIds),
+    onDragStateChange: (id) => {
+      if (id) hidePreview();
+    },
   });
 
   const grouped = useMemo(
@@ -855,27 +893,152 @@ export function WorkbenchSidebar({
               ) : null}
             </div>
           </div>
-          <div className="plexus-agy-sidebar-list">
-            {orderedBoards.map((board) => (
-              <button
-                key={board.id}
-                type="button"
-                className="plexus-run-item plexus-sortable-item"
-                aria-current={selectedBoardId === board.id ? "true" : undefined}
-                {...boardSortable.getItemProps(board.id)}
-                onClick={() => onSelectBoard(board.id)}
-              >
-                <span className="plexus-row-nowrap" style={{ flex: 1 }}>
-                  <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
-                  <span
-                    className="plexus-row-title-ellipsis"
-                    style={{ fontSize: 12.5, fontWeight: 500 }}
+          <div className="plexus-agy-sidebar-list" onScroll={hidePreview}>
+            {orderedBoards.length === 0 ? (
+              <div className="plexus-mono-muted" style={{ padding: "10px 8px", fontSize: 11.5 }}>
+                {msg.kanban.noBoard}
+              </div>
+            ) : (
+              orderedBoards.map((board) => {
+                const isRenaming = renamingBoardId === board.id;
+                const confirmingDelete = confirmDeleteBoardId === board.id;
+                const boardItemProps = boardSortable.getItemProps(board.id);
+                return (
+                  <div
+                    key={board.id}
+                    role="button"
+                    tabIndex={0}
+                    className="plexus-run-item plexus-sortable-item"
+                    aria-current={selectedBoardId === board.id ? "true" : undefined}
+                    data-testid={`sidebar-kanban-item-${board.id}`}
+                    {...boardItemProps}
+                    onClick={() => {
+                      if (!isRenaming) onSelectBoard(board.id);
+                    }}
+                    onDoubleClick={() => {
+                      if (!onRenameBoard) return;
+                      setRenamingBoardId(board.id);
+                      setBoardRenameDraft(board.name);
+                    }}
+                    onContextMenu={(e) => {
+                      if (!onRenameBoard && !onDeleteBoard && !onCopyBoardId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      hidePreview();
+                      setBoardContextMenu({ boardId: board.id, x: e.clientX, y: e.clientY });
+                    }}
+                    onKeyDown={(e) => {
+                      boardItemProps.onKeyDown(e);
+                      if (e.defaultPrevented) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        const t = e.target as HTMLElement;
+                        if (t.tagName === "INPUT" || t.tagName === "BUTTON") return;
+                        e.preventDefault();
+                        onSelectBoard(board.id);
+                      }
+                    }}
+                    onMouseEnter={(e) => {
+                      if (isRenaming) return;
+                      const el = e.currentTarget;
+                      schedulePreview(el, () => ({
+                        title: board.name,
+                        subtitle: board.id,
+                        rows: [
+                          {
+                            label: msg.app.updatedLabel,
+                            value: formatRelativeTimestamp(board.updatedAt || board.createdAt, msg),
+                          },
+                        ],
+                        footer: msg.app.contextMenuHint,
+                      }));
+                    }}
+                    onMouseLeave={hidePreview}
                   >
-                    {board.name}
-                  </span>
-                </span>
-              </button>
-            ))}
+                    <div className="plexus-row-between" style={{ gap: 6, minWidth: 0 }}>
+                      <span className="plexus-row-nowrap" style={{ flex: 1 }}>
+                        <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                        {isRenaming ? (
+                          <InlineRenameInput
+                            value={boardRenameDraft}
+                            placeholder={msg.app.renamePlaceholder}
+                            ariaLabel={msg.kanban.renameBoardAction}
+                            onChange={setBoardRenameDraft}
+                            onCommit={() => {
+                              const trimmed = boardRenameDraft.trim();
+                              setRenamingBoardId(null);
+                              if (trimmed && trimmed !== board.name) {
+                                onRenameBoard?.(board.id, trimmed);
+                              }
+                            }}
+                            onCancel={() => setRenamingBoardId(null)}
+                          />
+                        ) : (
+                          <span
+                            className="plexus-row-title-ellipsis"
+                            style={{ fontSize: 12.5, fontWeight: 500 }}
+                          >
+                            {board.name}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div
+                      className="plexus-row-between"
+                      style={{ gap: 6, marginTop: 1, minHeight: 22 }}
+                    >
+                      <span
+                        className="plexus-mono-muted plexus-row-title-ellipsis"
+                        style={{ fontSize: 10.5, paddingLeft: 16 }}
+                      >
+                        {board.id.slice(0, 14)}
+                      </span>
+                      {onDeleteBoard ? (
+                        <div
+                          className={`plexus-run-actions${confirmingDelete ? " is-pinned" : ""}`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {confirmingDelete ? (
+                            <>
+                              <button
+                                type="button"
+                                className="plexus-btn-danger-xs"
+                                style={{ padding: "1px 6px", fontSize: 10 }}
+                                data-testid={`sidebar-confirm-delete-board-${board.id}`}
+                                onClick={() => {
+                                  setConfirmDeleteBoardId(null);
+                                  onDeleteBoard(board.id);
+                                }}
+                              >
+                                {msg.kanban.confirmDeleteBoardBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="plexus-btn-xs"
+                                style={{ padding: "1px 5px", fontSize: 10 }}
+                                onClick={() => setConfirmDeleteBoardId(null)}
+                              >
+                                ×
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="plexus-run-action-btn is-danger"
+                              aria-label={msg.kanban.deleteBoardAction}
+                              title={msg.kanban.deleteBoardAction}
+                              data-testid={`sidebar-delete-board-${board.id}`}
+                              onClick={() => setConfirmDeleteBoardId(board.id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       ) : activeTab === "groups" ? (
@@ -906,6 +1069,7 @@ export function WorkbenchSidebar({
               orderedGroups.map((grp) => {
                 const workingCount = grp.members.filter((m) => m.state === "working").length;
                 const isRenaming = renamingGroupId === grp.id;
+                const confirmingDelete = confirmDeleteGroupId === grp.id;
                 const grpItemProps = groupSortable.getItemProps(grp.id);
                 return (
                   <div
@@ -995,12 +1159,57 @@ export function WorkbenchSidebar({
                         )}
                       </span>
                     </div>
-                    <span
-                      className="plexus-mono-muted plexus-row-title-ellipsis"
-                      style={{ fontSize: 10.5, paddingLeft: 16 }}
+                    <div
+                      className="plexus-row-between"
+                      style={{ gap: 6, marginTop: 1, minHeight: 22 }}
                     >
-                      {grp.members.length} {msg.group.membersUnit} · {grp.channels.length} #
-                    </span>
+                      <span
+                        className="plexus-mono-muted plexus-row-title-ellipsis"
+                        style={{ fontSize: 10.5, paddingLeft: 16 }}
+                      >
+                        {grp.members.length} {msg.group.membersUnit} · {grp.channels.length} #
+                      </span>
+                      {onDeleteGroup ? (
+                        <div
+                          className={`plexus-run-actions${confirmingDelete ? " is-pinned" : ""}`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {confirmingDelete ? (
+                            <>
+                              <button
+                                type="button"
+                                className="plexus-btn-danger-xs"
+                                style={{ padding: "1px 6px", fontSize: 10 }}
+                                onClick={() => {
+                                  setConfirmDeleteGroupId(null);
+                                  onDeleteGroup(grp.id);
+                                }}
+                              >
+                                {msg.workflow.confirmDeleteBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="plexus-btn-xs"
+                                style={{ padding: "1px 5px", fontSize: 10 }}
+                                onClick={() => setConfirmDeleteGroupId(null)}
+                              >
+                                ×
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="plexus-run-action-btn is-danger"
+                              aria-label={msg.group.deleteAction}
+                              title={msg.group.deleteAction}
+                              onClick={() => setConfirmDeleteGroupId(grp.id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
                 );
               })
@@ -1026,33 +1235,170 @@ export function WorkbenchSidebar({
               ) : null}
             </div>
           </div>
-          <div className="plexus-agy-sidebar-list">
-            {orderedTeams.map((team) => (
-              <button
-                key={team.id}
-                type="button"
-                className="plexus-run-item plexus-sortable-item"
-                aria-current={selectedTeamId === team.id ? "true" : undefined}
-                {...teamSortable.getItemProps(team.id)}
-                onClick={() => onSelectTeam(team.id)}
-              >
-                <span className="plexus-row-nowrap" style={{ flex: 1 }}>
-                  <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
-                  <span
-                    className="plexus-row-title-ellipsis"
-                    style={{ fontSize: 12.5, fontWeight: 500 }}
+          <div className="plexus-agy-sidebar-list" onScroll={hidePreview}>
+            {orderedTeams.length === 0 ? (
+              <div className="plexus-mono-muted" style={{ padding: "10px 8px", fontSize: 11.5 }}>
+                {msg.teamwork.emptyHint}
+              </div>
+            ) : (
+              orderedTeams.map((team) => {
+                const isRenaming = renamingTeamId === team.id;
+                const confirmingDelete = confirmDeleteTeamId === team.id;
+                const teamItemProps = teamSortable.getItemProps(team.id);
+                const semanticStatus =
+                  team.status === "active"
+                    ? "running"
+                    : team.status === "blocked"
+                      ? "waiting"
+                      : team.status;
+                return (
+                  <div
+                    key={team.id}
+                    role="button"
+                    tabIndex={0}
+                    className="plexus-run-item plexus-sortable-item"
+                    aria-current={selectedTeamId === team.id ? "true" : undefined}
+                    data-testid={`sidebar-team-item-${team.id}`}
+                    {...teamItemProps}
+                    onClick={() => {
+                      if (!isRenaming) onSelectTeam(team.id);
+                    }}
+                    onDoubleClick={() => {
+                      if (!onRenameTeam) return;
+                      setRenamingTeamId(team.id);
+                      setTeamRenameDraft(team.title);
+                    }}
+                    onContextMenu={(e) => {
+                      if (!onRenameTeam && !onDeleteTeam && !onCopyTeamId) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      hidePreview();
+                      setTeamContextMenu({ teamId: team.id, x: e.clientX, y: e.clientY });
+                    }}
+                    onKeyDown={(e) => {
+                      teamItemProps.onKeyDown(e);
+                      if (e.defaultPrevented) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        const t = e.target as HTMLElement;
+                        if (t.tagName === "INPUT" || t.tagName === "BUTTON") return;
+                        e.preventDefault();
+                        onSelectTeam(team.id);
+                      }
+                    }}
+                    onMouseEnter={(e) => {
+                      if (isRenaming) return;
+                      const el = e.currentTarget;
+                      schedulePreview(el, () => ({
+                        title: team.title,
+                        badge: team.currentStage,
+                        badgeStatus: semanticStatus,
+                        subtitle: team.cwd || team.id,
+                        rows: [
+                          {
+                            label: msg.teamwork.roleRoster,
+                            value: `${team.roster.length}`,
+                          },
+                          {
+                            label: msg.app.updatedLabel,
+                            value: formatRelativeTimestamp(team.updatedAt || team.createdAt, msg),
+                          },
+                        ],
+                        footer: msg.app.contextMenuHint,
+                      }));
+                    }}
+                    onMouseLeave={hidePreview}
                   >
-                    {team.title}
-                  </span>
-                </span>
-                <span
-                  className="plexus-mono-muted plexus-row-title-ellipsis"
-                  style={{ fontSize: 11, paddingLeft: 16 }}
-                >
-                  {team.currentStage}
-                </span>
-              </button>
-            ))}
+                    <div className="plexus-row-between" style={{ gap: 6, minWidth: 0 }}>
+                      <span className="plexus-row-nowrap" style={{ flex: 1 }}>
+                        <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                        <span
+                          className="plexus-status-dot"
+                          data-status={semanticStatus}
+                          data-running={team.status === "active" ? "true" : "false"}
+                          aria-hidden="true"
+                        />
+                        {isRenaming ? (
+                          <InlineRenameInput
+                            value={teamRenameDraft}
+                            placeholder={msg.app.renamePlaceholder}
+                            ariaLabel={msg.teamwork.renameTeamAction}
+                            onChange={setTeamRenameDraft}
+                            onCommit={() => {
+                              const trimmed = teamRenameDraft.trim();
+                              setRenamingTeamId(null);
+                              if (trimmed && trimmed !== team.title) {
+                                onRenameTeam?.(team.id, trimmed);
+                              }
+                            }}
+                            onCancel={() => setRenamingTeamId(null)}
+                          />
+                        ) : (
+                          <span
+                            className="plexus-row-title-ellipsis"
+                            style={{ fontSize: 12.5, fontWeight: 500 }}
+                          >
+                            {team.title}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div
+                      className="plexus-row-between"
+                      style={{ gap: 6, marginTop: 1, minHeight: 22 }}
+                    >
+                      <span
+                        className="plexus-mono-muted plexus-row-title-ellipsis"
+                        style={{ fontSize: 11, paddingLeft: 16 }}
+                      >
+                        {team.currentStage}
+                      </span>
+                      {onDeleteTeam ? (
+                        <div
+                          className={`plexus-run-actions${confirmingDelete ? " is-pinned" : ""}`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {confirmingDelete ? (
+                            <>
+                              <button
+                                type="button"
+                                className="plexus-btn-danger-xs"
+                                style={{ padding: "1px 6px", fontSize: 10 }}
+                                data-testid={`sidebar-confirm-delete-team-${team.id}`}
+                                onClick={() => {
+                                  setConfirmDeleteTeamId(null);
+                                  onDeleteTeam(team.id);
+                                }}
+                              >
+                                {msg.teamwork.confirmDeleteTeamBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="plexus-btn-xs"
+                                style={{ padding: "1px 5px", fontSize: 10 }}
+                                onClick={() => setConfirmDeleteTeamId(null)}
+                              >
+                                ×
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="plexus-run-action-btn is-danger"
+                              aria-label={msg.teamwork.deleteTeamAction}
+                              title={msg.teamwork.deleteTeamAction}
+                              data-testid={`sidebar-delete-team-${team.id}`}
+                              onClick={() => setConfirmDeleteTeamId(team.id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       ) : activeTab === "sessions" ? (
@@ -1066,7 +1412,6 @@ export function WorkbenchSidebar({
           onSelectSession={onSelectSession}
           onNewSession={onNewSession}
           onRenameSession={onRenameSession}
-          onBranchSession={onBranchSession}
           onDuplicateSession={onDuplicateSession}
           onCancelSession={onCancelSession}
           onDeleteSession={onDeleteSession}
@@ -1164,8 +1509,100 @@ export function WorkbenchSidebar({
                 id: "delete",
                 label: msg.group.deleteAction,
                 danger: true,
-                onSelect: () => onDeleteGroup?.(target.id),
+                onSelect: () => setConfirmDeleteGroupId(target.id),
               },
+            ]}
+          />
+        );
+      })() : null}
+      {boardContextMenu ? (() => {
+        const target = kanbanBoards.find((b) => b.id === boardContextMenu.boardId);
+        if (!target) return null;
+        return (
+          <ContextMenu
+            open
+            x={boardContextMenu.x}
+            y={boardContextMenu.y}
+            ariaLabel={target.name}
+            onClose={() => setBoardContextMenu(null)}
+            items={[
+              ...(onRenameBoard
+                ? [
+                    {
+                      id: "rename",
+                      label: msg.kanban.renameBoardAction,
+                      onSelect: () => {
+                        setRenamingBoardId(target.id);
+                        setBoardRenameDraft(target.name);
+                      },
+                    },
+                  ]
+                : []),
+              ...(onCopyBoardId
+                ? [
+                    {
+                      id: "copy-id",
+                      label: msg.kanban.copyBoardId,
+                      onSelect: () => onCopyBoardId(target.id),
+                    },
+                  ]
+                : []),
+              ...(onDeleteBoard
+                ? [
+                    {
+                      id: "delete",
+                      label: msg.kanban.deleteBoardAction,
+                      danger: true,
+                      onSelect: () => setConfirmDeleteBoardId(target.id),
+                    },
+                  ]
+                : []),
+            ]}
+          />
+        );
+      })() : null}
+      {teamContextMenu ? (() => {
+        const target = teamRuns.find((t) => t.id === teamContextMenu.teamId);
+        if (!target) return null;
+        return (
+          <ContextMenu
+            open
+            x={teamContextMenu.x}
+            y={teamContextMenu.y}
+            ariaLabel={target.title}
+            onClose={() => setTeamContextMenu(null)}
+            items={[
+              ...(onRenameTeam
+                ? [
+                    {
+                      id: "rename",
+                      label: msg.teamwork.renameTeamAction,
+                      onSelect: () => {
+                        setRenamingTeamId(target.id);
+                        setTeamRenameDraft(target.title);
+                      },
+                    },
+                  ]
+                : []),
+              ...(onCopyTeamId
+                ? [
+                    {
+                      id: "copy-id",
+                      label: msg.teamwork.copyTeamId,
+                      onSelect: () => onCopyTeamId(target.id),
+                    },
+                  ]
+                : []),
+              ...(onDeleteTeam
+                ? [
+                    {
+                      id: "delete",
+                      label: msg.teamwork.deleteTeamAction,
+                      danger: true,
+                      onSelect: () => setConfirmDeleteTeamId(target.id),
+                    },
+                  ]
+                : []),
             ]}
           />
         );
@@ -1184,7 +1621,6 @@ function SidebarSessionsSection({
   onSelectSession,
   onNewSession,
   onRenameSession,
-  onBranchSession,
   onDuplicateSession,
   onCancelSession,
   onDeleteSession,
@@ -1201,7 +1637,6 @@ function SidebarSessionsSection({
   onSelectSession: (sessionId: string) => void;
   onNewSession?: () => void;
   onRenameSession?: (sessionId: string, title: string) => void;
-  onBranchSession?: (sessionId: string) => void;
   onDuplicateSession?: (sessionId: string) => void;
   onCancelSession?: (sessionId: string) => void;
   onDeleteSession?: (sessionId: string) => void;
@@ -1382,7 +1817,6 @@ function SidebarSessionsSection({
               onContextMenu={(e) => {
                 if (
                   !onRenameSession &&
-                  !onBranchSession &&
                   !onDuplicateSession &&
                   !onDeleteSession &&
                   !onCancelSession &&
@@ -1561,15 +1995,6 @@ function SidebarSessionsSection({
                             setRenamingSessionId(target.sessionId);
                             setRenameDraft(target.role?.trim() || target.harnessId);
                           },
-                        },
-                      ]
-                    : []),
-                  ...(onBranchSession
-                    ? [
-                        {
-                          id: "branch",
-                          label: msg.sessions.branchBtn,
-                          onSelect: () => onBranchSession(target.sessionId),
                         },
                       ]
                     : []),

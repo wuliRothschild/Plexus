@@ -760,7 +760,14 @@ export function WorkflowRunDigest({
 
                       const renderPill = (pill: (typeof st.pills)[number]) => {
                         const pillName = pill.runtimeName ?? pill.lane.name ?? pill.lane.id;
-                        const sid = pill.instance?.sessionId;
+                        const actorRec = pill.instance
+                          ? run.actors.find(
+                              (a) =>
+                                a.siteId === pill.instance!.siteId &&
+                                a.ordinal === pill.instance!.ordinal,
+                            )
+                          : undefined;
+                        const sid = pill.instance?.sessionId ?? actorRec?.sessionId;
                         const workspacePhaseId = pill.workspace?.phaseId;
                         const onOpen =
                           sid && onOpenSession
@@ -822,6 +829,16 @@ export function WorkflowRunDigest({
               </div>
             </div>
           </div>
+        </div>
+      ) : null}
+
+      {model.truncated ? (
+        <div
+          className="wf-truncated-banner"
+          style={{ marginTop: 8 }}
+          data-testid="workflow-digest-truncated-banner"
+        >
+          <span>{msg.truncatedGraphNotice}</span>
         </div>
       ) : null}
 

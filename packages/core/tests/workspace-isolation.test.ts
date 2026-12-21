@@ -39,7 +39,7 @@ afterEach(async () => {
     await daemons.pop()!.stop();
   }
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -97,7 +97,7 @@ describe("WorkspaceManager (inherit, share worktree, branch clone)", () => {
     expect(inheritWs.worktreePath).toBe(repoDir);
     await manager.cleanup(inheritWs.workspaceId);
     expect(existsSync(repoDir)).toBe(true);
-  });
+  }, 15_000);
 
   it("aborts cleanly and throws MergeConflictError when concurrent worktrees conflict", async () => {
     const { repoDir, daemon, manager } = createTempRepo();
@@ -118,5 +118,5 @@ describe("WorkspaceManager (inherit, share worktree, branch clone)", () => {
     expect(readFileSync(join(repoDir, "app.ts"), "utf8")).toContain("'A'");
     expect(git(repoDir, "status", "--porcelain")).toBe("");
     await manager.cleanup(wsB.workspaceId);
-  });
+  }, 15_000);
 });

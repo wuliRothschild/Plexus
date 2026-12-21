@@ -249,10 +249,11 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
     expect(draggedRight.rightPaneWidth).toBe(1120);
     expect(draggedRight.sidebarWidth).toBeLessThan(256);
 
-    // Topbar restores exact v0.1.0 recessed green "已连接" pill (no invented plexus-connection-pill wrapper)
+    // Topbar restores original pre-v0.1.0 recessed dark groove + emerald (#34d399) "已连接" pill
     expect(appSessionsHtml).toContain('data-testid="topbar-connection-pill"');
-    expect(appSessionsHtml).toContain('class="plexus-telemetry-pill"');
-    expect(appSessionsHtml).not.toContain("plexus-connection-pill");
+    expect(appSessionsHtml).toContain('class="plexus-telemetry-pill plexus-connection-pill"');
+    // Topbar does NOT duplicate a generic "1 运行中" badge alongside "N 运行中会话"
+    expect(appSessionsHtml).not.toContain('class="plexus-badge">1 运行中</span>');
 
     const connectedActiveHtml = renderToString(
       React.createElement(TopbarConnectionPill, {
@@ -263,11 +264,10 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
       }),
     );
     expect(connectedActiveHtml).toContain(
-      'class="plexus-telemetry-pill" data-connected="true" data-working="true"',
+      'class="plexus-telemetry-pill plexus-connection-pill" data-connected="true" data-working="true"',
     );
-    expect(connectedActiveHtml).not.toContain("plexus-connection-pill");
     expect(connectedActiveHtml).toContain(
-      'class="plexus-status-dot" data-running="true" style="background-color:var(--plexus-green)"',
+      'class="plexus-status-dot" data-connected="true" data-running="true"',
     );
     expect(connectedActiveHtml).toContain("plexus-shimmer-text");
     expect(connectedActiveHtml).toContain("已连接");
@@ -281,10 +281,10 @@ describe("v0.1.1 Workbench IA Scheme A & context-aware sidebar", () => {
       }),
     );
     expect(connectedIdleHtml).toContain(
-      'class="plexus-telemetry-pill" data-connected="true" data-working="false"',
+      'class="plexus-telemetry-pill plexus-connection-pill" data-connected="true" data-working="false"',
     );
     expect(connectedIdleHtml).toContain(
-      'class="plexus-status-dot" data-running="false" style="background-color:var(--plexus-green)"',
+      'class="plexus-status-dot" data-connected="true" data-running="false"',
     );
     expect(connectedIdleHtml).not.toContain("plexus-shimmer-text");
 

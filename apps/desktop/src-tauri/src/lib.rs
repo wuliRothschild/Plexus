@@ -4,7 +4,7 @@ use daemon::{read_healthy_daemon, resolve_plexus_home, DaemonConnectionInfo, Man
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 struct ShutdownState {
     quitting: AtomicBool,
@@ -19,6 +19,179 @@ impl ShutdownState {
         }
     }
 }
+
+struct WindowFrameState {
+    last_maximized: AtomicBool,
+}
+
+impl WindowFrameState {
+    fn new() -> Self {
+        Self {
+            last_maximized: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RectBounds {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
+fn compute_rect_bounds(left: i32, top: i32, right: i32, bottom: i32) -> Option<RectBounds> {
+    let width = right - left;
+    let height = bottom - top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(RectBounds {
+        left,
+        top,
+        width,
+        height,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_frameless_bounds(window: &tauri::WebviewWindow, expect_maximized: bool) {
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const SW_MAXIMIZE: i32 = 3;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_ALLCHILDREN: u32 = 0x0080;
+    const RDW_UPDATENOW: u32 = 0x0100;
+    const RDW_FRAME: u32 = 0x0400;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsZoomed(hwnd: *mut std::ffi::c_void) -> i32;
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd_show: i32) -> i32;
+        fn MonitorFromWindow(hwnd: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+        fn GetMonitorInfoW(hmonitor: *mut std::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut std::ffi::c_void,
+            hwnd_insert_after: *mut std::ffi::c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn RedrawWindow(
+            hwnd: *mut std::ffi::c_void,
+            lprc_update: *const Rect,
+            hrgn_update: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> i32;
+    }
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = raw_hwnd.0 as *mut std::ffi::c_void;
+    if hwnd.is_null() {
+        return;
+    }
+
+    unsafe {
+        if expect_maximized {
+            if IsZoomed(hwnd) == 0 {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rc_work: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dw_flags: 0,
+            };
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                if let Some(bounds) = compute_rect_bounds(
+                    mi.rc_work.left,
+                    mi.rc_work.top,
+                    mi.rc_work.right,
+                    mi.rc_work.bottom,
+                ) {
+                    // Explicitly snap the outer frameless HWND frame to the monitor's work area
+                    // with SWP_FRAMECHANGED so DWM and WebView2 bounds stay strictly synchronized
+                    // (eliminates Windows 11 frameless maximize clipping).
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        bounds.left,
+                        bounds.top,
+                        bounds.width,
+                        bounds.height,
+                        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        } else {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME | RDW_ALLCHILDREN,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sync_windows_frameless_bounds(_window: &tauri::WebviewWindow, _expect_maximized: bool) {}
 
 fn restore_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -48,13 +221,23 @@ fn window_minimize(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn window_toggle_maximize(window: tauri::WebviewWindow) -> Result<bool, String> {
-    if window.is_maximized().map_err(|e| e.to_string())? {
+    let next_maximized = if window.is_maximized().map_err(|e| e.to_string())? {
         window.unmaximize().map_err(|e| e.to_string())?;
-        Ok(false)
+        false
     } else {
         window.maximize().map_err(|e| e.to_string())?;
-        Ok(true)
-    }
+        true
+    };
+    window
+        .state::<WindowFrameState>()
+        .last_maximized
+        .store(next_maximized, Ordering::SeqCst);
+    let _ = window.emit("plexus:window-maximized", next_maximized);
+    let win_for_sync = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        sync_windows_frameless_bounds(&win_for_sync, next_maximized);
+    });
+    Ok(next_maximized)
 }
 
 #[tauri::command]
@@ -175,6 +358,7 @@ pub fn run() {
     let app = builder
         .manage(ManagedDaemon::new())
         .manage(ShutdownState::new())
+        .manage(WindowFrameState::new())
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_zoom(1.0);
@@ -231,8 +415,8 @@ pub fn run() {
             let _tray = tray_builder.build(app)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let quitting = window
                     .state::<ShutdownState>()
                     .quitting
@@ -242,6 +426,24 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
+            tauri::WindowEvent::Resized(_) => {
+                if let Ok(maximized) = window.is_maximized() {
+                    let prev = window
+                        .state::<WindowFrameState>()
+                        .last_maximized
+                        .swap(maximized, Ordering::SeqCst);
+                    if prev != maximized {
+                        let _ = window.emit("plexus:window-maximized", maximized);
+                        if let Some(webview_win) = window.app_handle().get_webview_window(window.label()) {
+                            let win_for_sync = webview_win.clone();
+                            let _ = webview_win.run_on_main_thread(move || {
+                                sync_windows_frameless_bounds(&win_for_sync, maximized);
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             ensure_daemon,
@@ -281,7 +483,31 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_external_uri;
+    use super::{compute_rect_bounds, validate_external_uri, RectBounds};
+
+    #[test]
+    fn computes_valid_monitor_work_area_bounds() {
+        assert_eq!(
+            compute_rect_bounds(0, 0, 2560, 1392),
+            Some(RectBounds {
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1392
+            })
+        );
+        assert_eq!(
+            compute_rect_bounds(-1920, 0, 0, 1040),
+            Some(RectBounds {
+                left: -1920,
+                top: 0,
+                width: 1920,
+                height: 1040
+            })
+        );
+        assert_eq!(compute_rect_bounds(100, 100, 100, 200), None);
+        assert_eq!(compute_rect_bounds(0, 500, 100, 400), None);
+    }
 
     #[test]
     fn allows_verified_desktop_uri_schemes() {

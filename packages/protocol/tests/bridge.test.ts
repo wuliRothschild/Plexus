@@ -15,8 +15,8 @@ import {
 } from "../src/index.js";
 
 describe("@plexus/protocol bridge contract & canonical version", () => {
-  it("exports canonical PLEXUS_VERSION 0.1.4", () => {
-    expect(PLEXUS_VERSION).toBe("0.1.4");
+  it("exports canonical PLEXUS_VERSION 0.1.5", () => {
+    expect(PLEXUS_VERSION).toBe("0.1.5");
   });
 
   it("enforces monotonic permission tier delegation and clean permission mapping", () => {

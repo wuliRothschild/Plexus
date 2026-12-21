@@ -5,7 +5,6 @@ import {
   Cpu,
   ExternalLink,
   Folder,
-  GitBranch,
   GripVertical,
   Pencil,
   Plus,
@@ -47,7 +46,10 @@ export interface SessionInspectorViewProps {
   onSelectSession?: (sessionId: string) => void;
   onCreateSession?: () => void;
   onRenameSession?: (sessionId: string, title: string) => Promise<void> | void;
-  onBranchSession?: (sessionId: string, opts?: { upToTurnIndex?: number }) => Promise<void> | void;
+  onBranchSession?: (
+    sessionId: string,
+    opts?: { upToTurnIndex?: number; upToSeq?: number },
+  ) => Promise<void> | void;
   onDuplicateSession?: (sessionId: string) => Promise<void> | void;
   onOpenNativeSession?: (nativeSessionId: string, harnessId: string) => void;
   onOpenSessionNative?: (session: SessionRecord) => Promise<void> | void;
@@ -132,7 +134,7 @@ export function SessionInspectorView({
   const [railMenu, setRailMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
-  const [busyOp, setBusyOp] = useState<"branch" | "duplicate" | null>(null);
+  const [busyOp, setBusyOp] = useState<"duplicate" | null>(null);
 
   useEffect(() => {
     setConfirmDeleteId(null);
@@ -267,7 +269,6 @@ export function SessionInspectorView({
                         !onDeleteSession &&
                         !onCancelSession &&
                         !onRenameSession &&
-                        !onBranchSession &&
                         !onDuplicateSession
                       ) {
                         return;
@@ -468,24 +469,6 @@ export function SessionInspectorView({
                 </div>
 
                 <div className="plexus-row-gap" style={{ gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                  {onBranchSession ? (
-                    <button
-                      type="button"
-                      className="plexus-btn-xs"
-                      data-testid="session-branch-btn"
-                      disabled={busyOp !== null}
-                      title={msg.branchBtn}
-                      onClick={() => {
-                        setBusyOp("branch");
-                        void Promise.resolve(onBranchSession(selected.sessionId)).finally(() =>
-                          setBusyOp(null),
-                        );
-                      }}
-                    >
-                      <GitBranch size={11} />
-                      <span>{msg.branchBtn}</span>
-                    </button>
-                  ) : null}
                   {onDuplicateSession ? (
                     <button
                       type="button"
@@ -583,9 +566,9 @@ export function SessionInspectorView({
                 entries={sessionTranscript}
                 fallbackStreamText={fallbackStream}
                 isRunning={selected.status === "running"}
-                onBranchFromTurn={
+                onBranchFromSeq={
                   onBranchSession
-                    ? (turnIndex) => onBranchSession(selected.sessionId, { upToTurnIndex: turnIndex })
+                    ? (seq) => onBranchSession(selected.sessionId, { upToSeq: seq })
                     : undefined
                 }
               />
@@ -656,15 +639,6 @@ export function SessionInspectorView({
                             setTitleDraft(target.role?.trim() || target.sessionId);
                             setEditingTitle(true);
                           },
-                        },
-                      ]
-                    : []),
-                  ...(onBranchSession
-                    ? [
-                        {
-                          id: "branch",
-                          label: msg.branchBtn,
-                          onSelect: () => void onBranchSession(target.sessionId),
                         },
                       ]
                     : []),

@@ -73,6 +73,9 @@ const PROVIDER_ERROR_BANNER_PATTERNS: readonly RegExp[] = [
   /\b(?:censorship_blocked|content_policy_violation|content_filter|the\s+content\s+you\s+provided(?:\s+or\s+machine\s+outputted)?\s+is\s+blocked|prohibited_content|recitation_blocked)\b/i,
   // Short banner-prefixed auth / upstream unavailability / overload errors
   /^(?:⚠|⚠️|❌|⛔|error[:\s]|http\s+[45]\d\d[:\s])\s*(?:unauthorized|forbidden|authentication\s+(?:failed|required)|invalid\s+api\s+key|service\s+unavailable|bad\s+gateway|gateway\s+timeout|overloaded|model\s+is\s+currently\s+overloaded)\b/i,
+  // Antigravity / ACP transient executor initialization failure banners (e.g. loadCodeAssist: EOF -> "failed to construct executor: plan model not specified")
+  /\bfailed\s+to\s+construct\s+executor\b[\s\S]{0,200}\b(?:plan\s+model\s+not\s+specified|specify\s+a\s+valid\s+model|loadcodeassist|eof)\b/i,
+  /\bloadcodeassist\b[\s\S]{0,160}\b(?:eof|connection\s+reset|timed?\s*out|unavailable)\b/i,
 ];
 
 const SHORT_AUTH_OR_BILLING_BANNER_RE =
@@ -212,6 +215,9 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("transport closed") ||
     lower.includes("broken pipe") ||
     lower.includes("unexpected eof") ||
+    lower.includes("failed to construct executor") ||
+    lower.includes("plan model not specified") ||
+    lower.includes("loadcodeassist") ||
     lower.includes("exited (code=") ||
     lower.includes("process exited") ||
     lower.includes("child exited") ||

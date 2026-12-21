@@ -173,7 +173,15 @@ export interface PlexusApiClient {
   rejectPendingWorkflow(approvalId: string, reason?: string): Promise<{ ok?: boolean }>;
   stopWorkflow(runId: string): Promise<{ stopped?: boolean }>;
   resumeWorkflow(runId: string): Promise<{ ok?: boolean; runId?: string; resumed?: boolean }>;
-  updateWorkflowSettings(runId: string, next: WorkflowRunSettingsUpdate): Promise<{ ok?: boolean }>;
+  updateWorkflowSettings(
+    runId: string,
+    next: WorkflowRunSettingsUpdate,
+  ): Promise<{
+    ok?: boolean;
+    maxConcurrency?: number;
+    subagentModel?: string | null;
+    projection?: WorkflowRunState;
+  }>;
   deleteWorkflow(runId: string): Promise<{ ok?: boolean }>;
   amendWorkflow(runId: string, scriptText: string): Promise<{ ok?: boolean; runId?: string }>;
   fillWorkflowHole(runId: string, siteId: string, body: string): Promise<{ ok?: boolean }>;
@@ -260,6 +268,8 @@ export interface PlexusApiClient {
   listKanbanBoards(): Promise<{ boards: KanbanBoard[] }>;
   getKanbanCards(boardId: string): Promise<{ cards: KanbanCard[] }>;
   createKanbanBoard(name: string): Promise<{ board: KanbanBoard }>;
+  renameKanbanBoard(boardId: string, name: string): Promise<{ ok: boolean; board: KanbanBoard }>;
+  deleteKanbanBoard(boardId: string): Promise<{ ok: boolean; deleted: boolean; boardId: string }>;
   createKanbanCard(
     boardId: string,
     input: {
@@ -273,6 +283,8 @@ export interface PlexusApiClient {
   moveKanbanCard(cardId: string, column: KanbanColumn): Promise<{ ok?: boolean }>;
   claimKanbanCard(cardId: string): Promise<{ ok?: boolean }>;
   createTeamRun(goal: string): Promise<{ run: TeamRun }>;
+  renameTeamRun(runId: string, title: string): Promise<{ ok: boolean; run: TeamRun }>;
+  deleteTeamRun(runId: string): Promise<{ ok: boolean; deleted: boolean; teamRunId: string }>;
   advanceTeamRun(runId: string, nextStage?: TeamworkStage): Promise<{ run: TeamRun }>;
   loopBackTeamRun(runId: string, targetStage: TeamworkStage): Promise<{ run: TeamRun }>;
   discoverNativeSessions(opts?: {
@@ -287,7 +299,9 @@ export interface PlexusApiClient {
   ): Promise<{ group: GroupRoom; messages: GroupMessage[] }>;
   createGroup(input: CreateGroupRequest): Promise<{ group: GroupRoom }>;
   renameGroup(groupId: string, name: string): Promise<{ group: GroupRoom }>;
-  deleteGroup(groupId: string): Promise<{ ok: boolean; deleted: boolean; groupId: string }>;
+  deleteGroup(
+    groupId: string,
+  ): Promise<{ ok: boolean; deleted: boolean; groupId: string; deletedBoardId?: string }>;
   addGroupMember(
     groupId: string,
     input: AddGroupMemberInput,
@@ -350,6 +364,7 @@ export interface PlexusApiClient {
     opts?: { sessionId?: string },
   ): Promise<OpenNativeSessionResponse>;
   hydrateSnapshot(): Promise<{
+    latestSequence: number;
     workflows: BatchedWorkflowsResponse;
     approvals: { approvals: Array<Record<string, unknown>> };
     hub: { workflows: SavedWorkflowHubItem[] };
@@ -501,7 +516,7 @@ export function createPlexusClient(
       );
     },
     updateWorkflowSettings(runId, next) {
-      return request<{ ok?: boolean }>(`/api/workflows/${encodeURIComponent(runId)}/settings`, {
+      return request(`/api/workflows/${encodeURIComponent(runId)}/settings`, {
         method: "PATCH",
         body: JSON.stringify(next),
       });
@@ -681,6 +696,17 @@ export function createPlexusClient(
         body: JSON.stringify({ name }),
       });
     },
+    renameKanbanBoard(boardId, name) {
+      return request(`/api/kanban/boards/${encodeURIComponent(boardId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name }),
+      });
+    },
+    deleteKanbanBoard(boardId) {
+      return request(`/api/kanban/boards/${encodeURIComponent(boardId)}`, {
+        method: "DELETE",
+      });
+    },
     createKanbanCard(boardId, input) {
       return request(`/api/kanban/boards/${encodeURIComponent(boardId)}/cards`, {
         method: "POST",
@@ -703,6 +729,17 @@ export function createPlexusClient(
       return request("/api/teamwork/runs", {
         method: "POST",
         body: JSON.stringify({ goal }),
+      });
+    },
+    renameTeamRun(runId, title) {
+      return request(`/api/teamwork/runs/${encodeURIComponent(runId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title }),
+      });
+    },
+    deleteTeamRun(runId) {
+      return request(`/api/teamwork/runs/${encodeURIComponent(runId)}`, {
+        method: "DELETE",
       });
     },
     advanceTeamRun(runId) {
@@ -990,11 +1027,16 @@ export function createPlexusClient(
     },
     async hydrateSnapshot() {
       // Probe health first so an unreachable or restarted daemon throws cleanly instead of
-      // overwriting active UI state with empty fallback arrays.
-      const health = await request<{ ok?: boolean }>("/api/health");
+      // overwriting active UI state with empty fallback arrays, and capture the bus watermark
+      // before reading snapshots so live stream subscription starts gaplessly without replay.
+      const health = await request<{ ok?: boolean; latestSequence?: number }>("/api/health");
       if (health && health.ok === false) {
         throw new Error("Plexus daemon reported unhealthy status");
       }
+      const latestSequence =
+        typeof health?.latestSequence === "number" && Number.isFinite(health.latestSequence)
+          ? Math.max(0, Math.floor(health.latestSequence))
+          : 0;
       const [
         workflows,
         approvals,
@@ -1069,6 +1111,7 @@ export function createPlexusClient(
         safeJson<{ skills: SkillCatalogItem[] }>("/api/skills", { skills: [] }),
       ]);
       return {
+        latestSequence,
         workflows,
         approvals,
         hub,

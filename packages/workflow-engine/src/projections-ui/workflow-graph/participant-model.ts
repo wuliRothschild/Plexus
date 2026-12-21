@@ -274,20 +274,35 @@ export function liveParticipantView(
   const replacements = new Map<string, string[]>();
   const participantStatuses: Record<string, StepRunStatus> = {};
   const instances: Record<string, ParticipantInstance> = {};
+  const claimedActorsByPhase = new Map<string, Set<string>>();
+  const workspacePhases = new Set<string>();
+  const markClaimed = (phaseId: string, lane: string, ordinal: number) => {
+    let set = claimedActorsByPhase.get(phaseId);
+    if (set === undefined) {
+      set = new Set();
+      claimedActorsByPhase.set(phaseId, set);
+    }
+    set.add(actorKey(lane, ordinal));
+  };
   let changed = false;
   for (const participant of graph.participants) {
+    if (participant.lane === "workspace") workspacePhases.add(participant.phase);
     const sites = sitesOf(participant);
     const actors = instancesOfCard(participant, sites);
     if (participant.member !== undefined) {
       const actor = actors[participant.member.index];
       participantStatuses[participant.id] =
         actor === undefined ? "pending" : statusFor(participant, actor.ordinal, sites);
-      if (actor !== undefined) instances[participant.id] = boundInstance(participant.id, actor);
+      if (actor !== undefined) {
+        instances[participant.id] = boundInstance(participant.id, actor);
+        markClaimed(participant.phase, participant.lane, actor.ordinal);
+      }
       participants.push(participant);
       continue;
     }
     if (participant.many !== true && actors.length === 1) {
       instances[participant.id] = boundInstance(participant.id, actors[0]!);
+      markClaimed(participant.phase, participant.lane, actors[0]!.ordinal);
       participants.push(participant);
       continue;
     }
@@ -308,6 +323,7 @@ export function liveParticipantView(
           participant: participant.id,
           ...(actor.name === undefined ? {} : { name: actor.name }),
         };
+        markClaimed(participant.phase, participant.lane, actor.ordinal);
         ids.push(id);
       }
       replacements.set(participant.id, ids);
@@ -315,6 +331,121 @@ export function liveParticipantView(
     }
     participants.push(participant);
   }
+
+  // Runtime fallback synthesis: if the static display graph was truncated (or dynamically
+  // expanded via fill_hole past static caps), synthesize participant pills directly from
+  // run.actors & run.nodes bound by phaseName so no active or settled phase ever renders blank.
+  const knownStaticSiteIds = new Set(siteOf.values());
+  const existingLaneIds = new Set(graph.lanes.map((lane) => lane.id));
+  const extraLanes: WorkflowCausalityGraphData["lanes"][number][] = [];
+  const phases = graph.phases ?? [];
+  const staticParticipantCountByPhase = new Map<string, number>();
+  for (const p of graph.participants) {
+    if (p.lane === MAIN_LANE_ID) continue;
+    staticParticipantCountByPhase.set(
+      p.phase,
+      (staticParticipantCountByPhase.get(p.phase) ?? 0) + 1,
+    );
+  }
+
+  if (phases.length > 0 && (graph.truncated === true || run.actors.length > 0)) {
+    for (const actor of run.actors) {
+      const aKey = actorKey(actor.siteId, actor.ordinal);
+      const actorNodes = index.nodesByActor.get(aKey) ?? [];
+      const phaseNodesMap = new Map<string, WorkflowRunState["nodes"][number][]>();
+      for (const node of actorNodes) {
+        const untrackedSite = !knownStaticSiteIds.has(node.siteId);
+        if (!untrackedSite && !graph.truncated) continue;
+        if (node.phaseName === undefined) continue;
+        for (const phase of phases) {
+          if (!binder.has(phase.id, node.phaseName)) continue;
+          if (claimedActorsByPhase.get(phase.id)?.has(aKey)) continue;
+          const bucket = phaseNodesMap.get(phase.id);
+          if (bucket === undefined) phaseNodesMap.set(phase.id, [node]);
+          else bucket.push(node);
+        }
+      }
+      if (phaseNodesMap.size === 0 && actor.phaseName !== undefined) {
+        const untrackedLane = !existingLaneIds.has(actor.siteId);
+        for (const phase of phases) {
+          if (!binder.has(phase.id, actor.phaseName)) continue;
+          if (claimedActorsByPhase.get(phase.id)?.has(aKey)) continue;
+          const stationEmpty = (staticParticipantCountByPhase.get(phase.id) ?? 0) === 0;
+          if (!untrackedLane && !(graph.truncated === true && stationEmpty)) continue;
+          phaseNodesMap.set(phase.id, []);
+        }
+      }
+
+      for (const [phaseId, matchedNodes] of phaseNodesMap.entries()) {
+        if (claimedActorsByPhase.get(phaseId)?.has(aKey)) continue;
+        changed = true;
+        if (!existingLaneIds.has(actor.siteId)) {
+          existingLaneIds.add(actor.siteId);
+          extraLanes.push({
+            id: actor.siteId,
+            ...(actor.name === undefined ? {} : { name: actor.name }),
+          });
+        }
+        const stepIds = Array.from(
+          new Set(
+            matchedNodes.length > 0
+              ? matchedNodes.map((n) => n.siteId)
+              : [`${actor.siteId}@${actor.ordinal}`],
+          ),
+        );
+        const cardId = `${phaseId}:rt:${actor.siteId}@${actor.ordinal}`;
+        participants.push({
+          id: cardId,
+          phase: phaseId,
+          lane: actor.siteId,
+          steps: stepIds,
+        });
+        const folded = aggregateRunStatuses(matchedNodes.map((n) => statusOfRunNode(n)));
+        participantStatuses[cardId] =
+          folded ??
+          (actor.status === "running"
+            ? "running"
+            : actor.status === "completed"
+              ? "done"
+              : "pending");
+        instances[cardId] = boundInstance(cardId, actor);
+        markClaimed(phaseId, actor.siteId, actor.ordinal);
+      }
+    }
+
+    // Synthesize workspace pills for truncated phases with world-read/world-run nodes.
+    const wsNodesByPhase = new Map<string, WorkflowRunState["nodes"][number][]>();
+    for (const node of run.nodes) {
+      if (node.kind !== "world-read" && node.kind !== "world-run") continue;
+      if (knownStaticSiteIds.has(node.siteId) && !graph.truncated) continue;
+      if (node.phaseName === undefined) continue;
+      for (const phase of phases) {
+        if (workspacePhases.has(phase.id)) continue;
+        if (!binder.has(phase.id, node.phaseName)) continue;
+        const bucket = wsNodesByPhase.get(phase.id);
+        if (bucket === undefined) wsNodesByPhase.set(phase.id, [node]);
+        else bucket.push(node);
+      }
+    }
+    for (const [phaseId, wsNodes] of wsNodesByPhase.entries()) {
+      changed = true;
+      workspacePhases.add(phaseId);
+      if (!existingLaneIds.has("workspace")) {
+        existingLaneIds.add("workspace");
+        extraLanes.push({ id: "workspace" });
+      }
+      const cardId = `${phaseId}:rt:workspace`;
+      participants.push({
+        id: cardId,
+        phase: phaseId,
+        lane: "workspace",
+        steps: Array.from(new Set(wsNodes.map((n) => n.siteId))),
+      });
+      participantStatuses[cardId] =
+        aggregateRunStatuses(wsNodes.map((n) => statusOfRunNode(n))) ?? "pending";
+    }
+  }
+
   if (!changed) return { graph, instances, participantStatuses };
 
   const handoffs: WorkflowHandoffData[] = [];
@@ -323,7 +454,8 @@ export function liveParticipantView(
     const tos = replacements.get(edge.to) ?? [edge.to];
     for (const from of froms) for (const to of tos) handoffs.push({ ...edge, from, to });
   }
-  return { graph: { ...graph, handoffs, participants }, instances, participantStatuses };
+  const nextLanes = extraLanes.length > 0 ? [...graph.lanes, ...extraLanes] : graph.lanes;
+  return { graph: { ...graph, lanes: nextLanes, handoffs, participants }, instances, participantStatuses };
 }
 
 /**

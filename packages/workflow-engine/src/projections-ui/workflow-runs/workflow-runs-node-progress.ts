@@ -48,18 +48,28 @@ export function carryNodeProgress(
   previousNode: WorkflowRunNode | undefined,
 ): Partial<NodeProgressFields> {
   const requeued = eventType === "node-queued";
-  const born = requeued || (eventType === "node-settled" && payload.cached === true);
-  const carried = born ? undefined : previousNode;
+  const cachedSettled = eventType === "node-settled" && payload.cached === true;
+  const carried = requeued ? undefined : previousNode;
   const head = boundedText(
     payload.instructionsHead,
     WORKFLOW_RUNS_LIMITS.maxInstructionsHeadLength,
   );
   const instructionsHead = requeued ? head : (head ?? previousNode?.instructionsHead);
+  const statsObj =
+    cachedSettled &&
+    typeof payload.stats === "object" &&
+    payload.stats !== null &&
+    !Array.isArray(payload.stats)
+      ? (payload.stats as Record<string, unknown>)
+      : undefined;
+  const turn = carried?.turn ?? readPositiveInt(statsObj?.turns);
+  const toolCalls = carried?.toolCalls ?? readNonNegativeInt(statsObj?.toolCalls);
+  const lastTool = carried?.lastTool;
   return {
     ...(instructionsHead === undefined ? {} : { instructionsHead }),
-    ...(carried?.turn === undefined ? {} : { turn: carried.turn }),
-    ...(carried?.toolCalls === undefined ? {} : { toolCalls: carried.toolCalls }),
-    ...(carried?.lastTool === undefined ? {} : { lastTool: carried.lastTool }),
+    ...(turn === undefined ? {} : { turn }),
+    ...(toolCalls === undefined ? {} : { toolCalls }),
+    ...(lastTool === undefined ? {} : { lastTool }),
   };
 }
 

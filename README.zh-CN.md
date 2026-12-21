@@ -8,14 +8,14 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![版本](https://img.shields.io/badge/version-v0.1.4-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.4)
+[![版本](https://img.shields.io/badge/version-v0.1.5-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.5)
 [![许可证](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![技术栈](https://img.shields.io/badge/Node%2024%20%2B%20React%2019-Tauri%202-5BC67A?style=flat-square)](https://tauri.app)
 
 </div>
 
 <p align="center">
-  <img src="docs/assets/plexus-demo.gif" alt="Plexus 全流程编排演示" width="100%" />
+  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.5 全流程编排演示" width="100%" />
 </p>
 
 ## 简介
@@ -28,29 +28,29 @@ Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复�
 
 ### 多运行时群聊（`plexus-group`）
 
-群组模式可将多个已有的原生 Agent Harness 会话（Codex、DeepSeek Harness、Antigravity、ZCode、Kimi Code、Claude Code、Hermes Agent、OpenCode）拉入同一协作群聊，支持 `@成员`、`@前缀`、`@全体` / `@all` 与 `@#频道` 实时唤醒、成员原地重命名与移出、滑动窗口防循环护栏（`BotLoopGuard`）以及 1:1 绑定的共享看板。
+群组模式将已有的原生 Agent Harness 会话（覆盖 Codex、DeepSeek Harness、Antigravity、ZCode、Kimi Code、Claude Code、Hermes Agent 和 OpenCode）拉入同一协作群聊，支持 `@成员`、`@前缀`、`@全体` / `@all` 与 `@#频道` 实时唤醒，提供成员原地重命名与移出、滑动窗口防循环护栏（`BotLoopGuard`）以及 1:1 绑定的共享看板。删除群组时会同步级联清理其专属看板与群组镜像会话，同时保证底层原生客户端会话本体不受影响。
 
-所有群成员严格限定为原生会话，Plexus 不对其施加任何权限或能力限制（`nativeUnrestricted: true`）。群组与独立会话完全共用同一套多模态输入器与消息原语：支持 `/skill` 补全与目录选择、`Ctrl+V` 贴图、图片与文本/二进制文件上传（托管暂存于 `<PLEXUS_HOME>/group-attachments/`，随群删除自动级联清理）、点击大图灯箱预览，以及流式折叠思考过程与工具调用卡片。
+所有群成员严格限定为原生会话，Plexus 不对其施加任何权限或能力限制（`nativeUnrestricted: true`）。Codex 成员在每轮回复结束后立即释放空闲 `app-server` 句柄，避免并发唤醒争抢线程写锁。群组与独立会话完全共用同一套多模态输入器与消息原语：支持 `/skill` 补全与目录选择、`Ctrl+V` 贴图、图片与文本/二进制文件上传（托管暂存于 `<PLEXUS_HOME>/group-attachments/`，随群删除自动级联清理）、点击大图灯箱预览，以及流式折叠思考过程与工具调用卡片。
 
 ### 通用子代理桥（`plexus-bridge`）
 
-`BridgeService` 允许任意宿主代理或终端用户无需编写工作流脚本，直接跨任意已配置 Harness 执行单次 `run`、派生、引导、续跑、查看、通讯、审批、合并与取消子代理。任务支持独立 Git worktree 隔离（`worktree` / `share`）与原子补丁合并（`merge` 支持 `dryRun` / `apply` / `discard`）、批量 `wait`（`waitAll` 与 `includeResults`）、层级树结构、单调递减权限分级（`read` < `work` < `full`）、不消耗游标的 `wait` 与精确一次 `inbox` 投递、同级 `tell` 通信、断线/残缺输出自动续跑，以及主代理工作区 `cwd` 自动对齐。
+`BridgeService` 允许任意宿主代理或终端用户无需编写工作流脚本，直接跨已配置 Harness 执行单次 `run`，并对子代理进行派生、引导、续跑、查看、通讯、审批、合并和取消。任务支持独立 Git worktree 隔离（`worktree` / `share`）与原子补丁合并（`merge` 支持 `dryRun`、`apply` 与 `discard`）、批量 `wait`（`waitAll` 与 `includeResults`）、层级任务树、单调递减权限分级（`read` < `work` < `full`）、不消耗游标的 `wait` 与精确一次 `inbox` 投递、同级 `tell` 通信、断线或残缺输出自动续跑，以及主代理工作区 `cwd` 自动对齐。
 
-默认子代理路由（`native` / `plexus_default` / `plexus_only`）完全通过宿主原生生命周期 Hooks（`SessionStart` / `PreToolUse` / DSH Cordis）实现，内置 `PLEXUS_BRIDGE_TASK_ID` 防递归保护，绝不修改用户任何 `AGENTS.md` 或 `CLAUDE.md`。
+默认子代理路由（`native`、`plexus_default`、`plexus_only`）完全通过宿主原生生命周期 Hooks（`SessionStart`、`PreToolUse` 与 DSH Cordis 中间件）实现，内置 `PLEXUS_BRIDGE_TASK_ID` 防递归保护，绝不修改用户任何 `AGENTS.md` 或 `CLAUDE.md`。
 
 ### 动态工作流（`.dwf.ts`）
 
-动态工作流使用带类型检查的 TypeScript 脚本编写，由编译器转为因果有向无环图（DAG）。脚本里用 `phase()` 划分阶段，用 `agent()` 创建子代理并做并行扇出，共享并发上限由 `within()` 约束。结构化输出交给 `ask<T>()` 校验并在格式不符时自动修复；阶段进度通过 `report()` 流式记录，版本化产物由 `artifact.*` 发布（支持 `metrics`、`board`、`table`、`chart`、`markdown` 和 `file`），需要人工或主代理介入时可插入 `hole<T>()` 留白，确认后再原地续跑。
+动态工作流使用带类型检查的 TypeScript 脚本编写，由编译器转为因果有向无环图（DAG）。脚本里用 `phase()` 划分阶段，用 `agent()` 创建子代理并做并行扇出，共享并发上限由 `within()` 资源池约束。结构化输出交给 `ask<T>()` 校验并在格式不符时自动修复；阶段进度通过 `report()` 流式记录，版本化产物由 `artifact.*` 发布（支持 `metrics`、`board`、`table`、`chart`、`markdown` 和 `file`），需要人工或主代理介入时可插入 `hole<T>()` 留白，确认后再原地续跑。
 
-所有执行事件写入 SQLite，支持确定性重放与原地 `resume` 或 `amend`。上游遇到内容拦截（`content_blocked`）或额度耗尽（`usage_limit`），以及瞬时网络错误和纯文本配额提示时，异常只隔离在出错的单个子代理，同阶段其余健康代理继续推进。无响应轮次重试会原地重发，不会重复堆叠提示词；并发上限与子代理默认模型也能在运行过程中随时调整。
+所有执行事件写入 SQLite，支持确定性重放与原地 `resume` 或 `amend`。上游遇到内容拦截（`content_blocked`）、额度耗尽（`usage_limit`）、瞬时网络或 CLI 启动鉴权失败以及纯文本配额提示时，异常只隔离在出错的单个子代理，同阶段其余健康代理继续推进。无响应轮次重试会原地重发，不会重复堆叠提示词；`maxConcurrency` 并发上限与子代理默认模型也能在运行中或暂停态随时上下调整。大规模多阶段与 `fill_hole` 动态展开工作流支持高达 512 步、256 条车道与 128 个阶段投影，超出静态界限时自动按运行时状态兜底合成节点卡片，并在缓存命中与恢复运行后保留轮次与工具计数，全部子代理药丸均可直接点击进入会话。
 
 ### 看板集群（Kanban Swarm）
 
-看板模式面向多代理并行分工，支持原子级 Worker 租约与验收条件清单，提供三种 Git worktree 隔离模式（`inherit`、`share` 与 `branch`），并结合 `@mention` 代理间消息和基于 Pointer Events 的卡片跨列拖拽排序。
+看板模式面向多代理并行分工，支持原子级 Worker 租约与验收条件清单，提供三种 Git worktree 隔离模式（`inherit`、`share` 与 `branch`），支持看板重命名与删除，并结合 `@mention` 代理间消息和基于 Pointer Events 的卡片跨列拖拽排序。
 
 ### 团队协作流水线（Teamwork）
 
-团队模式支持自定义 N 阶段交付流程（`StageSpec[]`）和自定义领域角色名单，配合显式验证闸口审批（`request_gate_approval`）与 `loop_back` 回退流转，并可按需接入 OpenSpec、Markdown 文档或直接无规范模式。
+团队模式支持自定义 N 阶段交付流程（`StageSpec[]`）和自定义领域角色名单，配合显式验证闸口审批（`request_gate_approval`）、`loop_back` 回退流转与流水线重命名/删除，并可按需接入 OpenSpec、Markdown 文档或直接无规范模式。
 
 ## 运行时与界面设计
 
@@ -68,9 +68,9 @@ Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`�
 
 ### 统一工作台与桌面壳
 
-全部八个视图（工作流、待我处理、看板、群组、团队、会话、模型与运行时、设置）共用一套界面组件与多模态对话原语，包含磨砂顶栏、统一的一级导航计数、右上角标题栏与会话视图双处实时运行中会话计数、统一 `+ 新建` 菜单（工作流 / 会话 / 群组 / 看板 / 团队）、完整会话生命周期操作（新建、重命名、整段与逐轮次分支、复制、删除）、可折叠面板、带右上角条纹三角拖拽角标的展示视口以及靠近浮现的覆盖式滚动条。三栏布局支持 20% 到 80% 手动拖拽调宽，卡片支持右键菜单与原地重命名，提供石板钛灰、深邃曜石与明净浅色三套主题和三档动效（`full`、`subtle`、`reduced`），同时支持通过系统协议直达原生客户端会话窗口。
+全部八个视图（工作流、待我处理、看板、群组、团队、会话、模型与运行时、设置）共用一套界面组件与多模态对话原语。界面包含磨砂顶栏、统一的一级导航计数、右上角内凹翡翠绿连接状态灯与单一运行中会话计数，以及统一的 `+ 新建` 菜单（支持工作流、会话、群组、看板与团队）。全部实体一致支持新建、重命名、删除与拖拽排序；会话里每一条用户消息、思考过程、模型回复与工具调用旁均可一键触发行内二次确认分支会话；视口配备可折叠面板、右上角条纹三角拖拽角标与靠近浮现的覆盖式滚动条。前端启动采用快照优先并从实时事件流尾部接入，结合已删除实体墓碑集避免重启重放历史事件。
 
-Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行；守护进程端口变更或重启时自动探测重连并保持界面状态不丢失；从托盘菜单退出时立即隐藏窗口与托盘图标，并在后台线程幂等清理守护进程，避免界面卡顿。
+三栏布局支持 20% 到 80% 手动拖拽调宽，卡片支持右键菜单与原地重命名，提供石板钛灰、深邃曜石与明净浅色三套主题和三档动效（`full`、`subtle`、`reduced`），同时支持通过系统协议直达原生客户端会话窗口。Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行，在 Windows 无边框最大化时自动将窗口与 WebView 边界对齐显示器工作区；守护进程端口变更或重启时自动探测重连并保持界面状态不丢失；从托盘菜单退出时立即隐藏窗口与托盘图标，并在后台线程幂等清理守护进程，避免界面卡顿。
 
 ## 架构概览
 
@@ -121,7 +121,7 @@ Tauri 2 桌面端通过 `tauri-plugin-single-instance` 保证单实例运行；�
 
 ### 下载预编译程序（Windows x64）
 
-1. 前往 [v0.1.4 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.4) 下载 `Plexus-v0.1.4-windows-x64.exe`。
+1. 前往 [v0.1.5 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.5) 下载 `Plexus-v0.1.5-windows-x64.exe`。
 2. 搭配本地守护进程运行需要本机装有 Node.js 24 或更高版本（如需完整 CLI、MCP 和插件安装，建议按下方步骤从源码构建）。
 3. 打开软件后在「模型与运行时」页面添加自己的模型提供方与 Agent Harness，默认配置为空，不含任何预置密钥或本机路径。
 

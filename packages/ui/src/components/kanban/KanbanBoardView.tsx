@@ -1,5 +1,5 @@
-import React, { useCallback, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, GripVertical, Kanban } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, GripVertical, Kanban, Trash2 } from "lucide-react";
 import {
   KANBAN_COLUMNS,
   type CardLease,
@@ -27,6 +27,8 @@ export interface KanbanBoardViewProps {
   /** Optional native group members available for 1-click card dispatch. */
   dispatchMembers?: Array<{ alias: string; harnessId: string; role?: string }>;
   onSelectBoard?: (boardId: string) => void;
+  onRenameBoard?: (boardId: string, name: string) => void;
+  onDeleteBoard?: (boardId: string) => void;
   onCreateCard?: (input: {
     boardId: string;
     title: string;
@@ -51,6 +53,8 @@ export function KanbanBoardView({
   compact = false,
   dispatchMembers,
   onSelectBoard,
+  onRenameBoard: _onRenameBoard,
+  onDeleteBoard,
   onCreateCard,
   onMoveCard,
   onClaimCard,
@@ -74,6 +78,11 @@ export function KanbanBoardView({
   const [newDesc, setNewDesc] = useState("");
   const [collapsedCols, setCollapsedCols] = useState<Record<string, boolean>>({});
   const [dispatchTargetByCard, setDispatchTargetByCard] = useState<Record<string, string>>({});
+  const [confirmDeleteBoard, setConfirmDeleteBoard] = useState(false);
+
+  useEffect(() => {
+    setConfirmDeleteBoard(false);
+  }, [currentBoard?.id]);
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,18 +131,58 @@ export function KanbanBoardView({
           badge={`${boardCards.length} ${msg.cardsUnit}`}
           actions={
             boards.length > 0 ? (
-              <select
-                aria-label={msg.title}
-                className="plexus-select"
-                value={currentBoard?.id ?? ""}
-                onChange={(e) => onSelectBoard?.(e.target.value)}
-              >
-                {boards.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
+              <div className="plexus-row-gap" style={{ gap: 6 }}>
+                <select
+                  aria-label={msg.title}
+                  className="plexus-select"
+                  value={currentBoard?.id ?? ""}
+                  onChange={(e) => onSelectBoard?.(e.target.value)}
+                >
+                  {boards.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+                {currentBoard && onDeleteBoard ? (
+                  confirmDeleteBoard ? (
+                    <>
+                      <button
+                        type="button"
+                        className="plexus-btn-danger-xs"
+                        data-testid="kanban-confirm-delete-board-btn"
+                        onClick={() => {
+                          setConfirmDeleteBoard(false);
+                          onDeleteBoard(currentBoard.id);
+                        }}
+                      >
+                        <Trash2 size={11} />
+                        <span>{msg.confirmDeleteBoardBtn}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="plexus-btn-xs"
+                        aria-label="Cancel delete board"
+                        onClick={() => setConfirmDeleteBoard(false)}
+                      >
+                        ×
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="plexus-btn-xs"
+                      data-testid="kanban-delete-board-btn"
+                      aria-label={msg.deleteBoardAction}
+                      title={msg.deleteBoardAction}
+                      onClick={() => setConfirmDeleteBoard(true)}
+                    >
+                      <Trash2 size={11} />
+                      <span>{msg.deleteBoardAction}</span>
+                    </button>
+                  )
+                ) : null}
+              </div>
             ) : (
               <span className="plexus-mono-muted">{msg.noBoard}</span>
             )
@@ -262,7 +311,7 @@ export function KanbanBoardView({
                               <select
                                 aria-label={msg.dispatchToMemberLabel}
                                 className="plexus-select"
-                                style={{ height: 22, fontSize: 11, flex: 1, minWidth: 0 }}
+                                style={{ height: 26, padding: "0 6px", lineHeight: "24px", fontSize: 11, flex: 1, minWidth: 0 }}
                                 value={selectedMember}
                                 onChange={(e) =>
                                   setDispatchTargetByCard((prev) => ({

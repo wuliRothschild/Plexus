@@ -315,6 +315,9 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
         this.queuedBeforeImportClose = recovered.queuedBeforeClose;
         this.importClosed = recovered.closed;
       }
+      if (this.caps.maxConcurrency !== existing.caps.maxConcurrency) {
+        this.journal.updateRunCaps(this.runId, this.caps);
+      }
       this.journal.updateRunStatus(this.runId, "running");
     }
     this.record({ type: "run-started", runId: this.runId, caps: this.caps });

@@ -65,9 +65,27 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         recentMessages.push({ role: "user", text: entry.text.trim() });
       } else if (entry.kind === "text" && entry.text.trim()) {
         recentMessages.push({ role: "assistant", text: entry.text.trim() });
-      } else if (entry.kind === "tool_call" && entry.target) {
-        if (/write|edit|patch|create|save|delete|remove/i.test(entry.toolName)) {
+      } else if (entry.kind === "reasoning" && entry.text.trim()) {
+        recentMessages.push({
+          role: "assistant",
+          text: `[Reasoning]\n${entry.text.trim().slice(0, 1200)}`,
+        });
+      } else if (entry.kind === "tool_call") {
+        if (entry.target && /write|edit|patch|create|save|delete|remove/i.test(entry.toolName)) {
           changedFiles.add(entry.target);
+        }
+        const detail = entry.target || entry.title || "";
+        recentMessages.push({
+          role: "assistant",
+          text: detail ? `[Tool Call: ${entry.toolName}] ${detail}` : `[Tool Call: ${entry.toolName}]`,
+        });
+      } else if (entry.kind === "tool_result") {
+        const snippet = (entry.output ?? entry.error ?? "").trim();
+        if (snippet) {
+          recentMessages.push({
+            role: "assistant",
+            text: `[Tool Result: ${entry.toolName ?? "tool"} (${entry.status})]\n${snippet.slice(0, 800)}`,
+          });
         }
       }
     }
@@ -718,9 +736,13 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         const now = Date.now();
         const newSessionId = `sess_branch_${randomUUID().slice(0, 10)}`;
         const sourceTitle = sourceRow.session.role?.trim() || sourceRow.session.harnessId;
-        const turnSuffix =
-          parsed.upToTurnIndex !== undefined ? ` #T${parsed.upToTurnIndex + 1}` : "";
-        const newRole = parsed.title?.trim() || `${sourceTitle} (Branch${turnSuffix})`;
+        const branchSuffix =
+          parsed.upToSeq !== undefined
+            ? ` #${parsed.upToSeq}`
+            : parsed.upToTurnIndex !== undefined
+              ? ` #T${parsed.upToTurnIndex + 1}`
+              : "";
+        const newRole = parsed.title?.trim() || `${sourceTitle} (Branch${branchSuffix})`;
         const copiedEntries = daemon.transcripts.copyTranscript(sourceSessionId, newSessionId, {
           ...(parsed.upToTurnIndex !== undefined ? { upToTurnIndex: parsed.upToTurnIndex } : {}),
           ...(parsed.upToSeq !== undefined ? { upToSeq: parsed.upToSeq } : {}),
@@ -755,6 +777,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             ...(parsed.upToTurnIndex !== undefined
               ? { branchedAtTurnIndex: parsed.upToTurnIndex }
               : {}),
+            ...(parsed.upToSeq !== undefined ? { branchedAtSeq: parsed.upToSeq } : {}),
             ...(pendingHandoffContext ? { pendingHandoffContext } : {}),
           },
         });
@@ -765,14 +788,17 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             kind: "system_notice",
             code: "session_branched",
             message:
-              parsed.upToTurnIndex !== undefined
-                ? `Branched from "${sourceTitle}" at turn ${parsed.upToTurnIndex + 1}`
-                : `Branched from "${sourceTitle}"`,
+              parsed.upToSeq !== undefined
+                ? `Branched from "${sourceTitle}" at entry #${parsed.upToSeq}`
+                : parsed.upToTurnIndex !== undefined
+                  ? `Branched from "${sourceTitle}" at turn ${parsed.upToTurnIndex + 1}`
+                  : `Branched from "${sourceTitle}"`,
             metadata: {
               sourceSessionId,
               ...(parsed.upToTurnIndex !== undefined
                 ? { upToTurnIndex: parsed.upToTurnIndex }
                 : {}),
+              ...(parsed.upToSeq !== undefined ? { upToSeq: parsed.upToSeq } : {}),
             },
           },
           { scopeId: `session:${newSessionId}` },

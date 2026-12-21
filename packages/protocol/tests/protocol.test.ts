@@ -242,6 +242,16 @@ describe("@plexus/protocol contracts", () => {
     const unrelated = classifyRuntimeError("Processed 451 tokens in line 451 before bug");
     expect(unrelated.kind).toBe("fatal");
     expect(isPausableProviderErrorKind(unrelated.kind)).toBe(false);
+
+    // Antigravity transient executor initialization / loadCodeAssist EOF banner
+    const agyPlanErr =
+      "⚠ failed to construct executor: plan model not specified; you must specify a valid model";
+    const classifiedAgy = classifyRuntimeError(agyPlanErr);
+    expect(classifiedAgy.kind).toBe("transient");
+    expect(classifiedAgy.retryable).toBe(true);
+    expect(isPausableProviderErrorKind(classifiedAgy.kind)).toBe(true);
+    expect(detectProviderErrorBannerInText(agyPlanErr)?.kind).toBe("transient");
+    expect(detectProviderErrorBannerInText("loadCodeAssist: EOF")?.kind).toBe("transient");
   });
 
   it("parses and formats canonical harness:provider/model$effort references uniformly", () => {

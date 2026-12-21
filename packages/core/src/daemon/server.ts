@@ -838,11 +838,18 @@ export class PlexusDaemon {
     this.db.close();
   }
 
+  private static parseStreamAfterSeq(raw: string | null): number | undefined {
+    if (raw === null) return undefined;
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed || trimmed === "latest") return undefined;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : undefined;
+  }
+
   private handleWsConnection(ws: WebSocket, url: URL): void {
     this.wsClients.add(ws);
-    const afterSeqParam = url.searchParams.get("afterSeq");
     const scope = url.searchParams.get("scope") ?? undefined;
-    const afterSeq = afterSeqParam !== null ? Number(afterSeqParam) : undefined;
+    const afterSeq = PlexusDaemon.parseStreamAfterSeq(url.searchParams.get("afterSeq"));
 
     const unsubscribe = this.bus.subscribe(
       (event) => {
@@ -852,7 +859,7 @@ export class PlexusDaemon {
       },
       {
         scope,
-        afterSeq: afterSeq !== undefined && Number.isFinite(afterSeq) ? afterSeq : undefined,
+        afterSeq,
       },
     );
 
@@ -869,7 +876,7 @@ export class PlexusDaemon {
   private handleSse(req: IncomingMessage, res: ServerResponse, url: URL): void {
     const lastEventId = req.headers["last-event-id"];
     const afterParam = url.searchParams.get("afterSeq") ?? (typeof lastEventId === "string" ? lastEventId : null);
-    const parsedAfter = afterParam !== null ? Number(afterParam) : undefined;
+    const parsedAfter = PlexusDaemon.parseStreamAfterSeq(afterParam);
     const scope = url.searchParams.get("scope") ?? undefined;
 
     res.writeHead(200, {
@@ -886,7 +893,7 @@ export class PlexusDaemon {
       },
       {
         scope,
-        afterSeq: parsedAfter !== undefined && Number.isFinite(parsedAfter) ? parsedAfter : undefined,
+        afterSeq: parsedAfter,
       },
     );
 

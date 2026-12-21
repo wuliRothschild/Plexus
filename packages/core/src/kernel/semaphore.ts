@@ -34,12 +34,16 @@ export class ResourcePoolRegistry implements AsyncDisposable {
   private pump(pool: string): void {
     const bucket = this.pools.get(pool);
     if (!bucket) return;
-    while (bucket.waiters.length > 0) {
-      const next = bucket.waiters[0]!;
-      if (bucket.active >= next.limit) break;
-      bucket.waiters.shift();
-      bucket.active += 1;
-      next.resolve();
+    let i = 0;
+    while (i < bucket.waiters.length) {
+      const next = bucket.waiters[i]!;
+      if (bucket.active < next.limit) {
+        bucket.waiters.splice(i, 1);
+        bucket.active += 1;
+        next.resolve();
+        continue;
+      }
+      i += 1;
     }
     if (bucket.active === 0 && bucket.waiters.length === 0) {
       this.pools.delete(pool);
@@ -77,7 +81,7 @@ export class ResourcePoolRegistry implements AsyncDisposable {
     }
 
     const bucket = this.getOrCreate(pool);
-    if (bucket.active < limit && bucket.waiters.length === 0) {
+    if (bucket.active < limit && !bucket.waiters.some((w) => bucket.active < w.limit)) {
       bucket.active += 1;
       return this.createPermit(pool);
     }

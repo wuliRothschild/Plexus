@@ -120,9 +120,24 @@ function formatTime(ts: number): string {
   }
 }
 
+function localizeGroupSender(
+  fromKind: GroupMessage["fromKind"],
+  fromAlias: string,
+  locale: string,
+): string {
+  if (fromKind === "member") return `@${fromAlias}`;
+  if (locale === "en") {
+    if (fromKind === "user" && (fromAlias === "用户" || fromAlias === "User")) return "You";
+    if (fromKind === "system" && fromAlias === "系统") return "System";
+    if (fromKind === "kanban" && fromAlias === "看板") return "Kanban";
+  }
+  return fromAlias;
+}
+
 function GroupMessageCard({
   item,
   senderMember,
+  locale,
   mentionAllLabel,
   expandLabel,
   collapseLabel,
@@ -132,6 +147,7 @@ function GroupMessageCard({
 }: {
   item: GroupMessage;
   senderMember?: GroupMember;
+  locale: string;
   mentionAllLabel: string;
   expandLabel: string;
   collapseLabel: string;
@@ -152,7 +168,7 @@ function GroupMessageCard({
         <div className="plexus-row-gap" style={{ gap: 6, flexWrap: "wrap" }}>
           <span className="plexus-group-seq">#{item.seq}</span>
           <strong className="plexus-group-sender">
-            {item.fromKind === "member" ? `@${item.fromAlias}` : item.fromAlias}
+            {localizeGroupSender(item.fromKind, item.fromAlias, locale)}
           </strong>
           {senderMember ? (
             <span className="plexus-chip" style={{ fontSize: 10.5 }}>
@@ -683,7 +699,7 @@ export function GroupView({
                 <div key={item.id} className="plexus-group-event-strip" data-kind={item.fromKind}>
                   <span className="plexus-group-seq">#{item.seq}</span>
                   <span className="plexus-badge" style={{ fontSize: 10 }}>
-                    {item.fromAlias}
+                    {localizeGroupSender(item.fromKind, item.fromAlias, locale)}
                   </span>
                   <span className="plexus-group-event-body">{item.body}</span>
                   <span className="plexus-mono-muted" style={{ fontSize: 10.5, marginLeft: "auto" }}>
@@ -703,6 +719,7 @@ export function GroupView({
                 key={item.id}
                 item={item}
                 senderMember={senderMember}
+                locale={locale}
                 mentionAllLabel={msg.mentionAllLabel}
                 expandLabel={sessionMsg.expandPrompt}
                 collapseLabel={sessionMsg.collapsePrompt}

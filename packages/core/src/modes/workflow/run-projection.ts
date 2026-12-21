@@ -52,6 +52,20 @@ export function toProgressEnvelope(
         journal.getActor(runId, actorField.siteId, actorField.ordinal)?.sessionId)
       : undefined;
 
+  if (
+    stored.event.type === "node-settled" &&
+    payload.cached === true &&
+    payload.stats === undefined
+  ) {
+    const inst = payload.instance as { siteId?: string; ordinal?: number } | undefined;
+    if (inst?.siteId && typeof inst.ordinal === "number") {
+      const nodeRow = journal.getNode(runId, inst.siteId, inst.ordinal, { withResult: false });
+      if (nodeRow?.stats) {
+        payload.stats = nodeRow.stats;
+      }
+    }
+  }
+
   return {
     runId,
     ...(toolCallId ? { toolCallId } : {}),
@@ -87,31 +101,86 @@ export function resolveEffectiveSubagentModel(
 }
 
 /**
- * Overlays updated `dwf_actor.resolved_model` values onto projected actor entries
- * so mid-run and offline model/runtime switches reflect immediately in both cold and live views.
+ * Overlays updated `dwf_actor.resolved_model` and persisted `sessionId` values onto projected
+ * actor entries so mid-run, offline switches, and resumed/imported runs stay complete.
  */
 export function overlayActorResolvedModels(
   runState: WorkflowRunState,
-  actors: ReadonlyArray<{ siteId: string; ordinal: number; resolvedModel?: string }>,
+  actors: ReadonlyArray<{ siteId: string; ordinal: number; resolvedModel?: string; sessionId?: string }>,
+  nodes?: ReadonlyArray<{ siteId: string; ordinal: number; stats?: { turns?: number; toolCalls?: number } }>,
 ): WorkflowRunState {
-  if (actors.length === 0 || runState.actors.length === 0) return runState;
-  const resolvedByCoord = new Map<string, string>();
-  for (const a of actors) {
-    if (a.resolvedModel && a.resolvedModel.trim()) {
-      resolvedByCoord.set(`${a.siteId}@${a.ordinal}`, a.resolvedModel.trim());
+  let nextState = runState;
+  if (actors.length > 0 && runState.actors.length > 0) {
+    const resolvedByCoord = new Map<string, { model?: string; sessionId?: string }>();
+    for (const a of actors) {
+      const model = a.resolvedModel?.trim() || undefined;
+      const sessionId = a.sessionId?.trim() || undefined;
+      if (model || sessionId) {
+        resolvedByCoord.set(`${a.siteId}@${a.ordinal}`, { model, sessionId });
+      }
+    }
+    if (resolvedByCoord.size > 0) {
+      let actorsChanged = false;
+      const nextActors = runState.actors.map((actor) => {
+        const patch = resolvedByCoord.get(`${actor.siteId}@${actor.ordinal}`);
+        if (!patch) return actor;
+        const nextModel = patch.model ?? actor.model;
+        const nextSession = actor.sessionId ?? patch.sessionId;
+        if (nextModel !== actor.model || nextSession !== actor.sessionId) {
+          actorsChanged = true;
+          return {
+            siteId: actor.siteId,
+            ordinal: actor.ordinal,
+            ...(actor.name !== undefined ? { name: actor.name } : {}),
+            ...(nextSession !== undefined ? { sessionId: nextSession } : {}),
+            ...(actor.phaseName !== undefined ? { phaseName: actor.phaseName } : {}),
+            ...(nextModel !== undefined ? { model: nextModel } : {}),
+            status: actor.status,
+          };
+        }
+        return actor;
+      });
+      if (actorsChanged) {
+        nextState = { ...nextState, actors: nextActors };
+      }
     }
   }
-  if (resolvedByCoord.size === 0) return runState;
-  let changed = false;
-  const nextActors = runState.actors.map((actor) => {
-    const updatedModel = resolvedByCoord.get(`${actor.siteId}@${actor.ordinal}`);
-    if (updatedModel && actor.model !== updatedModel) {
-      changed = true;
-      return { ...actor, model: updatedModel };
+
+  if (nodes && nodes.length > 0 && nextState.nodes.length > 0) {
+    const statsByCoord = new Map<string, { turns?: number; toolCalls?: number }>();
+    for (const n of nodes) {
+      if (n.stats && (n.stats.turns !== undefined || n.stats.toolCalls !== undefined)) {
+        statsByCoord.set(`${n.siteId}@${n.ordinal}`, n.stats);
+      }
     }
-    return actor;
-  });
-  return changed ? { ...runState, actors: nextActors } : runState;
+    if (statsByCoord.size > 0) {
+      let nodesChanged = false;
+      const nextNodes = nextState.nodes.map((node) => {
+        if (node.turn !== undefined && node.toolCalls !== undefined) return node;
+        const stats = statsByCoord.get(`${node.siteId}@${node.ordinal}`);
+        if (!stats) return node;
+        const nextTurn =
+          node.turn ?? (typeof stats.turns === "number" && stats.turns > 0 ? stats.turns : undefined);
+        const nextTools =
+          node.toolCalls ??
+          (typeof stats.toolCalls === "number" && stats.toolCalls >= 0 ? stats.toolCalls : undefined);
+        if (nextTurn !== node.turn || nextTools !== node.toolCalls) {
+          nodesChanged = true;
+          return {
+            ...node,
+            ...(nextTurn !== undefined ? { turn: nextTurn } : {}),
+            ...(nextTools !== undefined ? { toolCalls: nextTools } : {}),
+          };
+        }
+        return node;
+      });
+      if (nodesChanged) {
+        nextState = { ...nextState, nodes: nextNodes };
+      }
+    }
+  }
+
+  return nextState;
 }
 
 /**
@@ -150,12 +219,14 @@ export function projectColdRunState(
 
   const projected = state.runs.find((r) => r.runId === runId);
   if (!projected) return undefined;
+  const persistedNodes = journal.listNodes(runId, { kinds: ["ask"], withResult: false });
   return overlayActorResolvedModels(
     {
       ...projected,
       ...(subagentModel ? { subagentModel } : {}),
     },
     actors,
+    persistedNodes,
   );
 }
 
@@ -200,8 +271,11 @@ export function seedLiveProjectionFromJournal(
     const reduced = reduceWorkflowRunsState(nextState, env);
     if (reduced) nextState = reduced;
   }
+  const persistedNodes = journal.listNodes(runId, { kinds: ["ask"], withResult: false });
   return {
     ...nextState,
-    runs: nextState.runs.map((r) => (r.runId === runId ? overlayActorResolvedModels(r, actors) : r)),
+    runs: nextState.runs.map((r) =>
+      r.runId === runId ? overlayActorResolvedModels(r, actors, persistedNodes) : r,
+    ),
   };
 }

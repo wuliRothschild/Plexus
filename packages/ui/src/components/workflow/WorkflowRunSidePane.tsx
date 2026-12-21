@@ -954,6 +954,11 @@ export function WorkflowRunSidePane({
 
       {activeTab === "progress" ? (
         <div className="wf-spine-list" data-testid="workflow-run-phases">
+          {model.truncated ? (
+            <div className="wf-truncated-banner" data-testid="workflow-truncated-banner">
+              <span>{msg.truncatedGraphNotice}</span>
+            </div>
+          ) : null}
           {model.stations.map((station, idx) => {
             const collapsed =
               expandOverrides[station.id] !== undefined
@@ -976,12 +981,24 @@ export function WorkflowRunSidePane({
               pill: TimelineStation["pills"][number],
               size: "md" | "row" = "md",
             ) => {
-              const activeNode = run.nodes.find(
-                (n) =>
-                  pill.instance &&
-                  n.actorSiteId === pill.instance.siteId &&
-                  n.actorOrdinal === pill.instance.ordinal,
-              );
+              const actorNodes = pill.instance
+                ? run.nodes.filter(
+                    (n) =>
+                      n.actorSiteId === pill.instance!.siteId &&
+                      n.actorOrdinal === pill.instance!.ordinal,
+                  )
+                : [];
+              const activeNode =
+                actorNodes.find((n) => n.phase !== "settled" && n.phase !== "queued") ??
+                [...actorNodes]
+                  .reverse()
+                  .find(
+                    (n) =>
+                      n.lastTool !== undefined ||
+                      n.turn !== undefined ||
+                      (n.toolCalls ?? 0) > 0,
+                  ) ??
+                actorNodes[actorNodes.length - 1];
               const actorRec = run.actors.find(
                 (a) =>
                   pill.instance &&
@@ -990,27 +1007,49 @@ export function WorkflowRunSidePane({
               );
               const taskCount = pill.stepIds.length || 1;
               const pillName = pill.runtimeName ?? pill.lane.name ?? pill.lane.id;
-              const sid = pill.instance?.sessionId;
+              const sid = pill.instance?.sessionId ?? actorRec?.sessionId;
               const workspacePhaseId = pill.workspace?.phaseId;
               const modelShort = shortModelName(actorRec?.model);
               const unitLabel = pill.laneClass === "workspace" ? msg.readsUnit : msg.tasksUnit;
+              const pillOpenHandler =
+                sid && onOpenSession
+                  ? () => onOpenSession(sid)
+                  : workspacePhaseId !== undefined
+                    ? () => openWorkspaceTab(workspacePhaseId)
+                    : undefined;
+              const hasProgressLine = Boolean(
+                activeNode?.lastTool ||
+                  activeNode?.turn !== undefined ||
+                  (activeNode?.toolCalls ?? 0) > 0,
+              );
+              const progressSummaryText = activeNode?.lastTool
+                ? `${msg.turnToolLabel
+                    .replace("{turn}", String(activeNode.turn ?? 1))
+                    .replace("{tool}", activeNode.lastTool.name)}${
+                    activeNode.lastTool.target ? ` ${activeNode.lastTool.target}` : ""
+                  }`
+                : activeNode && (activeNode.toolCalls ?? 0) > 0
+                  ? msg.turnToolsSummary
+                      .replace("{turn}", String(activeNode.turn ?? 1))
+                      .replace("{tools}", String(activeNode.toolCalls))
+                  : activeNode?.turn !== undefined
+                    ? msg.turnOnlyLabel.replace("{turn}", String(activeNode.turn))
+                    : undefined;
 
               return (
                 <div key={pill.key} className="wf-spine-actor-wrap">
-                  <ZCodeAgentPill
-                    pill={pill}
-                    name={pillName}
-                    size={size}
-                    onOpen={
-                      workspacePhaseId !== undefined
-                        ? () => openWorkspaceTab(workspacePhaseId)
-                        : undefined
-                    }
-                  >
-                    <span className="wf-pill-meta">
-                      {taskCount} {unitLabel}
-                      {modelShort ? ` · ${modelShort}` : ""}
-                    </span>
+                  <div className="wf-spine-actor-row">
+                    <ZCodeAgentPill
+                      pill={pill}
+                      name={pillName}
+                      size={size}
+                      onOpen={pillOpenHandler}
+                    >
+                      <span className="wf-pill-meta">
+                        {taskCount} {unitLabel}
+                        {modelShort ? ` · ${modelShort}` : ""}
+                      </span>
+                    </ZCodeAgentPill>
                     {sid && onOpenSession ? (
                       <button
                         type="button"
@@ -1042,15 +1081,10 @@ export function WorkflowRunSidePane({
                         <Cpu size={10} />
                       </button>
                     ) : null}
-                  </ZCodeAgentPill>
-                  {activeNode?.lastTool ? (
+                  </div>
+                  {hasProgressLine && progressSummaryText ? (
                     <div className="wf-spine-tool-line">
-                      <code className="plexus-last-tool">
-                        {msg.turnToolLabel
-                          .replace("{turn}", String(activeNode.turn ?? 1))
-                          .replace("{tool}", activeNode.lastTool.name)}
-                        {activeNode.lastTool.target ? ` ${activeNode.lastTool.target}` : ""}
-                      </code>
+                      <code className="plexus-last-tool">{progressSummaryText}</code>
                     </div>
                   ) : null}
                 </div>

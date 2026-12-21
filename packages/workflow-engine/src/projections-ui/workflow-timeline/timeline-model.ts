@@ -10,7 +10,7 @@ import {
 import { phaseBinder } from "../workflow-graph/instance-phases.js";
 import type { PhaseNaming } from "../workflow-graph/phase-name.js";
 import { phaseMembers } from "../workflow-graph/phase-model.js";
-import { workflowRunOverlay } from "../workflow-graph/run-status.js";
+import { aggregateRunStatuses, workflowRunOverlay } from "../workflow-graph/run-status.js";
 import {
   laneClassOf,
   type LaneClass,
@@ -195,6 +195,8 @@ export interface WorkflowTimelineModel {
   holeParents?: Readonly<Record<string, string>>;
   /** 末站是尾巴留白：`open` 画 40px 淡出的虚线残段，`filled` 只留 40px 余地。 */
   tailStub?: "open" | "filled";
+  /** 静态图或运行投影是否触及有界上限（UI 据此给出显式提示）。 */
+  truncated?: true;
 }
 
 /**
@@ -228,7 +230,8 @@ function computeWorkflowTimeline(
   const overlay = workflowRunOverlay(run, graph);
   const live = liveParticipantView(graph, run);
   const binder = phaseBinder(graph, run);
-  const laneRefs = laneRefsById(graph.lanes);
+  const laneRefs = laneRefsById(live.graph.lanes);
+  const knownStaticSiteIds = siteIdsOf(graph.steps);
   const sessionByInstance = new Map(
     (run?.actors ?? []).map((actor) => [`${actor.siteId}@${actor.ordinal}`, actor.sessionId]),
   );
@@ -291,6 +294,7 @@ function computeWorkflowTimeline(
       phaseEntryFor(run, phase.name),
       (node) => binder.has(phase.id, node.phaseName),
       unlisted,
+      knownStaticSiteIds,
     );
     const pills: TimelinePill[] = participantsOfPhase(live.graph, phase.id).map((participant) => {
       const instance = live.instances[participant.id];
@@ -346,13 +350,22 @@ function computeWorkflowTimeline(
           : {}),
       };
     });
-    const nodeStatus = collapseStatuses(
+    const staticNodeStatus = collapseStatuses(
       memberSteps.map((step) => step.id),
       overlay.statuses,
     );
+    const statusParts: StepRunStatus[] = [];
+    if (staticNodeStatus !== undefined) statusParts.push(staticNodeStatus);
+    if (observed.runtimeStatus !== undefined) statusParts.push(observed.runtimeStatus);
+    if (statusParts.length === 0 && pills.length > 0 && memberSteps.length === 0) {
+      for (const pill of pills) {
+        if (pill.status !== undefined) statusParts.push(pill.status);
+      }
+    }
+    const nodeStatus = aggregateRunStatuses(statusParts);
     nodeStatuses.push(nodeStatus);
     entered.push(observed.entered);
-    hasMembers.push(memberSteps.length > 0);
+    hasMembers.push(memberSteps.length > 0 || pills.length > 0);
     // 停在留白上的 run：那一站就是当前站（进入它的段行进、镜头对准它），灯的画法由 `hole` 说。
     const hole = holes.byPhase.get(phase.id);
     const waiting = hole?.state === "waiting";
@@ -491,6 +504,7 @@ function computeWorkflowTimeline(
   }));
 
   const tailStub = tailStubOf(stations);
+  const truncated = input.truncated === true || run?.truncated === true;
   return {
     arcs,
     bands,
@@ -501,5 +515,6 @@ function computeWorkflowTimeline(
     runningIndex,
     stations,
     ...(tailStub === undefined ? {} : { tailStub }),
+    ...(truncated ? { truncated: true as const } : {}),
   };
 }

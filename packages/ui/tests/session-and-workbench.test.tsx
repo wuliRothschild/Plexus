@@ -890,11 +890,44 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
         text: "Investigate timeout behavior",
       },
       {
-        id: "t1",
+        id: "r1",
         seq: 2,
         sessionId: "sess-run-1",
         turnIndex: 0,
         timestamp: 1002,
+        kind: "reasoning",
+        text: "Checking gateway stream watchdog config.",
+      },
+      {
+        id: "tc1",
+        seq: 3,
+        sessionId: "sess-run-1",
+        turnIndex: 0,
+        timestamp: 1003,
+        kind: "tool_call",
+        callId: "call-1",
+        toolName: "read_file",
+        target: "src/gateway.ts",
+        status: "running",
+      },
+      {
+        id: "tr1",
+        seq: 4,
+        sessionId: "sess-run-1",
+        turnIndex: 0,
+        timestamp: 1004,
+        kind: "tool_result",
+        callId: "call-1",
+        toolName: "read_file",
+        status: "completed",
+        output: "ok",
+      },
+      {
+        id: "t1",
+        seq: 5,
+        sessionId: "sess-run-1",
+        turnIndex: 0,
+        timestamp: 1005,
         kind: "text",
         text: "Found undici 300s headersTimeout.",
       },
@@ -923,18 +956,32 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
     fireEvent.submit(renameInput.closest("form")!);
     expect(onRenameSession).toHaveBeenCalledWith("sess-run-1", "Gateway Investigator");
 
-    // Whole-session branch & duplicate
-    fireEvent.click(screen.getByTestId("session-branch-btn"));
-    expect(onBranchSession).toHaveBeenCalledWith("sess-run-1");
-    await waitFor(() => expect(screen.getByTestId("session-duplicate-btn")).not.toBeDisabled());
-
+    // Whole-session branch button is removed from header; duplicate remains.
+    expect(screen.queryByTestId("session-branch-btn")).toBeNull();
     fireEvent.click(screen.getByTestId("session-duplicate-btn"));
     expect(onDuplicateSession).toHaveBeenCalledWith("sess-run-1");
-    await waitFor(() => expect(screen.getByTestId("session-branch-btn")).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByTestId("session-duplicate-btn")).not.toBeDisabled());
 
-    // Per-turn branch
-    fireEvent.click(screen.getByTestId("session-branch-turn-0"));
-    expect(onBranchSession).toHaveBeenCalledWith("sess-run-1", { upToTurnIndex: 0 });
+    // Per-entry branch with inline confirmation (user message, reasoning, tool call, model text)
+    fireEvent.click(screen.getByTestId("session-branch-item-1"));
+    expect(onBranchSession).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("session-branch-cancel-1"));
+    expect(screen.queryByTestId("session-branch-confirm-1")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("session-branch-item-2"));
+    fireEvent.click(screen.getByTestId("session-branch-confirm-2"));
+    expect(onBranchSession).toHaveBeenCalledWith("sess-run-1", { upToSeq: 2 });
+    await waitFor(() => expect(screen.queryByTestId("session-branch-confirm-2")).toBeNull());
+
+    fireEvent.click(screen.getByTestId("session-branch-item-4"));
+    fireEvent.click(screen.getByTestId("session-branch-confirm-4"));
+    expect(onBranchSession).toHaveBeenCalledWith("sess-run-1", { upToSeq: 4 });
+    await waitFor(() => expect(screen.queryByTestId("session-branch-confirm-4")).toBeNull());
+
+    fireEvent.click(screen.getByTestId("session-branch-item-5"));
+    fireEvent.click(screen.getByTestId("session-branch-confirm-5"));
+    expect(onBranchSession).toHaveBeenCalledWith("sess-run-1", { upToSeq: 5 });
+    await waitFor(() => expect(screen.queryByTestId("session-branch-confirm-5")).toBeNull());
 
     cleanup();
 

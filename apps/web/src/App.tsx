@@ -284,7 +284,7 @@ export function TopbarConnectionPill({
   const clickable = !connected && Boolean(onReconnect);
   return (
     <span
-      className="plexus-telemetry-pill"
+      className="plexus-telemetry-pill plexus-connection-pill"
       data-connected={connected ? "true" : "false"}
       data-working={working ? "true" : "false"}
       data-testid="topbar-connection-pill"
@@ -305,8 +305,8 @@ export function TopbarConnectionPill({
     >
       <span
         className="plexus-status-dot"
+        data-connected={connected ? "true" : "false"}
         data-running={working || !connected ? "true" : "false"}
-        style={{ backgroundColor: connected ? "var(--plexus-green)" : "var(--plexus-accent)" }}
       />
       <span className={working ? "plexus-shimmer-text" : undefined}>
         {connected ? connectedLabel : connectingLabel}
@@ -328,6 +328,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const activeTab = navHistory.stack[navHistory.index] ?? initialTab;
 
   const navigateTab = useCallback((nextTab: WorkbenchTab) => {
+    setStatusNote(undefined);
     setNavHistory((prev) => {
       if (prev.stack[prev.index] === nextTab) return prev;
       const sliced = prev.stack.slice(0, prev.index + 1);
@@ -486,6 +487,13 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const [dismissedApprovalNoticeId, setDismissedApprovalNoticeId] = useState<string | undefined>();
   const [activeModalApprovalId, setActiveModalApprovalId] = useState<string | undefined>();
   const [statusNote, setStatusNote] = useState<string | undefined>();
+  useEffect(() => {
+    if (!statusNote) return;
+    const timer = setTimeout(() => {
+      setStatusNote((prev) => (prev === statusNote ? undefined : prev));
+    }, 3_500);
+    return () => clearTimeout(timer);
+  }, [statusNote]);
   const [isMaximized, setIsMaximized] = useState(false);
   const [saveTemplateModal, setSaveTemplateModal] = useState<{
     runId?: string;
@@ -522,6 +530,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const hydrateAll = useCallback(async () => {
     const snap = await client.hydrateSnapshot();
     const currentStore = usePlexusStore.getState();
+    currentStore.setHydratedSeq(snap.latestSequence);
 
     // Hydrate workflows from batched single round-trip
     const projectedRuns: WorkflowRunState[] = [];
@@ -679,12 +688,55 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   useEffect(() => {
     const tauriInvoke = getTauriInvoke();
     if (!tauriInvoke) return;
-    void tauriInvoke<boolean>("window_is_maximized")
-      .then((m) => setIsMaximized(Boolean(m)))
-      .catch(() => {});
+    let disposed = false;
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+    const syncMaximized = () => {
+      void tauriInvoke<boolean>("window_is_maximized")
+        .then((m) => {
+          if (!disposed) setIsMaximized(Boolean(m));
+        })
+        .catch(() => {});
+    };
+    syncMaximized();
     if (!initialBaseUrl && !initialToken) {
       void rediscoverDaemon();
     }
+    const onResize = () => {
+      if (resizeTimer !== undefined) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(syncMaximized, 80);
+    };
+    window.addEventListener("resize", onResize);
+    const tauriListen = (
+      window as unknown as {
+        __TAURI__?: {
+          event?: {
+            listen?: (
+              event: string,
+              handler: (evt: { payload?: unknown }) => void,
+            ) => Promise<() => void>;
+          };
+        };
+      }
+    ).__TAURI__?.event?.listen;
+    let unlisten: (() => void) | undefined;
+    if (typeof tauriListen === "function") {
+      void tauriListen("plexus:window-maximized", (evt) => {
+        if (!disposed && typeof evt.payload === "boolean") {
+          setIsMaximized(evt.payload);
+        }
+      })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      if (resizeTimer !== undefined) clearTimeout(resizeTimer);
+      window.removeEventListener("resize", onResize);
+      unlisten?.();
+    };
   }, [initialBaseUrl, initialToken, rediscoverDaemon]);
 
   // Self-healing desktop daemon re-discovery when the daemon restarts on a new ephemeral port.
@@ -731,10 +783,22 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
 
   useEffect(() => {
     if (!baseUrl || !token) return;
-    const disconnect = store.connectStream({ baseUrl, token });
-    void hydrateAll().catch(() => {});
+    let cancelled = false;
+    let disconnect: (() => void) | undefined;
+    // Hydrate snapshots first (recording `/api/health.latestSequence`) before opening the live
+    // bus stream so startup never replays thousands of historical bus events from sequence 0.
+    void hydrateAll()
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) {
+          disconnect = usePlexusStore.getState().connectStream({ baseUrl, token });
+        }
+      });
     void refreshModelCatalog(false);
-    return () => disconnect();
+    return () => {
+      cancelled = true;
+      disconnect?.();
+    };
   }, [baseUrl, token, hydrateAll, refreshModelCatalog]);
 
   useEffect(() => {
@@ -937,8 +1001,16 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
 
   const handleUpdateRunSettings = async (runId: string, next: WorkflowRunSettingsUpdate) => {
     try {
-      await client.updateWorkflowSettings(runId, next);
-      usePlexusStore.getState().setWorkflowMeta(runId, next);
+      const res = await client.updateWorkflowSettings(runId, next);
+      const st = usePlexusStore.getState();
+      if (res.projection) {
+        st.upsertWorkflowRunProjection(res.projection);
+      }
+      st.setWorkflowMeta(runId, {
+        ...next,
+        ...(typeof res.maxConcurrency === "number" ? { maxConcurrency: res.maxConcurrency } : {}),
+        ...(res.subagentModel !== undefined ? { subagentModel: res.subagentModel } : {}),
+      });
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : String(err));
     }
@@ -1068,9 +1140,14 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const handleCloseWindow = () => void getTauriInvoke()?.("window_close").catch(() => {});
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     const tauriInvoke = getTauriInvoke();
-    if (!tauriInvoke || e.button !== 0) return;
+    if (!tauriInvoke || e.button !== 0 || e.detail >= 2) return;
     if ((e.target as HTMLElement).closest("button,input,select,a")) return;
     void tauriInvoke("window_start_dragging").catch(() => {});
+  };
+  const handleTopbarDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (!getTauriInvoke()) return;
+    if ((e.target as HTMLElement).closest("button,input,select,a")) return;
+    handleToggleMaximizeWindow();
   };
 
   const supportsRightPane = activeTab === "workflow";
@@ -1122,7 +1199,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   );
 
   const handleBranchSession = useCallback(
-    async (sessionId: string, opts?: { upToTurnIndex?: number }) => {
+    async (sessionId: string, opts?: { upToTurnIndex?: number; upToSeq?: number }) => {
       try {
         const res = await client.branchSession(sessionId, opts);
         usePlexusStore.getState().upsertSession(res.session);
@@ -1136,6 +1213,66 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       }
     },
     [client, msg.sessions.branchedNotice, navigateTab],
+  );
+
+  const handleRenameBoard = useCallback(
+    async (boardId: string, name: string) => {
+      try {
+        const res = await client.renameKanbanBoard(boardId, name);
+        usePlexusStore.getState().upsertKanbanBoard(res.board);
+        setStatusNote(msg.kanban.boardRenamedNotice);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client, msg.kanban.boardRenamedNotice],
+  );
+
+  const handleDeleteBoard = useCallback(
+    async (boardId: string) => {
+      try {
+        await client.deleteKanbanBoard(boardId);
+        const remaining = usePlexusStore
+          .getState()
+          .kanbanBoards.filter((b) => b.id !== boardId);
+        usePlexusStore.getState().removeKanbanBoard(boardId);
+        setSelectedBoardId((prev) => (prev === boardId ? remaining[0]?.id : prev));
+        setStatusNote(msg.kanban.boardDeletedNotice);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client, msg.kanban.boardDeletedNotice],
+  );
+
+  const handleRenameTeamRun = useCallback(
+    async (teamRunId: string, title: string) => {
+      try {
+        const res = await client.renameTeamRun(teamRunId, title);
+        usePlexusStore.getState().upsertTeamRun(res.run);
+        setStatusNote(msg.teamwork.teamRenamedNotice);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client, msg.teamwork.teamRenamedNotice],
+  );
+
+  const handleDeleteTeamRun = useCallback(
+    async (teamRunId: string) => {
+      try {
+        await client.deleteTeamRun(teamRunId);
+        const remaining = usePlexusStore
+          .getState()
+          .teamRuns.filter((r) => r.id !== teamRunId);
+        usePlexusStore.getState().removeTeamRun(teamRunId);
+        setSelectedTeamId((prev) => (prev === teamRunId ? remaining[0]?.id : prev));
+        setStatusNote(msg.teamwork.teamDeletedNotice);
+      } catch (err) {
+        setStatusNote(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [client, msg.teamwork.teamDeletedNotice],
   );
 
   const handleDuplicateSession = useCallback(
@@ -1185,6 +1322,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         className="plexus-agy-topbar"
         data-tauri-drag-region=""
         onMouseDown={handleTopbarMouseDown}
+        onDoubleClick={handleTopbarDoubleClick}
       >
         <div className="plexus-agy-topbar-left" data-tauri-drag-region="">
           <div className="plexus-brand-lockup" data-tauri-drag-region="">
@@ -1249,11 +1387,6 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               navigateTab("sessions");
             }}
           />
-          {runningWorkflowsCount > 0 ? (
-            <span className="plexus-badge">
-              {runningWorkflowsCount} {msg.app.statusRunning}
-            </span>
-          ) : null}
           <span
             className="plexus-mono-muted"
             style={{ fontSize: 11.5 }}
@@ -1395,6 +1528,12 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   .then((res) => usePlexusStore.getState().setKanbanCards(boardId, res.cards))
                   .catch(() => {});
               }}
+              onRenameBoard={(boardId, name) => void handleRenameBoard(boardId, name)}
+              onDeleteBoard={(boardId) => void handleDeleteBoard(boardId)}
+              onCopyBoardId={(boardId) => {
+                void navigator.clipboard?.writeText(boardId).catch(() => {});
+                setStatusNote(msg.kanban.copiedBoardId);
+              }}
               onSelectGroup={(groupId) => setSelectedGroupId(groupId)}
               onRenameGroup={(groupId, name) =>
                 void client
@@ -1417,14 +1556,35 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               onDeleteGroup={(groupId) =>
                 void client
                   .deleteGroup(groupId)
-                  .then(() => usePlexusStore.getState().removeGroup(groupId))
+                  .then((res) => {
+                    const st = usePlexusStore.getState();
+                    const remainingGroups = st.groups.filter((g) => g.id !== groupId);
+                    st.removeGroup(groupId, { deletedBoardId: res.deletedBoardId });
+                    setSelectedGroupId((prev) =>
+                      prev === groupId ? remainingGroups[0]?.id : prev,
+                    );
+                    if (res.deletedBoardId) {
+                      const remainingBoards = usePlexusStore.getState().kanbanBoards;
+                      setSelectedBoardId((prev) =>
+                        prev === res.deletedBoardId ? remainingBoards[0]?.id : prev,
+                      );
+                    }
+                  })
                   .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
               }
               onSelectTeam={(teamId) => setSelectedTeamId(teamId)}
-              onSelectSession={(sessionId) => setSelectedSessionId(sessionId)}
+              onRenameTeam={(teamId, title) => void handleRenameTeamRun(teamId, title)}
+              onDeleteTeam={(teamId) => void handleDeleteTeamRun(teamId)}
+              onCopyTeamId={(teamId) => {
+                void navigator.clipboard?.writeText(teamId).catch(() => {});
+                setStatusNote(msg.teamwork.copiedTeamId);
+              }}
+              onSelectSession={(sessionId) => {
+                setStatusNote(undefined);
+                setSelectedSessionId(sessionId);
+              }}
               onChangeSessionStatusFilter={(filter) => setSessionStatusFilter(filter)}
               onRenameSession={(sessionId, title) => void handleRenameSession(sessionId, title)}
-              onBranchSession={(sessionId) => void handleBranchSession(sessionId)}
               onDuplicateSession={(sessionId) => void handleDuplicateSession(sessionId)}
               onCancelSession={(sessionId) =>
                 void client
@@ -1716,6 +1876,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         .getKanbanCards(id)
                         .then((r) => usePlexusStore.getState().setKanbanCards(id, r.cards));
                     }}
+                    onRenameBoard={(boardId, name) => void handleRenameBoard(boardId, name)}
+                    onDeleteBoard={(boardId) => void handleDeleteBoard(boardId)}
                     onCreateCard={(input) =>
                       void client
                         .createKanbanCard(input.boardId, input)
@@ -1949,6 +2111,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     runs={store.teamRuns}
                     activeRunId={activeTeamId}
                     onSelectRun={(id) => setSelectedTeamId(id)}
+                    onRenameRun={(id, title) => void handleRenameTeamRun(id, title)}
+                    onDeleteRun={(id) => void handleDeleteTeamRun(id)}
                     onAdvanceStage={(id, stage) =>
                       void client.advanceTeamRun(id, stage).then(() => hydrateAll())
                     }

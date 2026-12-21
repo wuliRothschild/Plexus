@@ -21,6 +21,7 @@ import { ResizableViewport } from "../layout/ResizableViewport.js";
 export interface MergedToolCallItem {
   kind: "merged_tool";
   id: string;
+  seq?: number;
   callId: string;
   toolName: string;
   title?: string;

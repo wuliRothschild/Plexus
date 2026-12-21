@@ -1,7 +1,8 @@
 ﻿import type { WorkflowRunState } from "../workflow-runs/zcode-protocol-index.js";
 import type { PhaseBinder } from "../workflow-graph/instance-phases.js";
 import { phaseNameMatches } from "../workflow-graph/phase-name.js";
-import type { WorkflowCausalityGraphData } from "../workflow-graph/types.js";
+import { aggregateRunStatuses, statusOfRunNode } from "../workflow-graph/run-status.js";
+import type { StepRunStatus, WorkflowCausalityGraphData } from "../workflow-graph/types.js";
 
 /**
  * 一站观察到的东西（docs/dynamic-workflow/presentation.md「The timeline model」「Past six
@@ -18,6 +19,8 @@ export interface ObservedPhase {
   observed: number;
   /** 控制流进入过这一站（`run.phases` 里有它的进入记录）。 */
   entered: boolean;
+  /** 运行时节点（含静态截断后经 phaseName 归位的节点）折叠后的状态。 */
+  runtimeStatus?: StepRunStatus;
 }
 
 /**
@@ -97,6 +100,7 @@ export function observePhase(
   entry: WorkflowRunPhaseEntry | undefined,
   belongs: (node: WorkflowRunState["nodes"][number]) => boolean,
   unlisted: StationUnlisted | undefined,
+  knownStaticSiteIds?: ReadonlySet<string>,
 ): ObservedPhase {
   const result: ObservedPhase = {
     entered: false,
@@ -106,12 +110,25 @@ export function observePhase(
     visited: false,
   };
   if (run === undefined) return result;
+  const runtimeStatuses: StepRunStatus[] = [];
   for (const node of run.nodes) {
-    if (!siteIds.has(node.siteId) || !belongs(node)) continue;
+    const inStaticSite = siteIds.has(node.siteId);
+    const untrackedRuntimeNode =
+      knownStaticSiteIds !== undefined &&
+      !knownStaticSiteIds.has(node.siteId) &&
+      node.phaseName !== undefined;
+    if ((!inStaticSite && !untrackedRuntimeNode) || !belongs(node)) continue;
     result.visited = true;
     result.observed += 1;
     if (node.ordinal > result.rounds) result.rounds = node.ordinal;
     if (node.phase === "settled") result.settled += 1;
+    if (untrackedRuntimeNode) {
+      runtimeStatuses.push(statusOfRunNode(node));
+    }
+  }
+  const foldedRuntime = aggregateRunStatuses(runtimeStatuses);
+  if (foldedRuntime !== undefined) {
+    result.runtimeStatus = foldedRuntime;
   }
   // 表外已结算的**节点**：分子与分母一起抬。它们确实跑过，只是详情停在界上——少算分母会让
   // 「300/300」变成「1/1」，那是一句假话；visited / rounds 不动，那两个说的是控制流。

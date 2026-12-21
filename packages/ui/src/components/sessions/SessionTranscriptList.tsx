@@ -17,6 +17,7 @@ export interface SessionTranscriptListProps {
   entries: SessionTranscriptEntry[];
   fallbackStreamText?: string;
   isRunning?: boolean;
+  onBranchFromSeq?: (seq: number) => Promise<void> | void;
   onBranchFromTurn?: (turnIndex: number) => Promise<void> | void;
 }
 
@@ -31,6 +32,7 @@ function mergeToolCalls(entries: SessionTranscriptEntry[]): DisplayTranscriptIte
       const merged: MergedToolCallItem = {
         kind: "merged_tool",
         id: entry.id,
+        seq: entry.seq,
         callId: entry.callId,
         toolName: entry.toolName,
         title: entry.title,
@@ -53,6 +55,7 @@ function mergeToolCalls(entries: SessionTranscriptEntry[]): DisplayTranscriptIte
         const existing = out[idx] as MergedToolCallItem;
         out[idx] = {
           ...existing,
+          seq: Math.max(existing.seq ?? 0, entry.seq),
           status: entry.status,
           ...(entry.output !== undefined ? { output: entry.output } : {}),
           ...(entry.error !== undefined ? { error: entry.error } : {}),
@@ -63,6 +66,7 @@ function mergeToolCalls(entries: SessionTranscriptEntry[]): DisplayTranscriptIte
       out.push({
         kind: "merged_tool",
         id: entry.id,
+        seq: entry.seq,
         callId: entry.callId,
         toolName: entry.toolName ?? "tool",
         status: entry.status,
@@ -84,43 +88,91 @@ function mergeToolCalls(entries: SessionTranscriptEntry[]): DisplayTranscriptIte
   return out;
 }
 
+function InlineBranchControl({
+  seq,
+  branchLabel,
+  confirmLabel,
+  cancelLabel,
+  confirming,
+  busy,
+  onRequestConfirm,
+  onConfirm,
+  onCancel,
+}: {
+  seq: number;
+  branchLabel: string;
+  confirmLabel: string;
+  cancelLabel: string;
+  confirming: boolean;
+  busy: boolean;
+  onRequestConfirm: () => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div
+      className={`sc-item-branch-wrap${confirming ? " is-confirming" : ""}`}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {confirming ? (
+        <div className="sc-branch-confirm" data-testid={`session-branch-confirm-bar-${seq}`}>
+          <button
+            type="button"
+            className="plexus-btn-xs plexus-btn-primary sc-branch-confirm-btn"
+            data-testid={`session-branch-confirm-${seq}`}
+            disabled={busy}
+            onClick={onConfirm}
+          >
+            <GitBranch size={10} />
+            <span>{confirmLabel}</span>
+          </button>
+          <button
+            type="button"
+            className="plexus-btn-xs sc-branch-cancel-btn"
+            data-testid={`session-branch-cancel-${seq}`}
+            disabled={busy}
+            onClick={onCancel}
+          >
+            {cancelLabel}
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="sc-item-branch-btn"
+          data-testid={`session-branch-item-${seq}`}
+          aria-label={branchLabel}
+          title={branchLabel}
+          disabled={busy}
+          onClick={onRequestConfirm}
+        >
+          <GitBranch size={11} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 function UserMessageCard({
   item,
   expandLabel,
   collapseLabel,
   retryBadgePrefix,
-  branchFromTurnLabel,
-  onBranchFromTurn,
   onPreviewImage,
 }: {
   item: Extract<SessionTranscriptEntry, { kind: "user_message" }>;
   expandLabel: string;
   collapseLabel: string;
   retryBadgePrefix: string;
-  branchFromTurnLabel: string;
-  onBranchFromTurn?: (turnIndex: number) => Promise<void> | void;
   onPreviewImage: (src: string, alt: string) => void;
 }) {
   const long = isLongPrompt(item.text);
   const [expanded, setExpanded] = useState(false);
   const hasSkills = Boolean(item.skills && item.skills.length > 0);
   const hasRetry = typeof item.retryCount === "number" && item.retryCount > 0;
-  const canBranch = Boolean(onBranchFromTurn && typeof item.turnIndex === "number");
 
   return (
     <div className="sc-user-card" data-testid="session-user-message">
-      {canBranch ? (
-        <button
-          type="button"
-          className="sc-turn-branch-btn"
-          data-testid={`session-branch-turn-${item.turnIndex}`}
-          title={branchFromTurnLabel}
-          onClick={() => void onBranchFromTurn?.(item.turnIndex!)}
-        >
-          <GitBranch size={11} />
-          <span>{branchFromTurnLabel}</span>
-        </button>
-      ) : null}
       {hasSkills || hasRetry ? (
         <div className="plexus-row-gap" style={{ gap: 4, marginBottom: 6, flexWrap: "wrap" }}>
           {item.skills?.map((s) => (
@@ -166,12 +218,14 @@ function UserMessageCard({
 /**
  * Structured session conversation view rendering centered reading-width user prompt cards
  * (with collapsible long prompts & image lightbox), collapsible thinking blocks, merged tool
- * call cards with copper progress sweep, Markdown responses, system notices, and sticky bottom auto-scroll.
+ * call cards with copper progress sweep, Markdown responses, per-entry branch confirmation,
+ * system notices, and sticky bottom auto-scroll.
  */
 export function SessionTranscriptList({
   entries,
   fallbackStreamText = "",
   isRunning = false,
+  onBranchFromSeq,
   onBranchFromTurn,
 }: SessionTranscriptListProps) {
   const locale = usePlexusStore((s) => s.locale);
@@ -181,6 +235,8 @@ export function SessionTranscriptList({
   const nearBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
+  const [confirmBranchSeq, setConfirmBranchSeq] = useState<number | null>(null);
+  const [branchingSeq, setBranchingSeq] = useState<number | null>(null);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -203,6 +259,55 @@ export function SessionTranscriptList({
     el.scrollTop = el.scrollHeight;
     nearBottomRef.current = true;
     setShowScrollBottom(false);
+  };
+
+  const triggerBranch = (seq: number, fallbackTurnIndex?: number) => {
+    setBranchingSeq(seq);
+    const task = onBranchFromSeq
+      ? onBranchFromSeq(seq)
+      : fallbackTurnIndex !== undefined && onBranchFromTurn
+        ? onBranchFromTurn(fallbackTurnIndex)
+        : undefined;
+    void Promise.resolve(task).finally(() => {
+      setBranchingSeq(null);
+      setConfirmBranchSeq(null);
+    });
+  };
+
+  const canBranchItem = Boolean(onBranchFromSeq || onBranchFromTurn);
+
+  const wrapBranchable = (
+    key: string,
+    seq: number,
+    content: React.ReactNode,
+    fallbackTurnIndex?: number,
+  ) => {
+    const enabled = Boolean(
+      onBranchFromSeq || (onBranchFromTurn && fallbackTurnIndex !== undefined),
+    );
+    if (!enabled) {
+      return <React.Fragment key={key}>{content}</React.Fragment>;
+    }
+    return (
+      <div
+        key={key}
+        className={`sc-item-row${confirmBranchSeq === seq ? " is-confirming" : ""}`}
+        data-entry-seq={seq}
+      >
+        <div className="sc-item-content">{content}</div>
+        <InlineBranchControl
+          seq={seq}
+          branchLabel={msg.branchHereBtn}
+          confirmLabel={msg.confirmBranchHereBtn}
+          cancelLabel={msg.cancelBranchHereBtn}
+          confirming={confirmBranchSeq === seq}
+          busy={branchingSeq !== null}
+          onRequestConfirm={() => setConfirmBranchSeq(seq)}
+          onConfirm={() => triggerBranch(seq, fallbackTurnIndex)}
+          onCancel={() => setConfirmBranchSeq(null)}
+        />
+      </div>
+    );
   };
 
   return (
@@ -229,36 +334,41 @@ export function SessionTranscriptList({
           ) : (
             displayItems.map((item) => {
               if (item.kind === "merged_tool") {
-                return <ToolCallCard key={item.id} item={item} />;
+                return item.seq !== undefined ? (
+                  wrapBranchable(item.id, item.seq, <ToolCallCard item={item} />)
+                ) : (
+                  <ToolCallCard key={item.id} item={item} />
+                );
               }
 
               if (item.kind === "user_message") {
-                return (
+                return wrapBranchable(
+                  item.id,
+                  item.seq,
                   <UserMessageCard
-                    key={item.id}
                     item={item}
                     expandLabel={msg.expandPrompt}
                     collapseLabel={msg.collapsePrompt}
                     retryBadgePrefix={msg.retryBadgePrefix}
-                    branchFromTurnLabel={msg.branchFromTurnBtn}
-                    onBranchFromTurn={onBranchFromTurn}
                     onPreviewImage={(src, alt) => setLightboxImage({ src, alt })}
-                  />
+                  />,
+                  canBranchItem ? item.turnIndex : undefined,
                 );
               }
 
               if (item.kind === "reasoning") {
-                return <ReasoningBlock key={item.id} text={item.text} />;
+                return wrapBranchable(item.id, item.seq, <ReasoningBlock text={item.text} />);
               }
 
               if (item.kind === "text") {
-                return (
+                return wrapBranchable(
+                  item.id,
+                  item.seq,
                   <MarkdownBlocks
-                    key={item.id}
                     markdown={item.text}
                     copyLabel={msg.copyCodeBtn}
                     copiedLabel={msg.copiedCodeBtn}
-                  />
+                  />,
                 );
               }
 

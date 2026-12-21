@@ -128,6 +128,12 @@ export interface PlexusUiState {
   token?: string;
   connected: boolean;
   lastSeq: number;
+  hydratedSeq: number | null;
+  deletedSessionIds: Record<string, true>;
+  deletedRunIds: Record<string, true>;
+  deletedBoardIds: Record<string, true>;
+  deletedGroupIds: Record<string, true>;
+  deletedTeamIds: Record<string, true>;
   workflowRuns: WorkflowRunsState;
   workflowGraphs: Record<string, CreateWorkflowCausalityGraph>;
   workflowMeta: Record<string, WorkflowMetaItem>;
@@ -156,7 +162,9 @@ export interface PlexusUiState {
 
   setLocale: (locale: Locale) => void;
   setConnection: (baseUrl: string, token: string) => void;
+  setHydratedSeq: (seq: number) => void;
   setWorkflowRuns: (state: WorkflowRunsState) => void;
+  upsertWorkflowRunProjection: (projection: WorkflowRunsState["runs"][number]) => void;
   setWorkflowGraph: (runId: string, graph: CreateWorkflowCausalityGraph) => void;
   setWorkflowMeta: (runId: string, meta: Partial<WorkflowMetaItem>) => void;
   setWorkflowSubView: (view: WorkflowSubView) => void;
@@ -173,13 +181,17 @@ export interface PlexusUiState {
   removePendingApproval: (approvalId?: string, scriptHash?: string) => void;
   removeWorkflowRun: (runId: string) => void;
   setKanbanBoards: (boards: KanbanBoard[]) => void;
+  upsertKanbanBoard: (board: KanbanBoard) => void;
+  removeKanbanBoard: (boardId: string) => void;
   setKanbanCards: (boardId: string, cards: KanbanCard[]) => void;
   setGroups: (groups: GroupRoom[]) => void;
   upsertGroup: (group: GroupRoom) => void;
-  removeGroup: (groupId: string) => void;
+  removeGroup: (groupId: string, opts?: { deletedBoardId?: string; removedMirrorSessionIds?: string[] }) => void;
   setGroupMessages: (groupId: string, messages: GroupMessage[]) => void;
   appendGroupMessage: (groupId: string, message: GroupMessage) => void;
   setTeamRuns: (runs: TeamRun[]) => void;
+  upsertTeamRun: (run: TeamRun) => void;
+  removeTeamRun: (teamRunId: string) => void;
   setSessions: (sessions: SessionRecord[]) => void;
   upsertSession: (session: SessionRecord) => void;
   removeSession: (sessionId: string) => void;
@@ -219,6 +231,7 @@ function stripDeletedWorkflowRun(s: PlexusUiState, runId: string): Partial<Plexu
     if (key.startsWith(wfSessionPrefix)) delete nextTranscripts[key];
   }
   return {
+    deletedRunIds: { ...s.deletedRunIds, [runId]: true },
     workflowRuns: {
       revision: s.workflowRuns.revision + 1,
       runs: s.workflowRuns.runs.filter((r) => r.runId !== runId),
@@ -238,10 +251,84 @@ function stripDeletedWorkflowRun(s: PlexusUiState, runId: string): Partial<Plexu
   };
 }
 
+function stripDeletedKanbanBoard(s: PlexusUiState, boardId: string): Partial<PlexusUiState> {
+  const nextCards = { ...s.kanbanCards };
+  delete nextCards[boardId];
+  const removedCardIds = new Set((s.kanbanCards[boardId] ?? []).map((c) => c.id));
+  const nextLeases = { ...s.kanbanLeases };
+  for (const cardId of removedCardIds) {
+    delete nextLeases[cardId];
+  }
+  return {
+    deletedBoardIds: { ...s.deletedBoardIds, [boardId]: true },
+    kanbanBoards: s.kanbanBoards.filter((b) => b.id !== boardId),
+    kanbanCards: nextCards,
+    kanbanLeases: nextLeases,
+    interactions: s.interactions.filter((i) => i.scope !== `kanban:${boardId}`),
+  };
+}
+
+function stripDeletedTeamRun(s: PlexusUiState, teamRunId: string): Partial<PlexusUiState> {
+  return {
+    deletedTeamIds: { ...s.deletedTeamIds, [teamRunId]: true },
+    teamRuns: s.teamRuns.filter((r) => r.id !== teamRunId),
+    interactions: s.interactions.filter((i) => i.scope !== `team:${teamRunId}`),
+  };
+}
+
+function stripDeletedGroup(
+  s: PlexusUiState,
+  groupId: string,
+  opts?: { deletedBoardId?: string; removedMirrorSessionIds?: string[] },
+): Partial<PlexusUiState> {
+  const nextMsgs = { ...s.groupMessages };
+  delete nextMsgs[groupId];
+  const nextStreams = { ...s.groupStreams };
+  delete nextStreams[groupId];
+  const mirrorPrefix = `grp_${groupId}_`;
+  const removedSet = new Set(opts?.removedMirrorSessionIds ?? []);
+  const nextDeletedSessions = { ...s.deletedSessionIds };
+  for (const sid of removedSet) {
+    nextDeletedSessions[sid] = true;
+  }
+  for (const sess of s.sessions) {
+    if (sess.sessionId.startsWith(mirrorPrefix) || sess.parentSessionId === groupId) {
+      removedSet.add(sess.sessionId);
+      nextDeletedSessions[sess.sessionId] = true;
+    }
+  }
+  const nextSessionStreams = { ...s.sessionStreams };
+  const nextTranscripts = { ...s.sessionTranscripts };
+  for (const sid of removedSet) {
+    delete nextSessionStreams[sid];
+    delete nextTranscripts[sid];
+  }
+  const updates: Partial<PlexusUiState> = {
+    deletedGroupIds: { ...s.deletedGroupIds, [groupId]: true },
+    deletedSessionIds: nextDeletedSessions,
+    groups: s.groups.filter((g) => g.id !== groupId),
+    groupMessages: nextMsgs,
+    groupStreams: nextStreams,
+    sessions: s.sessions.filter((sess) => !removedSet.has(sess.sessionId)),
+    sessionStreams: nextSessionStreams,
+    sessionTranscripts: nextTranscripts,
+  };
+  if (opts?.deletedBoardId) {
+    Object.assign(updates, stripDeletedKanbanBoard(s, opts.deletedBoardId));
+  }
+  return updates;
+}
+
 export const usePlexusStore = create<PlexusUiState>((set, get) => ({
   locale: readInitialLocale(),
   connected: false,
   lastSeq: 0,
+  hydratedSeq: null,
+  deletedSessionIds: {},
+  deletedRunIds: {},
+  deletedBoardIds: {},
+  deletedGroupIds: {},
+  deletedTeamIds: {},
   workflowRuns: { revision: 0, runs: [] },
   workflowGraphs: {},
   workflowMeta: {},
@@ -273,7 +360,28 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
     set({ locale });
   },
   setConnection: (baseUrl, token) => set({ baseUrl, token }),
+  setHydratedSeq: (seq) =>
+    set((s) => {
+      const normalized = Number.isFinite(seq) && seq >= 0 ? Math.floor(seq) : 0;
+      return {
+        hydratedSeq: normalized,
+        lastSeq: Math.max(s.lastSeq, normalized),
+      };
+    }),
   setWorkflowRuns: (workflowRuns) => set({ workflowRuns }),
+  upsertWorkflowRunProjection: (projection) =>
+    set((s) => {
+      if (s.deletedRunIds[projection.runId]) return {};
+      const exists = s.workflowRuns.runs.some((r) => r.runId === projection.runId);
+      return {
+        workflowRuns: {
+          revision: s.workflowRuns.revision + 1,
+          runs: exists
+            ? s.workflowRuns.runs.map((r) => (r.runId === projection.runId ? projection : r))
+            : [projection, ...s.workflowRuns.runs],
+        },
+      };
+    }),
   setWorkflowGraph: (runId, graph) =>
     set((s) => ({ workflowGraphs: { ...s.workflowGraphs, [runId]: graph } })),
   setWorkflowMeta: (runId, meta) =>
@@ -346,6 +454,16 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
     })),
   removeWorkflowRun: (runId) => set((s) => stripDeletedWorkflowRun(s, runId)),
   setKanbanBoards: (kanbanBoards) => set({ kanbanBoards }),
+  upsertKanbanBoard: (board) =>
+    set((s) => {
+      const idx = s.kanbanBoards.findIndex((b) => b.id === board.id);
+      const next =
+        idx >= 0
+          ? s.kanbanBoards.map((b, i) => (i === idx ? board : b))
+          : [board, ...s.kanbanBoards];
+      return { kanbanBoards: next };
+    }),
+  removeKanbanBoard: (boardId) => set((s) => stripDeletedKanbanBoard(s, boardId)),
   setKanbanCards: (boardId, cards) =>
     set((s) => ({ kanbanCards: { ...s.kanbanCards, [boardId]: cards } })),
   setGroups: (groups) => set({ groups }),
@@ -358,18 +476,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           : [group, ...s.groups];
       return { groups: next };
     }),
-  removeGroup: (groupId) =>
-    set((s) => {
-      const nextMsgs = { ...s.groupMessages };
-      delete nextMsgs[groupId];
-      const nextStreams = { ...s.groupStreams };
-      delete nextStreams[groupId];
-      return {
-        groups: s.groups.filter((g) => g.id !== groupId),
-        groupMessages: nextMsgs,
-        groupStreams: nextStreams,
-      };
-    }),
+  removeGroup: (groupId, opts) => set((s) => stripDeletedGroup(s, groupId, opts)),
   setGroupMessages: (groupId, messages) =>
     set((s) => ({
       groupMessages: {
@@ -393,6 +500,16 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       };
     }),
   setTeamRuns: (teamRuns) => set({ teamRuns }),
+  upsertTeamRun: (run) =>
+    set((s) => {
+      const idx = s.teamRuns.findIndex((r) => r.id === run.id);
+      const next =
+        idx >= 0
+          ? s.teamRuns.map((r, i) => (i === idx ? run : r))
+          : [run, ...s.teamRuns];
+      return { teamRuns: next };
+    }),
+  removeTeamRun: (teamRunId) => set((s) => stripDeletedTeamRun(s, teamRunId)),
   setSessions: (sessions) => set({ sessions }),
   upsertSession: (session) =>
     set((s) => {
@@ -411,6 +528,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       const nextTranscripts = { ...s.sessionTranscripts };
       delete nextTranscripts[sessionId];
       return {
+        deletedSessionIds: { ...s.deletedSessionIds, [sessionId]: true },
         sessions: s.sessions.filter((item) => item.sessionId !== sessionId),
         sessionStreams: nextStreams,
         sessionTranscripts: nextTranscripts,
@@ -484,20 +602,25 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           runId?: string;
           graph?: CreateWorkflowCausalityGraph;
         };
-        if (g.runId && g.graph) {
+        if (g.runId && g.graph && !s.deletedRunIds[g.runId]) {
           updates.workflowGraphs = { ...s.workflowGraphs, [g.runId]: g.graph };
         }
       } else if (envelope.type === "workflow.settings_updated") {
         const p = envelope.payload as {
           runId?: string;
           maxConcurrency?: number;
+          subagentModel?: string | null;
           projection?: PlexusUiState["workflowRuns"]["runs"][number];
         };
-        if (p.runId) {
-          if (typeof p.maxConcurrency === "number") {
+        if (p.runId && !s.deletedRunIds[p.runId]) {
+          if (typeof p.maxConcurrency === "number" || p.subagentModel !== undefined) {
             updates.workflowMeta = {
               ...s.workflowMeta,
-              [p.runId]: { ...s.workflowMeta[p.runId], maxConcurrency: p.maxConcurrency },
+              [p.runId]: {
+                ...s.workflowMeta[p.runId],
+                ...(typeof p.maxConcurrency === "number" ? { maxConcurrency: p.maxConcurrency } : {}),
+                ...(p.subagentModel !== undefined ? { subagentModel: p.subagentModel } : {}),
+              },
             };
           }
           if (p.projection) {
@@ -510,9 +633,11 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         }
       } else if (envelope.type === "workflow.progress") {
         const p = envelope.payload as {
+          runId?: string;
           envelope?: WorkflowRunProgressEnvelope;
         };
-        if (p.envelope) {
+        const targetRunId = p.envelope?.runId ?? p.runId;
+        if (p.envelope && (!targetRunId || !s.deletedRunIds[targetRunId])) {
           const reduced = reduceWorkflowRunsState(s.workflowRuns, p.envelope);
           if (reduced) updates.workflowRuns = reduced;
         }
@@ -521,7 +646,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           runId?: string;
           projection?: PlexusUiState["workflowRuns"]["runs"][number];
         };
-        if (p.runId && p.projection) {
+        if (p.runId && p.projection && !s.deletedRunIds[p.runId]) {
           const exists = s.workflowRuns.runs.some((r) => r.runId === p.runId);
           updates.workflowRuns = {
             revision: s.workflowRuns.revision + 1,
@@ -535,7 +660,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           runId?: string;
           meta?: WorkflowMetaItem & { title?: string | null };
         };
-        if (p.runId && p.meta) {
+        if (p.runId && p.meta && !s.deletedRunIds[p.runId]) {
           const { title: rawTitle, ...restMeta } = p.meta;
           const hasExplicitName =
             p.meta.name !== undefined || rawTitle !== undefined;
@@ -563,7 +688,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           updatedAt?: number;
           meta?: WorkflowMetaItem & { title?: string };
         };
-        if (p.runId && p.kind === "started") {
+        if (p.runId && !s.deletedRunIds[p.runId] && p.kind === "started") {
           const existing = s.workflowMeta[p.runId];
           const resolvedName =
             p.name?.trim() ||
@@ -595,7 +720,13 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
             ...s.workflowMeta,
             [p.runId]: nextMeta,
           };
-        } else if (p.runId && typeof p.runName === "string" && p.runName.trim() && !s.workflowMeta[p.runId]?.name) {
+        } else if (
+          p.runId &&
+          !s.deletedRunIds[p.runId] &&
+          typeof p.runName === "string" &&
+          p.runName.trim() &&
+          !s.workflowMeta[p.runId]?.name
+        ) {
           updates.workflowMeta = {
             ...s.workflowMeta,
             [p.runId]: { ...s.workflowMeta[p.runId], name: p.runName.trim() },
@@ -605,25 +736,24 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         envelope.type.startsWith("workflow.") &&
         envelope.type !== "workflow.hole_decision"
       ) {
+        // Only backfill missing display name from auxiliary workflow.* notifications.
+        // Never feed global bus sequence numbers into `reduceWorkflowRunsState`; `workflow.progress`
+        // is the single journal-sequenced source of truth for WorkflowRunsState projections.
         const raw = envelope.payload as {
           runId?: string;
           runName?: string;
-          event?: { type?: string } & Record<string, unknown>;
         };
-        if (raw.runId && typeof raw.runName === "string" && raw.runName.trim() && !s.workflowMeta[raw.runId]?.name) {
+        if (
+          raw.runId &&
+          !s.deletedRunIds[raw.runId] &&
+          typeof raw.runName === "string" &&
+          raw.runName.trim() &&
+          !s.workflowMeta[raw.runId]?.name
+        ) {
           updates.workflowMeta = {
             ...s.workflowMeta,
             [raw.runId]: { ...s.workflowMeta[raw.runId], name: raw.runName.trim() },
           };
-        }
-        if (raw.runId && raw.event?.type) {
-          const reduced = reduceWorkflowRunsState(s.workflowRuns, {
-            runId: raw.runId,
-            sequence: envelope.sequence,
-            eventType: raw.event.type,
-            payload: raw.event,
-          });
-          if (reduced) updates.workflowRuns = reduced;
         }
       }
 
@@ -632,7 +762,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           sessionId?: string;
           entry?: SessionTranscriptEntry;
         };
-        if (p.sessionId && p.entry) {
+        if (p.sessionId && p.entry && !s.deletedSessionIds[p.sessionId]) {
           const list = s.sessionTranscripts[p.sessionId] ?? [];
           const existingIdx = list.findIndex(
             (item) => item.id === p.entry!.id || item.seq === p.entry!.seq,
@@ -654,7 +784,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           removedSeqs?: number[];
           updatedEntry?: SessionTranscriptEntry;
         };
-        if (p.sessionId) {
+        if (p.sessionId && !s.deletedSessionIds[p.sessionId]) {
           const removedSet = new Set(Array.isArray(p.removedSeqs) ? p.removedSeqs : []);
           const list = s.sessionTranscripts[p.sessionId] ?? [];
           let nextList = list.filter((item) => !removedSet.has(item.seq));
@@ -676,7 +806,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
 
       if (envelope.type === "session.token" || envelope.type === "session.reasoning") {
         const p = envelope.payload as { sessionId?: string; delta?: string };
-        if (p.sessionId && typeof p.delta === "string") {
+        if (p.sessionId && typeof p.delta === "string" && !s.deletedSessionIds[p.sessionId]) {
           const prevText = s.sessionStreams[p.sessionId] ?? "";
           updates.sessionStreams = {
             ...s.sessionStreams,
@@ -687,7 +817,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
 
       if (envelope.type === "session.updated") {
         const p = envelope.payload as { session?: SessionRecord };
-        if (p.session) {
+        if (p.session && !s.deletedSessionIds[p.session.sessionId]) {
           const idx = s.sessions.findIndex((x) => x.sessionId === p.session!.sessionId);
           updates.sessions =
             idx >= 0
@@ -703,6 +833,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           delete nextStreams[p.sessionId];
           const nextTranscripts = { ...s.sessionTranscripts };
           delete nextTranscripts[p.sessionId];
+          updates.deletedSessionIds = { ...s.deletedSessionIds, [p.sessionId]: true };
           updates.sessions = s.sessions.filter((item) => item.sessionId !== p.sessionId);
           updates.sessionStreams = nextStreams;
           updates.sessionTranscripts = nextTranscripts;
@@ -717,29 +848,41 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           cardId?: string;
           boardId?: string;
         };
-        if (p.board) {
-          const others = s.kanbanBoards.filter((b) => b.id !== p.board!.id);
-          updates.kanbanBoards = [p.board, ...others];
-        }
-        if (p.card) {
-          const existing = s.kanbanCards[p.card.boardId] ?? [];
-          const nextCards = [...existing.filter((c) => c.id !== p.card!.id), p.card];
-          updates.kanbanCards = { ...s.kanbanCards, [p.card.boardId]: nextCards };
-        }
-        if (p.lease) {
-          updates.kanbanLeases = { ...s.kanbanLeases, [p.lease.cardId]: p.lease };
-        } else if (envelope.type === "kanban.lease_expired" && p.cardId) {
-          const nextLeases = { ...s.kanbanLeases };
-          delete nextLeases[p.cardId];
-          updates.kanbanLeases = nextLeases;
+        if (envelope.type === "kanban.board_deleted" && p.boardId) {
+          Object.assign(updates, stripDeletedKanbanBoard(s, p.boardId));
+        } else {
+          if (p.board && !s.deletedBoardIds[p.board.id]) {
+            const idx = s.kanbanBoards.findIndex((b) => b.id === p.board!.id);
+            updates.kanbanBoards =
+              idx >= 0
+                ? s.kanbanBoards.map((b, i) => (i === idx ? p.board! : b))
+                : [p.board, ...s.kanbanBoards];
+          }
+          if (p.card && !s.deletedBoardIds[p.card.boardId]) {
+            const existing = s.kanbanCards[p.card.boardId] ?? [];
+            const nextCards = [...existing.filter((c) => c.id !== p.card!.id), p.card];
+            updates.kanbanCards = { ...s.kanbanCards, [p.card.boardId]: nextCards };
+          }
+          if (p.lease) {
+            updates.kanbanLeases = { ...s.kanbanLeases, [p.lease.cardId]: p.lease };
+          } else if (envelope.type === "kanban.lease_expired" && p.cardId) {
+            const nextLeases = { ...s.kanbanLeases };
+            delete nextLeases[p.cardId];
+            updates.kanbanLeases = nextLeases;
+          }
         }
       }
 
       if (envelope.type.startsWith("team.")) {
-        const p = envelope.payload as { teamRun?: TeamRun };
-        if (p.teamRun) {
-          const others = s.teamRuns.filter((r) => r.id !== p.teamRun!.id);
-          updates.teamRuns = [p.teamRun, ...others];
+        const p = envelope.payload as { teamRunId?: string; teamRun?: TeamRun };
+        if (envelope.type === "team.run_deleted" && p.teamRunId) {
+          Object.assign(updates, stripDeletedTeamRun(s, p.teamRunId));
+        } else if (p.teamRun && !s.deletedTeamIds[p.teamRun.id]) {
+          const idx = s.teamRuns.findIndex((r) => r.id === p.teamRun!.id);
+          updates.teamRuns =
+            idx >= 0
+              ? s.teamRuns.map((r, i) => (i === idx ? p.teamRun! : r))
+              : [p.teamRun, ...s.teamRuns];
         }
       }
 
@@ -747,6 +890,8 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         const p = envelope.payload as {
           groupId?: string;
           group?: GroupRoom;
+          deletedBoardId?: string;
+          removedMirrorSessionIds?: string[];
           message?: GroupMessage;
           alias?: string;
           oldAlias?: string;
@@ -758,7 +903,17 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           kind?: string;
           data?: Record<string, unknown>;
         };
-        if (
+        if (envelope.type === "group.deleted" && p.groupId) {
+          Object.assign(
+            updates,
+            stripDeletedGroup(s, p.groupId, {
+              deletedBoardId: p.deletedBoardId,
+              removedMirrorSessionIds: p.removedMirrorSessionIds,
+            }),
+          );
+        } else if (p.groupId && s.deletedGroupIds[p.groupId]) {
+          // Ignore stale events for a tombstoned group.
+        } else if (
           (envelope.type === "group.created" ||
             envelope.type === "group.updated" ||
             envelope.type === "group.member_joined" ||
@@ -778,6 +933,10 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
               updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
             }
             if (p.mirrorSessionId) {
+              updates.deletedSessionIds = {
+                ...s.deletedSessionIds,
+                [p.mirrorSessionId]: true,
+              };
               updates.sessions = s.sessions.filter((sess) => sess.sessionId !== p.mirrorSessionId);
             }
           } else if (
@@ -803,14 +962,6 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
               );
             }
           }
-        } else if (envelope.type === "group.deleted" && p.groupId) {
-          const nextMsgs = { ...s.groupMessages };
-          delete nextMsgs[p.groupId];
-          const nextStreams = { ...s.groupStreams };
-          delete nextStreams[p.groupId];
-          updates.groups = s.groups.filter((g) => g.id !== p.groupId);
-          updates.groupMessages = nextMsgs;
-          updates.groupStreams = nextStreams;
         } else if (envelope.type === "group.member_state" && p.groupId && p.alias && p.state) {
           updates.groups = s.groups.map((g) => {
             if (g.id !== p.groupId) return g;
@@ -1048,13 +1199,21 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       }, delayMs);
     };
 
+    const resolveAfterSeqQuery = (): string => {
+      const state = get();
+      if (state.hydratedSeq !== null) {
+        return String(Math.max(state.lastSeq, state.hydratedSeq));
+      }
+      return state.lastSeq > 0 ? String(state.lastSeq) : "latest";
+    };
+
     const connectSse = () => {
       if (closed || typeof EventSource === "undefined") {
         scheduleReconnect();
         return;
       }
       es?.close();
-      const afterSeq = get().lastSeq;
+      const afterSeq = resolveAfterSeqQuery();
       const sseUrl = `${cleanUrl}/events?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}&client=web-ui`;
       es = new EventSource(sseUrl);
       es.onopen = () => {
@@ -1082,7 +1241,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       if (typeof WebSocket !== "undefined") {
         const wsProto = cleanUrl.startsWith("https://") ? "wss://" : "ws://";
         const hostPart = cleanUrl.replace(/^https?:\/\//, "");
-        const afterSeq = get().lastSeq;
+        const afterSeq = resolveAfterSeqQuery();
         const nextWs = new WebSocket(
           `${wsProto}${hostPart}/ws?token=${encodeURIComponent(token)}&afterSeq=${afterSeq}${scopeQuery}`,
         );

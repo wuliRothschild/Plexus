@@ -1,14 +1,14 @@
 import { z } from "zod";
 
 export const CREATE_WORKFLOW_GRAPH_LIMITS = {
-  maxSteps: 64,
-  maxLanes: 32,
-  maxParticipants: 64,
-  maxHandoffs: 256,
+  maxSteps: 512,
+  maxLanes: 256,
+  maxParticipants: 512,
+  maxHandoffs: 1_024,
   maxHandoffTypes: 8,
-  maxPhases: 32,
-  maxPhaseEdges: 128,
-  maxHoles: 32,
+  maxPhases: 128,
+  maxPhaseEdges: 512,
+  maxHoles: 128,
   maxIdChars: 64,
   maxNameChars: 128,
 } as const;
@@ -30,9 +30,9 @@ export const WORKFLOW_RUNS_LIMITS = {
   maxConcurrencyCeiling: 1_024,
   maxActorNameLength: 128,
   maxArtifacts: 32,
-  maxPhases: 32,
+  maxPhases: 128,
   maxPhaseNameLength: 128,
-  maxHoles: 32,
+  maxHoles: 128,
   maxHoleTypeLength: 128,
   maxHolePromptLength: 500,
   maxInstructionsHeadLength: 240,
