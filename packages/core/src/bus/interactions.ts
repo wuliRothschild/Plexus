@@ -166,6 +166,15 @@ function wakeDedupeKey(interactionId: string): string {
 
 export const TOPIC_WAKE_PARENT = "interaction.wake_parent";
 
+export class InteractionAlreadyResolvedError extends Error {
+  readonly code = "already_resolved" as const;
+
+  constructor(public readonly interaction: InteractionRequest) {
+    super(`Interaction "${interaction.interactionId}" is already "${interaction.status}"`);
+    this.name = "InteractionAlreadyResolvedError";
+  }
+}
+
 export type InteractionResolvedListener = (
   interaction: InteractionRequest,
   decision: InteractionDecision,
@@ -547,9 +556,7 @@ export class InteractionStore {
         throw new Error(`Unknown interaction "${interactionId}"`);
       }
       if (existing.status !== "pending" && existing.status !== "escalated") {
-        throw new Error(
-          `Interaction "${interactionId}" is already "${existing.status}"`,
-        );
+        throw new InteractionAlreadyResolvedError(existing);
       }
 
       let storedDecision = decision;

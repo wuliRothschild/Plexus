@@ -44,6 +44,18 @@ import type {
   WorkflowRunSettingsUpdate,
 } from "@plexus/ui";
 
+export class PlexusApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly code?: string,
+    public readonly data?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "PlexusApiError";
+  }
+}
+
 export interface OpenNativeSessionResponse {
   ok: boolean;
   sessionId?: string;
@@ -256,10 +268,12 @@ export interface PlexusApiClient {
     restartedTurn: boolean;
   }>;
   sendMessage(toSessionId: string, body: string, scope?: string): Promise<{ ok?: boolean }>;
+  listInteractions(): Promise<{ interactions: InteractionRequest[]; latestSequence?: number }>;
+  listPendingApprovals(): Promise<{ approvals: Array<Record<string, unknown>> }>;
   respondInteraction(
     interactionId: string,
     decision: InteractionDecision,
-  ): Promise<{ ok?: boolean }>;
+  ): Promise<{ ok?: boolean; interaction?: InteractionRequest }>;
   replyEscalation(qid: string, answer: string): Promise<{ ok?: boolean }>;
   dismissEscalation(
     qid: string,
@@ -381,7 +395,7 @@ export interface PlexusApiClient {
     subagentRouting: { subagentRouting: SubagentRoutingPolicy };
     hostIntegrations: { hosts: HostIntegrationStatusItem[] };
     mcp: HostMcpImportPreview;
-    interactions: { interactions: InteractionRequest[] };
+    interactions: { interactions: InteractionRequest[]; latestSequence?: number };
     skills: { skills: SkillCatalogItem[] };
   }>;
 }
@@ -403,23 +417,36 @@ export function createPlexusClient(
     const text = await res.text();
     if (!res.ok) {
       let detail = text.trim();
+      let code: string | undefined;
+      let data: Record<string, unknown> | undefined;
       if (detail) {
         try {
-          const parsed = JSON.parse(detail) as { message?: unknown; error?: unknown };
-          const extracted =
-            typeof parsed.message === "string" && parsed.message.trim().length > 0
-              ? parsed.message.trim()
-              : typeof parsed.error === "string" && parsed.error.trim().length > 0
-                ? parsed.error.trim()
-                : undefined;
-          if (extracted) {
-            detail = extracted;
+          const parsed = JSON.parse(detail) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            data = parsed;
+            if (typeof parsed.code === "string" && parsed.code.trim().length > 0) {
+              code = parsed.code.trim();
+            }
+            const extracted =
+              typeof parsed.message === "string" && parsed.message.trim().length > 0
+                ? parsed.message.trim()
+                : typeof parsed.error === "string" && parsed.error.trim().length > 0
+                  ? parsed.error.trim()
+                  : undefined;
+            if (extracted) {
+              detail = extracted;
+            }
           }
         } catch {
           // Non-JSON response body; preserve raw text.
         }
       }
-      throw new Error(detail ? `${res.status}: ${detail}` : `HTTP ${res.status}`);
+      throw new PlexusApiError(
+        res.status,
+        detail ? `${res.status}: ${detail}` : `HTTP ${res.status}`,
+        code,
+        data,
+      );
     }
     return (text ? JSON.parse(text) : {}) as T;
   }
@@ -679,6 +706,16 @@ export function createPlexusClient(
           body,
         }),
       });
+    },
+    listInteractions() {
+      return request<{ interactions: InteractionRequest[]; latestSequence?: number }>(
+        "/api/interactions",
+      );
+    },
+    listPendingApprovals() {
+      return request<{ approvals: Array<Record<string, unknown>> }>(
+        "/api/workflows/pending-approvals",
+      );
     },
     respondInteraction(interactionId, decision) {
       return request(`/api/interactions/${encodeURIComponent(interactionId)}/respond`, {
@@ -1124,7 +1161,10 @@ export function createPlexusClient(
           servers: [],
           warnings: [],
         }),
-        safeJson<{ interactions: InteractionRequest[] }>("/api/interactions", { interactions: [] }),
+        safeJson<{ interactions: InteractionRequest[]; latestSequence?: number }>(
+          "/api/interactions",
+          { interactions: [] },
+        ),
         safeJson<{ skills: SkillCatalogItem[] }>("/api/skills", { skills: [] }),
       ]);
       return {

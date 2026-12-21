@@ -5,6 +5,7 @@ export {
   type PublishBusEventInput,
 } from "./event-bus.js";
 export {
+  InteractionAlreadyResolvedError,
   InteractionReactor,
   InteractionStore,
   TOPIC_WAKE_PARENT,

@@ -25,7 +25,11 @@ import {
 } from "@plexus/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 import { EventBus } from "../bus/event-bus.js";
-import { InteractionReactor, InteractionStore } from "../bus/interactions.js";
+import {
+  InteractionAlreadyResolvedError,
+  InteractionReactor,
+  InteractionStore,
+} from "../bus/interactions.js";
 import { PLEXUS_CORE_VERSION } from "../version.js";
 import { MessageBroker } from "../bus/message-broker.js";
 import { HarnessRegistryStore } from "../config/harnesses.js";
@@ -1201,7 +1205,7 @@ export class PlexusDaemon {
         sessionId,
         limit: limit !== null ? Number(limit) : undefined,
       });
-      sendJson(res, 200, { interactions });
+      sendJson(res, 200, { interactions, latestSequence: this.bus.latestSequence() });
       return true;
     }
 
@@ -1278,13 +1282,34 @@ export class PlexusDaemon {
     const intRespondMatch = /^\/api\/interactions\/([^/]+)\/respond$/.exec(pathname);
     if (intRespondMatch && method === "POST") {
       const id = decodeURIComponent(intRespondMatch[1]!);
-      const body = (await readJsonBody(req)) as {
-        decision?: unknown;
-        responderId?: string;
-      };
-      const decision = InteractionDecisionSchema.parse(body.decision ?? body);
-      const updated = this.interactions.respond(id, decision, body.responderId ?? "human");
-      sendJson(res, 200, { interaction: updated });
+      try {
+        const body = (await readJsonBody(req)) as {
+          decision?: unknown;
+          responderId?: string;
+        };
+        const decision = InteractionDecisionSchema.parse(body.decision ?? body);
+        const updated = this.interactions.respond(id, decision, body.responderId ?? "human");
+        sendJson(res, 200, { interaction: updated });
+      } catch (err) {
+        if (err instanceof InteractionAlreadyResolvedError) {
+          sendJson(res, 409, {
+            ok: false,
+            code: err.code,
+            error: err.message,
+            message: err.message,
+            interaction: err.interaction,
+          });
+        } else {
+          const message = err instanceof Error ? err.message : String(err);
+          const status = message.startsWith("Unknown interaction ") ? 404 : 400;
+          sendJson(res, status, {
+            ok: false,
+            code: status === 404 ? "not_found" : "invalid_interaction_response",
+            error: message,
+            message,
+          });
+        }
+      }
       return true;
     }
 

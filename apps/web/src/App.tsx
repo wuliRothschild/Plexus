@@ -6,6 +6,8 @@ import type {
   GatewayTimeoutSettings,
   HandoffPolicy,
   HarnessProfile,
+  InteractionDecision,
+  InteractionRequest,
   RuntimeModelCatalogEntry,
   SkillCatalogItem,
   SubagentRoutingPolicy,
@@ -61,7 +63,7 @@ import {
   type WorkflowMetaItem,
   type WorkflowRunSettingsUpdate,
 } from "@plexus/ui";
-import { createPlexusClient } from "./api/plexus-client.js";
+import { PlexusApiError, createPlexusClient } from "./api/plexus-client.js";
 import { SaveTemplateModal } from "./components/SaveTemplateModal.js";
 import { WorkbenchSidebar, type WorkbenchTabId } from "./components/WorkbenchSidebar.js";
 import { WorkflowWorkbenchView } from "./components/WorkflowWorkbenchView.js";
@@ -623,7 +625,10 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       setSelectedSessionId((prev) => prev ?? snap.sessions.sessions[0]!.sessionId);
     }
     currentStore.setProviders(snap.providers.providers ?? []);
-    currentStore.setInteractions(snap.interactions.interactions ?? []);
+    currentStore.setInteractions(
+      snap.interactions.interactions ?? [],
+      snap.interactions.latestSequence ?? snap.latestSequence,
+    );
     setAdapters(snap.adapters.adapters ?? []);
     setHarnesses(snap.harnesses.harnesses ?? []);
     if (snap.harnesses.gatewayBaseUrl) setGatewayBaseUrl(snap.harnesses.gatewayBaseUrl);
@@ -820,6 +825,32 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     void refreshModelCatalog(false);
   }, [token, actorSwitchModal, runtimeCatalog.length, refreshModelCatalog]);
 
+  // Refresh inbox queue cleanly whenever the user navigates to Needs You
+  useEffect(() => {
+    if (activeTab !== "inbox" || !token) return;
+    let active = true;
+    void Promise.all([
+      client.listInteractions().catch(() => null),
+      client.listPendingApprovals().catch(() => null),
+    ]).then(([intRes, apprRes]) => {
+      if (!active) return;
+      const st = usePlexusStore.getState();
+      if (intRes) {
+        st.setInteractions(intRes.interactions ?? [], intRes.latestSequence);
+      }
+      if (apprRes) {
+        st.setPendingApprovals(
+          (apprRes.approvals ?? [])
+            .map(mapRawApproval)
+            .filter((x): x is PendingConfirmWorkflow => Boolean(x)),
+        );
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeTab, token, client]);
+
   // Refresh template library whenever selected project scope changes
   useEffect(() => {
     if (!token) return;
@@ -968,6 +999,48 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     { id: "sessions", label: msg.app.tabs.sessions, icon: <Terminal size={14} /> },
     { id: "providers", label: msg.app.tabs.providers, icon: <Cpu size={14} /> },
   ];
+
+  const handleRespondInteraction = useCallback(
+    async (interactionId: string, decision: InteractionDecision) => {
+      try {
+        const res = await client.respondInteraction(interactionId, decision);
+        if (res?.interaction) {
+          usePlexusStore.getState().upsertInteraction(res.interaction);
+        }
+        await hydrateAll();
+      } catch (err) {
+        const alreadyResolved =
+          err instanceof PlexusApiError &&
+          (err.code === "already_resolved" || err.status === 409);
+        const authoritative =
+          err instanceof PlexusApiError &&
+          err.data?.interaction &&
+          typeof err.data.interaction === "object"
+            ? (err.data.interaction as InteractionRequest)
+            : undefined;
+        if (authoritative) {
+          usePlexusStore.getState().upsertInteraction(authoritative);
+        }
+        // Always reconcile authoritative queue from daemon so stale items never stick.
+        void client
+          .listInteractions()
+          .then((res) => {
+            usePlexusStore.getState().setInteractions(res.interactions ?? [], res.latestSequence);
+          })
+          .catch(() => {});
+        if (
+          alreadyResolved &&
+          decision.outcome === "cancelled" &&
+          authoritative?.status === "cancelled"
+        ) {
+          // User asked to cancel/dismiss an interaction that was already cancelled on the server.
+          return;
+        }
+        showErrorNote(err);
+      }
+    },
+    [client, hydrateAll, showErrorNote],
+  );
 
   const handleStopRun = async (runId: string) => {
     setBusyRunActions((p) => ({ ...p, [runId]: "pause" }));
@@ -1844,10 +1917,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   initialSelectedKey={selectedInboxKey}
                   locale={store.locale}
                   onRespond={(interactionId, decision) =>
-                    void client
-                      .respondInteraction(interactionId, decision)
-                      .then(() => hydrateAll())
-                      .catch(showErrorNote)
+                    void handleRespondInteraction(interactionId, decision)
                   }
                   onNudgeHole={(id, siteId) => handleNudgeHole(id, siteId)}
                   onApproveWorkflow={(approval, opts) => {

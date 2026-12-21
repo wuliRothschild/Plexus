@@ -38,7 +38,15 @@ export class ImportedActorState {
    */
   private carriedSeq?: number;
 
-  constructor(private readonly candidate: ImportedActorCandidate) {}
+  constructor(
+    private readonly candidate: ImportedActorCandidate,
+    /**
+     * 本次运行显式修改了该 actor 的 `persona.model`（与前驱 `candidate.persona.model` 不同）。
+     * 已完成的 `entries` 仍照常缓存命中，但禁止续跑旧模型的半途 `inFlight` 转录，且分歧种子不携带
+     * 旧模型的 `resolvedModel` pin，保证后续 live ask 切实运行在新模型上（见 persona.ts 契约）。
+     */
+    private readonly personaModelChanged = false,
+  ) {}
 
   /**
    * fresh ask 在 seq 上问缓存：命中返回条目（并推进游标），否则置分歧并返回 undefined。
@@ -170,6 +178,7 @@ export class ImportedActorState {
     const inFlight = this.candidate.inFlight;
     if (
       cacheOpen &&
+      !this.personaModelChanged &&
       inFlight !== undefined &&
       this.candidate.transcriptSourceSessionId !== undefined &&
       seq === this.candidate.entries.length &&
@@ -188,7 +197,9 @@ export class ImportedActorState {
       sourceSessionId,
       messageCount,
     };
-    if (this.candidate.resolvedModel !== undefined) seed.resolvedModel = this.candidate.resolvedModel;
+    if (!this.personaModelChanged && this.candidate.resolvedModel !== undefined) {
+      seed.resolvedModel = this.candidate.resolvedModel;
+    }
     return seed;
   }
 }
@@ -238,7 +249,9 @@ export function matchImportedActor(
   if (canonicalJson(personaIdentity(spec)) !== canonicalJson(personaIdentity(candidate.persona))) {
     return undefined;
   }
-  return new ImportedActorState(candidate);
+  const nextModel = spec.model?.trim() || undefined;
+  const prevModel = candidate.persona.model?.trim() || undefined;
+  return new ImportedActorState(candidate, nextModel !== prevModel);
 }
 
 /**

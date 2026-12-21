@@ -807,4 +807,232 @@ return out;
       message: expect.stringContaining("not found"),
     });
   }, 30_000);
+
+  it("honors changed persona.model and subagentModel on workflow amend across harnesses without stale seed.resolvedModel or cross-model inFlight carry", async () => {
+    const home = makeTempHome();
+    const { daemon, workflows } = createIsolatedDaemon(home);
+
+    const observed: Array<{ harnessId: string; step: string; model: string }> = [];
+    let stallInFlight = true;
+
+    const makeHarnessHandler = (harnessId: string) =>
+      makeAdapter({
+        harnessId,
+        onTurn: async ({ sessionId, prompt }) => {
+          const step = /STEP:([A-Z0-9_-]+)/.exec(prompt)?.[1] ?? "OTHER";
+          const sess = daemon.sessions.get(sessionId);
+          const model = sess?.modelTarget.modelId ?? "unknown";
+          observed.push({ harnessId, step, model });
+          if (harnessId === "dsh" && (step === "INFLIGHT" || step === "P2") && stallInFlight) {
+            return {
+              status: "failed",
+              error: "429 Too Many Requests: quota exhausted",
+            };
+          }
+          return {
+            status: "completed",
+            text: `${harnessId}:${model}:${step}`,
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          };
+        },
+      });
+
+    daemon.registerAdapter(makeHarnessHandler("dsh"), "dsh");
+    daemon.registerAdapter(makeHarnessHandler("antigravity"), "antigravity");
+    await daemon.start();
+
+    const scriptPred = `
+      const done = agent("actorDone", { model: model("dsh/deepseek-flash") });
+      const rDone = await done.ask("STEP:DONE");
+      const prefix = agent("actorPrefix", { model: model("dsh/deepseek-flash") });
+      const rP1 = await prefix.ask("STEP:P1");
+      const live = agent("actorLive", { model: model("dsh/deepseek-flash") });
+      const [rP2, rLive] = await Promise.all([
+        prefix.ask("STEP:P2"),
+        live.ask("STEP:INFLIGHT"),
+      ]);
+      return { rDone, rP1, rP2, rLive };
+    `;
+
+    // 1. Predecessor settles with actorDone & actorPrefix(P1) completed, while actorPrefix(P2) and actorLive(INFLIGHT) are still running/in-flight on dsh.
+    const r1 = await workflows.launch({
+      scriptText: scriptPred,
+      cwd: home,
+      name: "Amend Model Pred",
+      confirmed: true,
+    });
+    const r1Settled = await r1.settled;
+    expect(r1Settled.status).toBe("stopped");
+    expect(daemon.journal.getRun(r1.runId)?.stopReason).toBe("provider");
+
+    // 2. Amend switches actorPrefix and actorLive to antigravity/gemini-helium-xhigh (cross-harness!)
+    const scriptAmended = `
+      const done = agent("actorDone", { model: model("dsh/deepseek-flash") });
+      const rDone = await done.ask("STEP:DONE");
+      const prefix = agent("actorPrefix", { model: model("antigravity/gemini-helium-xhigh") });
+      const rP1 = await prefix.ask("STEP:P1");
+      const live = agent("actorLive", { model: model("antigravity/gemini-helium-xhigh") });
+      const [rP2, rLive] = await Promise.all([
+        prefix.ask("STEP:P2"),
+        live.ask("STEP:INFLIGHT"),
+      ]);
+      return { rDone, rP1, rP2, rLive };
+    `;
+
+    observed.length = 0;
+    stallInFlight = false;
+    const r2 = await workflows.amend(r1.runId, scriptAmended, { name: "Amend Model Next" });
+    const r2Settled = await r2.settled;
+    expect(r2Settled.status).toBe("completed");
+    if (r2Settled.status === "completed") {
+      expect(r2Settled.artifact).toEqual({
+        rDone: "dsh:deepseek-flash:DONE",
+        rP1: "dsh:deepseek-flash:P1", // Completed prefix hit cache!
+        rP2: "antigravity:gemini-helium-xhigh:P2", // Switched to antigravity!
+        rLive: "antigravity:gemini-helium-xhigh:INFLIGHT", // Switched to antigravity!
+      });
+    }
+
+    // Zero re-runs for DONE and P1; P2 and INFLIGHT executed strictly on antigravity!
+    expect(observed).toEqual(
+      expect.arrayContaining([
+        { harnessId: "antigravity", step: "P2", model: "gemini-helium-xhigh" },
+        { harnessId: "antigravity", step: "INFLIGHT", model: "gemini-helium-xhigh" },
+      ]),
+    );
+    expect(observed).toHaveLength(2);
+
+    // Verify persisted session for actorLive uses antigravity and has NO stale dsh seedSourceSessionId
+    const r2Actors = daemon.journal.listActors(r2.runId, { withPersona: false });
+    const liveActor = r2Actors.find((a) => a.name === "actorLive");
+    const prefixActor = r2Actors.find((a) => a.name === "actorPrefix");
+    expect(liveActor?.resolvedModel).toBe("antigravity:antigravity/gemini-helium-xhigh");
+    expect(prefixActor?.resolvedModel).toBe("antigravity:antigravity/gemini-helium-xhigh");
+    const liveSessMeta = liveActor?.sessionId
+      ? daemon.sessions.getWithMetadata(liveActor.sessionId)
+      : undefined;
+    expect(liveSessMeta?.session.harnessId).toBe("antigravity");
+    expect(liveSessMeta?.metadata.seedSourceSessionId).toBeUndefined();
+
+    // 3. Also verify amend with explicit run-level `subagentModel` overrides inherited seed pin for unpinned actors
+    const unpinnedScript = `
+      const flex = agent("actorFlex");
+      const r1 = await flex.ask("STEP:FLEX1");
+      const r2 = await flex.ask("STEP:FLEX2");
+      return { r1, r2 };
+    `;
+    const u1 = await workflows.launch({
+      scriptText: unpinnedScript,
+      cwd: home,
+      name: "Unpinned Pred",
+      subagentModel: "dsh/deepseek-flash",
+      confirmed: true,
+    });
+    expect((await u1.settled).status).toBe("completed");
+
+    observed.length = 0;
+    const unpinnedScript2 = `
+      const flex = agent("actorFlex");
+      const r1 = await flex.ask("STEP:FLEX1");
+      const r2 = await flex.ask("STEP:FLEX2_NEW");
+      return { r1, r2 };
+    `;
+    const u2 = await workflows.amend(u1.runId, unpinnedScript2, {
+      name: "Unpinned Amended",
+      subagentModel: "antigravity/gemini-helium-xhigh",
+    });
+    const u2Settled = await u2.settled;
+    expect(u2Settled.status).toBe("completed");
+    if (u2Settled.status === "completed") {
+      expect(u2Settled.artifact).toEqual({
+        r1: "dsh:deepseek-flash:FLEX1", // Cached!
+        r2: "antigravity:gemini-helium-xhigh:FLEX2_NEW", // Ran on new subagentModel!
+      });
+    }
+    expect(observed).toEqual([
+      { harnessId: "antigravity", step: "FLEX2_NEW", model: "gemini-helium-xhigh" },
+    ]);
+  }, 30_000);
+
+  it("returns structured 409 already_resolved with authoritative interaction on stale respond and cancels orphan run escalations on boot", async () => {
+    const home = makeTempHome();
+    const { daemon, workflows } = createIsolatedDaemon(home);
+    await daemon.start();
+
+    // 1. Raise a broker_escalation and cancel it on backend, then submit a stale UI response
+    const esc = daemon.broker.raiseEscalation({
+      scope: "run:dwfrun_stale_test",
+      actorId: "actor#1@1",
+      actorName: "Reviewer-5",
+      question: "Paused on provider error",
+      options: [{ value: "retry", label: "Retry" }],
+    });
+    expect(daemon.broker.cancelEscalation(esc.qid, "All sibling tasks finished")).toBe(true);
+
+    const res409 = await fetch(
+      `${daemon.url}/api/interactions/${encodeURIComponent(esc.qid)}/respond`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ outcome: "cancelled" }),
+      },
+    );
+    expect(res409.status).toBe(409);
+    const body409 = (await res409.json()) as {
+      ok: boolean;
+      code: string;
+      interaction: { interactionId: string; status: string };
+    };
+    expect(body409.ok).toBe(false);
+    expect(body409.code).toBe("already_resolved");
+    expect(body409.interaction.interactionId).toBe(esc.qid);
+    expect(body409.interaction.status).toBe("cancelled");
+
+    // 2. GET /api/interactions includes latestSequence watermark alongside authoritative records
+    const listRes = await fetch(`${daemon.url}/api/interactions`, {
+      headers: { Authorization: `Bearer ${daemon.bearerToken}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      interactions: Array<{ interactionId: string; status: string }>;
+      latestSequence: number;
+    };
+    expect(typeof listJson.latestSequence).toBe("number");
+    expect(listJson.latestSequence).toBeGreaterThan(0);
+    expect(listJson.interactions.find((i) => i.interactionId === esc.qid)?.status).toBe("cancelled");
+
+    // 3. Orphan recovery on boot cancels leftover broker_escalation interactions for interrupted runs while preserving workflow_hole
+    daemon.journal.createRun({
+      runId: "dwfrun_orphan_esc",
+      caps: { maxConcurrency: 2 },
+      spentTokens: 0,
+      status: "running",
+      scriptText: "return 1;",
+      scriptHash: "hash-orphan",
+    });
+    const orphanEsc = daemon.broker.raiseEscalation({
+      scope: "run:dwfrun_orphan_esc",
+      actorId: "actor#1@1",
+      actorName: "OrphanWorker",
+      question: "Stuck before daemon crash",
+    });
+    const survivingHole = daemon.interactions.upsert({
+      scope: "run:dwfrun_orphan_esc",
+      sourceKind: "workflow_hole",
+      sessionId: "dwfrun_orphan_esc",
+      title: "Waiting Hole",
+      prompt: "Still waiting across restart",
+      runId: "dwfrun_orphan_esc",
+      holeSiteId: "hole#1",
+      briefState: "ready",
+    });
+
+    expect(workflows.recoverOrphansOnBoot()).toContain("dwfrun_orphan_esc");
+    expect(daemon.interactions.get(orphanEsc.qid)?.status).toBe("cancelled");
+    expect(daemon.broker.getEscalation(orphanEsc.qid)?.status).toBe("resolved");
+    expect(daemon.interactions.get(survivingHole.record.interactionId)?.status).toBe("pending");
+  });
 });

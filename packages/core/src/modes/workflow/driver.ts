@@ -570,14 +570,37 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     });
   }
 
-  private resolveActorModelCandidate(persona: PersonaSpec): string | undefined {
-    if (persona.model) {
-      return this.opts.modelBindings?.[persona.model] ?? persona.model;
-    }
-    const defaultSubagentModel = this.opts.getSubagentModel
+  /**
+   * Resolves the effective model candidate and fail-loud pin for a subagent session:
+   * 1. `ownActorPin` (`dwf_actor.resolved_model` already persisted on THIS run: crash-resume or explicit `switchActorModel`)
+   * 2. Explicit `persona.model` from THIS run's script (via `modelBindings`)
+   * 3. Explicit run-level `subagentModel` (launch / amend / live settings override)
+   * 4. Inherited `seed.resolvedModel` pin from predecessor lineage (ONLY when none of 1–3 are set)
+   * 5. Parent / default session model fallback
+   */
+  private resolveActorModelSelection(
+    persona: PersonaSpec,
+    ownActorPin: string | undefined,
+    seedPin: string | undefined,
+  ): { candidate: string | undefined; pinnedModel: string | undefined } {
+    const explicitPersonaModel = persona.model
+      ? (this.opts.modelBindings?.[persona.model] ?? persona.model)
+      : undefined;
+    const explicitRunSubagentModel = this.opts.getSubagentModel
       ? this.opts.getSubagentModel()
       : this.opts.subagentModel;
-    return defaultSubagentModel ?? this.opts.parentModel ?? this.opts.defaultModel;
+    const inheritedSeedPin =
+      !ownActorPin && !explicitPersonaModel && !explicitRunSubagentModel ? seedPin : undefined;
+
+    const pinnedModel = ownActorPin ?? inheritedSeedPin;
+    const candidate =
+      ownActorPin ??
+      explicitPersonaModel ??
+      explicitRunSubagentModel ??
+      inheritedSeedPin ??
+      this.opts.parentModel ??
+      this.opts.defaultModel;
+    return { candidate, pinnedModel };
   }
 
   async createActorSession(
@@ -600,8 +623,11 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         actor.ordinal,
       );
 
-      const pinnedModel = actorRecord?.resolvedModel ?? seed?.resolvedModel;
-      const candidate = pinnedModel ?? this.resolveActorModelCandidate(persona);
+      const { candidate, pinnedModel } = this.resolveActorModelSelection(
+        persona,
+        actorRecord?.resolvedModel,
+        seed?.resolvedModel,
+      );
 
       const deterministicSessionId =
         actorRecord?.sessionId ??

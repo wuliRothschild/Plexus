@@ -352,6 +352,7 @@ export class WorkflowRunService {
           error: orphanError,
         },
       });
+      this.cancelEphemeralRunInteractions(runId, "Owner daemon exited before workflow run settled");
       recovered.push(runId);
     }
     return recovered;
@@ -669,6 +670,9 @@ export class WorkflowRunService {
       }
     }
 
+    const subagentModel = this.getEffectiveSubagentModel(runId);
+    const canonicalSubagentModel = await this.resolveCanonicalSubagentModel(subagentModel);
+
     // If this run was amended from an earlier predecessor that still exists, rebuild its imported
     // cache so unreached downstream stages can still hit predecessor results. If that predecessor
     // was already deleted, resume MUST still proceed cleanly from this run's own self-contained journal.
@@ -677,6 +681,7 @@ export class WorkflowRunService {
       try {
         imported = buildImportedCacheFromJournal(this.daemon.journal, run.resumedFrom, {
           lookupSession: (sid) => this.lookupImportedSession(sid),
+          ...(canonicalSubagentModel ? { nextSubagentModel: canonicalSubagentModel } : {}),
         });
       } catch (err) {
         if (err instanceof AmendPredecessorError) {
@@ -693,8 +698,6 @@ export class WorkflowRunService {
         }
       }
     }
-
-    const subagentModel = this.getEffectiveSubagentModel(runId);
 
     const handle = this.executeRun({
       runId,
@@ -767,11 +770,14 @@ export class WorkflowRunService {
       this.daemon.interactions.cancelOpenForRun(predecessorRunId, "Workflow superseded by amend");
     }
 
+    const canonicalSubagentModel = await this.resolveCanonicalSubagentModel(resolvedSubagentModel);
+
     const { importedCache, inheritedTokens } = buildImportedCacheFromJournal(
       this.daemon.journal,
       predecessorRunId,
       {
         lookupSession: (sid) => this.lookupImportedSession(sid),
+        ...(canonicalSubagentModel ? { nextSubagentModel: canonicalSubagentModel } : {}),
       },
     );
 
@@ -1409,6 +1415,58 @@ export class WorkflowRunService {
       if (!waitingRunHoles.has(item.interactionId)) {
         this.daemon.interactions.cancel(item.interactionId, "Workflow hole no longer waiting");
       }
+    }
+
+    // Cancel stale ephemeral escalations/permissions belonging to non-active workflow runs
+    // whose in-memory waiter promises cannot survive a daemon restart.
+    const openEphemeral = this.daemon.interactions.list({
+      statuses: ["pending", "escalated"],
+    });
+    for (const item of openEphemeral) {
+      if (item.sourceKind !== "broker_escalation" && item.sourceKind !== "acp_permission") {
+        continue;
+      }
+      const runId =
+        item.runId ??
+        (item.scope.startsWith("run:") ? item.scope.slice("run:".length) : undefined);
+      if (!runId || this.activeRuns.has(runId)) continue;
+      if (item.sourceKind === "broker_escalation") {
+        this.daemon.broker.cancelEscalation(item.interactionId, "Workflow run no longer active");
+      }
+      this.daemon.interactions.cancel(item.interactionId, "Workflow run no longer active");
+    }
+  }
+
+  private cancelEphemeralRunInteractions(runId: string, reason: string): void {
+    if (!this.daemon.db.isOpen) return;
+    for (const esc of this.daemon.broker.listEscalations({
+      scope: `run:${runId}`,
+      status: "pending",
+    })) {
+      this.daemon.broker.cancelEscalation(esc.qid, reason);
+    }
+    const open = this.daemon.interactions.list({
+      scope: `run:${runId}`,
+      statuses: ["pending", "escalated"],
+    });
+    for (const item of open) {
+      if (item.sourceKind === "workflow_hole") continue;
+      this.daemon.interactions.cancel(item.interactionId, reason);
+    }
+  }
+
+  private async resolveCanonicalSubagentModel(rawModel?: string): Promise<string | undefined> {
+    const trimmed = rawModel?.trim();
+    if (!trimmed) return undefined;
+    try {
+      const resolved = await resolveOwningAdapterAndTarget({
+        candidateModel: trimmed,
+        adapters: this.listRegisteredAdapters(),
+        providers: this.daemon.providers,
+      });
+      return resolved.canonicalModel;
+    } catch {
+      return trimmed;
     }
   }
 

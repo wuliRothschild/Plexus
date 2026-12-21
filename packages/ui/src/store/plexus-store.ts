@@ -158,6 +158,7 @@ export interface PlexusUiState {
   messages: AgentMessage[];
   escalations: EscalationItem[];
   interactions: InteractionRequest[];
+  interactionLiveSeqById: Record<string, number>;
   providers: ProviderProfile[];
 
   setLocale: (locale: Locale) => void;
@@ -196,7 +197,8 @@ export interface PlexusUiState {
   upsertSession: (session: SessionRecord) => void;
   removeSession: (sessionId: string) => void;
   setEscalations: (items: EscalationItem[]) => void;
-  setInteractions: (items: InteractionRequest[]) => void;
+  setInteractions: (items: InteractionRequest[], snapshotSeq?: number) => void;
+  upsertInteraction: (item: InteractionRequest, liveSeq?: number) => void;
   setProviders: (items: ProviderProfile[]) => void;
   applyWorkflowProgress: (env: WorkflowRunProgressEnvelope) => void;
   applyBusEnvelope: (envelope: BusEventEnvelope) => void;
@@ -353,6 +355,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
   messages: [],
   escalations: [],
   interactions: [],
+  interactionLiveSeqById: {},
   providers: [],
 
   setLocale: (locale) => {
@@ -535,7 +538,65 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       };
     }),
   setEscalations: (escalations) => set({ escalations }),
-  setInteractions: (interactions) => set({ interactions }),
+  setInteractions: (interactions, snapshotSeq) =>
+    set((s) => {
+      if (snapshotSeq === undefined) {
+        return { interactions };
+      }
+      const existingById = new Map(s.interactions.map((item) => [item.interactionId, item]));
+      const incomingIds = new Set<string>();
+      const merged: InteractionRequest[] = [];
+
+      for (const incoming of interactions) {
+        incomingIds.add(incoming.interactionId);
+        const existing = existingById.get(incoming.interactionId);
+        const liveSeq = s.interactionLiveSeqById[incoming.interactionId];
+        // Never allow an older in-flight snapshot to clobber a newer live bus update.
+        if (
+          existing &&
+          liveSeq !== undefined &&
+          liveSeq > snapshotSeq &&
+          existing.updatedAt >= incoming.updatedAt
+        ) {
+          merged.push(existing);
+        } else {
+          merged.push(incoming);
+        }
+      }
+
+      // Preserve brand-new interactions raised over live bus after snapshotSeq.
+      for (const existing of s.interactions) {
+        if (incomingIds.has(existing.interactionId)) continue;
+        const liveSeq = s.interactionLiveSeqById[existing.interactionId];
+        if (liveSeq !== undefined && liveSeq > snapshotSeq) {
+          merged.unshift(existing);
+        }
+      }
+
+      return { interactions: merged };
+    }),
+  upsertInteraction: (item, liveSeq) =>
+    set((s) => {
+      const idx = s.interactions.findIndex((x) => x.interactionId === item.interactionId);
+      const nextInteractions =
+        idx === -1
+          ? [item, ...s.interactions]
+          : s.interactions.map((x, i) => (i === idx ? item : x));
+      return {
+        interactions: nextInteractions,
+        ...(liveSeq !== undefined
+          ? {
+              interactionLiveSeqById: {
+                ...s.interactionLiveSeqById,
+                [item.interactionId]: Math.max(
+                  s.interactionLiveSeqById[item.interactionId] ?? 0,
+                  liveSeq,
+                ),
+              },
+            }
+          : {}),
+      };
+    }),
   setProviders: (providers) => set({ providers }),
 
   applyWorkflowProgress: (env) =>
@@ -1094,10 +1155,42 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       }
 
       if (envelope.type === "escalation.resolved") {
-        const p = envelope.payload as { qid: string; answer: string };
+        const p = envelope.payload as {
+          qid: string;
+          answer: string;
+          answeredAt?: number;
+          cancelled?: boolean;
+        };
         updates.escalations = s.escalations.map((e) =>
           e.qid === p.qid ? { ...e, status: "resolved", answer: p.answer } : e,
         );
+        const mirroredIdx = s.interactions.findIndex(
+          (item) =>
+            item.interactionId === p.qid &&
+            (item.status === "pending" || item.status === "escalated"),
+        );
+        if (mirroredIdx >= 0) {
+          const prevItem = s.interactions[mirroredIdx]!;
+          const resolvedAt =
+            typeof p.answeredAt === "number" && Number.isFinite(p.answeredAt)
+              ? p.answeredAt
+              : envelope.createdAt;
+          const nextStatus = p.cancelled ? "cancelled" : "answered";
+          const nextItem: InteractionRequest = {
+            ...prevItem,
+            status: nextStatus,
+            decision: p.cancelled
+              ? { outcome: "cancelled", ...(p.answer ? { reason: p.answer } : {}) }
+              : { outcome: "answered", ...(p.answer ? { text: p.answer } : {}) },
+            updatedAt: Math.max(prevItem.updatedAt, resolvedAt),
+            resolvedAt,
+          };
+          updates.interactions = s.interactions.map((x, i) => (i === mirroredIdx ? nextItem : x));
+          updates.interactionLiveSeqById = {
+            ...(updates.interactionLiveSeqById ?? s.interactionLiveSeqById),
+            [p.qid]: Math.max(s.interactionLiveSeqById[p.qid] ?? 0, envelope.sequence),
+          };
+        }
         const baseWf = updates.workflowRuns ?? s.workflowRuns;
         const scopedRunId = envelope.scope.startsWith("run:")
           ? envelope.scope.slice("run:".length)
@@ -1127,13 +1220,25 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         const p = envelope.payload as { interaction?: InteractionRequest };
         if (p.interaction) {
           const item = p.interaction;
-          const idx = s.interactions.findIndex((x) => x.interactionId === item.interactionId);
-          if (idx === -1) {
-            updates.interactions = [item, ...s.interactions];
-          } else {
-            const next = [...s.interactions];
-            next[idx] = item;
-            updates.interactions = next;
+          const baseList = updates.interactions ?? s.interactions;
+          const baseSeqMap = updates.interactionLiveSeqById ?? s.interactionLiveSeqById;
+          const prevSeq = baseSeqMap[item.interactionId] ?? 0;
+          const idx = baseList.findIndex((x) => x.interactionId === item.interactionId);
+          const existing = idx >= 0 ? baseList[idx] : undefined;
+          // Ignore stale out-of-order replays whose updatedAt & sequence lag the already applied state.
+          if (
+            !existing ||
+            envelope.sequence >= prevSeq ||
+            item.updatedAt >= existing.updatedAt
+          ) {
+            updates.interactions =
+              idx === -1
+                ? [item, ...baseList]
+                : baseList.map((x, i) => (i === idx ? item : x));
+            updates.interactionLiveSeqById = {
+              ...baseSeqMap,
+              [item.interactionId]: Math.max(prevSeq, envelope.sequence),
+            };
           }
         }
       }

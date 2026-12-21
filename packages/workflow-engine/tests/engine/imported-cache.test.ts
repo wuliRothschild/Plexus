@@ -1319,3 +1319,72 @@ describe("导入缓存 — 缺失 transcriptSourceSessionId 仍保留已完成�
     await expect(engine.settled).resolves.toEqual({ status: "completed", artifact: "done" });
   });
 });
+
+describe("导入缓存 — 修订时修改 persona.model（禁止跨模型续跑 inFlight 与旧 pin 覆写）", () => {
+  it("0 条已完成 + inFlight 时修改 persona.model：放弃跨模型 inFlight 续跑，全新会话无 seed 且保留 worldToolCalls", async () => {
+    const cache = cacheOf([
+      [
+        "planner",
+        candidate([], {
+          persona: { name: "planner", model: "dsh/deepseek-v4.1-flash" },
+          inFlight: { inputHash: inputHash("step 1"), messageBoundary: 6 },
+          resolvedModel: "dsh:command-code-goat/deepseek/deepseek-v4.1-flash$max",
+        }),
+      ],
+    ]);
+    const { engine, driver, journal } = setup({ importedCache: cache });
+
+    const planner = engine.createActor("actor#1", "planner", {
+      model: "antigravity/gemini-helium-xhigh",
+    });
+    const p1 = engine.ask("ask#1", planner, "step 1");
+    await flush();
+
+    // 不得携带旧模型 inFlight seed；以无种子全新会话在新模型上起跑
+    expect(driver.sessionCreations).toHaveLength(1);
+    expect(driver.sessionSeeds[0]).toBeUndefined();
+    expect(driver.startAskCount()).toBe(1);
+
+    engine.askStats({ siteId: "ask#1", ordinal: 1 }, { tokens: 25, toolCalls: 2, turns: 1, worldToolCalls: 1 });
+    engine.askTurnEnded({ siteId: "ask#1", ordinal: 1 }, "new-model-answer");
+    await expect(p1).resolves.toBe("new-model-answer");
+    // 因未续跑旧转录，worldToolCalls 不被抹掉
+    expect(journal.getNode(RUN, "ask#1", 1)?.stats).toEqual({
+      tokens: 25,
+      toolCalls: 2,
+      turns: 1,
+      worldToolCalls: 1,
+    });
+  });
+
+  it("有已完成前缀 + inFlight 时修改 persona.model：已完成前缀仍缓存命中，后续 ask 放弃 inFlight 且种子不带旧 resolvedModel pin", async () => {
+    const cache = cacheOf([
+      [
+        "planner",
+        candidate([entry("step 1", "r1", 4)], {
+          persona: { name: "planner", model: "dsh/deepseek-v4.1-flash" },
+          inFlight: { inputHash: inputHash("step 2"), messageBoundary: 10 },
+          resolvedModel: "dsh:command-code-goat/deepseek/deepseek-v4.1-flash$max",
+        }),
+      ],
+    ]);
+    const { engine, driver } = setup({ importedCache: cache });
+
+    const planner = engine.createActor("actor#1", "planner", {
+      model: "antigravity/gemini-helium-xhigh",
+    });
+    await expect(engine.ask("ask#1", planner, "step 1")).resolves.toBe("r1");
+    expect(driver.startAskCount()).toBe(0);
+
+    const p2 = engine.ask("ask#2", planner, "step 2");
+    await flush();
+    expect(driver.sessionCreations).toHaveLength(1);
+    // 种子停在已完成前缀边界 4（而非 inFlight 的 10），且绝对不带旧模型 resolvedModel pin
+    expect(driver.sessionSeeds[0]).toEqual({
+      sourceSessionId: "sess-a",
+      messageCount: 4,
+    });
+    engine.askTurnEnded({ siteId: "ask#2", ordinal: 1 }, "r2-on-new-model");
+    await expect(p2).resolves.toBe("r2-on-new-model");
+  });
+});

@@ -20,7 +20,7 @@ import {
   usePlexusStore,
 } from "@plexus/ui";
 import { App } from "../src/App.js";
-import { createPlexusClient } from "../src/api/plexus-client.js";
+import { PlexusApiError, createPlexusClient } from "../src/api/plexus-client.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -295,5 +295,29 @@ describe("@plexus/web standalone workbench & single-file cards", () => {
     await expect(client.amendWorkflow("dwfrun_x", "return 1;")).rejects.toThrow(
       "503: Upstream unavailable",
     );
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: "already_resolved",
+          error: 'Interaction "esc_1" is already "cancelled"',
+          message: 'Interaction "esc_1" is already "cancelled"',
+          interaction: { interactionId: "esc_1", status: "cancelled" },
+        }),
+        { status: 409, headers: { "Content-Type": "application/json" } },
+      )) as typeof fetch;
+
+    let captured: unknown;
+    try {
+      await client.respondInteraction("esc_1", { outcome: "cancelled" });
+    } catch (err) {
+      captured = err;
+    }
+    expect(captured).toBeInstanceOf(PlexusApiError);
+    const apiErr = captured as PlexusApiError;
+    expect(apiErr.status).toBe(409);
+    expect(apiErr.code).toBe("already_resolved");
+    expect(apiErr.data?.interaction).toEqual({ interactionId: "esc_1", status: "cancelled" });
   });
 });

@@ -32,6 +32,13 @@ export interface BuildImportedCacheOptions {
    * and to recover pinned `resolvedModel` metadata from surviving ancestor sessions.
    */
   lookupSession?: (sessionId: string) => ImportedSessionLookupResult | undefined;
+  /**
+   * Optional canonical run-level `subagentModel` chosen for the successor run. When an actor has
+   * no explicit `persona.model` and this model differs from the predecessor actor's resolved model,
+   * completed entries remain cached while cross-model `inFlight` carry and stale `resolvedModel`
+   * pinning are suppressed.
+   */
+  nextSubagentModel?: string;
 }
 
 interface ResolvedActorProvenance {
@@ -204,6 +211,13 @@ export function buildImportedCacheFromJournal(
       opts?.lookupSession,
     );
 
+    const nextSubagentModel = opts?.nextSubagentModel?.trim() || undefined;
+    const runLevelModelChanged =
+      !actor.persona.model &&
+      nextSubagentModel !== undefined &&
+      provenance.resolvedModel !== undefined &&
+      provenance.resolvedModel.trim() !== nextSubagentModel;
+
     const entries: ImportedAskEntry[] = [];
     let inFlight: ImportedInFlightAsk | undefined;
 
@@ -223,7 +237,12 @@ export function buildImportedCacheFromJournal(
           ...(n.stats ? { stats: n.stats } : {}),
           messageBoundary: n.messageBoundary,
         });
-      } else if (n.status === "running" && provenance.fromImmediatePredecessor && provenance.sessionId) {
+      } else if (
+        n.status === "running" &&
+        !runLevelModelChanged &&
+        provenance.fromImmediatePredecessor &&
+        provenance.sessionId
+      ) {
         const prevBoundary = entries.length > 0 ? entries[entries.length - 1]!.messageBoundary : 0;
         inFlight = {
           inputHash: n.inputHash,
@@ -242,7 +261,9 @@ export function buildImportedCacheFromJournal(
       entries,
       ...(inFlight ? { inFlight } : {}),
       ...(provenance.sessionId ? { transcriptSourceSessionId: provenance.sessionId } : {}),
-      ...(provenance.resolvedModel ? { resolvedModel: provenance.resolvedModel } : {}),
+      ...(!runLevelModelChanged && provenance.resolvedModel
+        ? { resolvedModel: provenance.resolvedModel }
+        : {}),
     });
   }
 

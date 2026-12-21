@@ -4,7 +4,7 @@ import React from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InteractionRequest } from "@plexus/protocol";
-import { NeedsYouView } from "../src/index.js";
+import { NeedsYouView, usePlexusStore } from "../src/index.js";
 
 afterEach(() => {
   cleanup();
@@ -241,5 +241,68 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
     expect(screen.queryByRole("button", { name: "拒绝 / 取消" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "提醒主代理" }));
     expect(onNudgeHole).toHaveBeenCalledWith("dwfrun-1", "hole#abc");
+  });
+
+  it("prevents stale snapshots from reviving cancelled interactions and syncs escalation.resolved onto mirrored broker_escalation entries", () => {
+    const baseTime = 1_797_842_172_450;
+    const escalatedItem: InteractionRequest = {
+      interactionId: "esc_sticky_1",
+      scope: "run:dwfrun_test",
+      sourceKind: "broker_escalation",
+      sessionId: "actor#21@5",
+      actorName: "Reviewer-5",
+      title: "Escalation from Reviewer-5",
+      prompt: "Paused on provider error",
+      status: "escalated",
+      createdAt: baseTime,
+      updatedAt: baseTime,
+    };
+    const cancelledItem: InteractionRequest = {
+      ...escalatedItem,
+      status: "cancelled",
+      decision: { outcome: "cancelled", reason: "All sibling tasks finished" },
+      updatedAt: baseTime + 15_000,
+      resolvedAt: baseTime + 15_000,
+    };
+
+    usePlexusStore.setState({ interactions: [], interactionLiveSeqById: {}, escalations: [] });
+
+    // Live bus raises escalation at seq 100 and cancels it at seq 130.
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 100,
+      scope: "run:dwfrun_test",
+      type: "interaction.raised",
+      payload: { interaction: escalatedItem },
+      createdAt: baseTime,
+    });
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 130,
+      scope: "run:dwfrun_test",
+      type: "interaction.resolved",
+      payload: { interaction: cancelledItem },
+      createdAt: baseTime + 15_000,
+    });
+    expect(usePlexusStore.getState().interactions[0]?.status).toBe("cancelled");
+
+    // In-flight snapshot captured at older watermark seq 110 arrives late with stale "escalated" copy.
+    usePlexusStore.getState().setInteractions([escalatedItem], 110);
+    // Monotonic merge MUST preserve the newer "cancelled" state!
+    expect(usePlexusStore.getState().interactions[0]?.status).toBe("cancelled");
+
+    // Also verify escalation.resolved directly transitions a mirrored pending/escalated interaction.
+    usePlexusStore.setState({ interactions: [escalatedItem], interactionLiveSeqById: {} });
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 200,
+      scope: "run:dwfrun_test",
+      type: "escalation.resolved",
+      payload: {
+        qid: "esc_sticky_1",
+        answer: "Cancelled by system",
+        answeredAt: baseTime + 20_000,
+        cancelled: true,
+      },
+      createdAt: baseTime + 20_000,
+    });
+    expect(usePlexusStore.getState().interactions[0]?.status).toBe("cancelled");
   });
 });
