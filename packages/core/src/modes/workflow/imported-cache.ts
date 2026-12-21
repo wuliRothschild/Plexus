@@ -1,5 +1,6 @@
 import {
   inputHash,
+  type ActorRecord,
   type ImportedActorCandidate,
   type ImportedAskEntry,
   type ImportedInFlightAsk,
@@ -19,38 +20,111 @@ export class AmendPredecessorError extends Error {
   }
 }
 
-function resolveActorTranscriptSource(
+export interface ImportedSessionLookupResult {
+  exists: boolean;
+  resolvedModel?: string;
+}
+
+export interface BuildImportedCacheOptions {
+  /**
+   * Optional session registry lookup used to validate transcript session IDs recovered from
+   * historical `node-settled` events when an intermediate predecessor run has been deleted,
+   * and to recover pinned `resolvedModel` metadata from surviving ancestor sessions.
+   */
+  lookupSession?: (sessionId: string) => ImportedSessionLookupResult | undefined;
+}
+
+interface ResolvedActorProvenance {
+  sessionId?: string;
+  fromImmediatePredecessor: boolean;
+  resolvedModel?: string;
+}
+
+function resolveActorProvenance(
   journal: JournalStorePort,
   startRunId: string,
-  actorName: string,
-): { sessionId: string; fromImmediatePredecessor: boolean } | undefined {
-  let cursor: string | undefined = startRunId;
-  let hop = 0;
-  const visited = new Set<string>();
+  actor: ActorRecord,
+  eventSourceSessionId: string | undefined,
+  lookupSession?: (sessionId: string) => ImportedSessionLookupResult | undefined,
+): ResolvedActorProvenance {
+  let resolvedModel = actor.resolvedModel;
+
+  // 1. Immediate predecessor owns a live session for this actor.
+  if (typeof actor.sessionId === "string" && actor.sessionId.trim().length > 0) {
+    return {
+      sessionId: actor.sessionId.trim(),
+      fromImmediatePredecessor: true,
+      ...(resolvedModel ? { resolvedModel } : {}),
+    };
+  }
+
+  // 2. Walk any surviving `resumed_from` ancestor chain to find an existing live session & pinned model.
+  let sessionId: string | undefined;
+  const startRun = journal.getRun(startRunId);
+  let cursor: string | undefined = startRun?.resumedFrom;
+  const visited = new Set<string>([startRunId]);
   while (cursor && !visited.has(cursor)) {
     visited.add(cursor);
-    const matches = journal.listActors(cursor, { name: actorName, withPersona: false });
-    const withSession = matches.find((a) => typeof a.sessionId === "string");
-    if (withSession?.sessionId) {
-      return {
-        sessionId: withSession.sessionId,
-        fromImmediatePredecessor: hop === 0,
-      };
+    const ancestorRun = journal.getRun(cursor);
+    if (!ancestorRun) {
+      // Intermediate predecessor was deleted; stop chain walk cleanly and rely on self-contained facts below.
+      break;
     }
-    const run = journal.getRun(cursor);
-    cursor = run?.resumedFrom;
-    hop += 1;
+    const matches = journal.listActors(cursor, { name: actor.name, withPersona: false });
+    if (!resolvedModel) {
+      const withModel = matches.find((a) => typeof a.resolvedModel === "string" && a.resolvedModel.trim().length > 0);
+      if (withModel?.resolvedModel) {
+        resolvedModel = withModel.resolvedModel;
+      }
+    }
+    if (!sessionId) {
+      const withSession = matches.find((a) => typeof a.sessionId === "string" && a.sessionId.trim().length > 0);
+      if (withSession?.sessionId) {
+        sessionId = withSession.sessionId.trim();
+        if (!resolvedModel && withSession.resolvedModel) {
+          resolvedModel = withSession.resolvedModel;
+        }
+        break;
+      }
+    }
+    cursor = ancestorRun.resumedFrom;
   }
-  return undefined;
+
+  // 3. Fallback to `sourceSessionId` recorded directly on this run's own cached `node-settled` events
+  //    (preserves surviving ancestor transcript links even if an intermediate run was deleted).
+  if (!sessionId && eventSourceSessionId) {
+    if (lookupSession) {
+      const looked = lookupSession(eventSourceSessionId);
+      if (looked?.exists) {
+        sessionId = eventSourceSessionId;
+        if (!resolvedModel && looked.resolvedModel) {
+          resolvedModel = looked.resolvedModel;
+        }
+      }
+    } else {
+      sessionId = eventSourceSessionId;
+    }
+  }
+
+  // 4. Even if no live ancestor transcript session remains, return provenance without sessionId
+  //    so completed `entries` in this run's own journal are NEVER silently discarded.
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    fromImmediatePredecessor: false,
+    ...(resolvedModel ? { resolvedModel } : {}),
+  };
 }
 
 /**
  * Reconstructs `ImportedRunCache` deterministically from a predecessor run's SQLite journal.
- * Fails loudly if a completed ask node is missing its `messageBoundary` marker.
+ * Fails loudly if the target predecessor run does not exist or a completed ask node is missing
+ * its `messageBoundary` marker. Completed ask entries remain fully importable even when an
+ * earlier ancestor run or its transcript session was deleted.
  */
 export function buildImportedCacheFromJournal(
   journal: JournalStorePort,
   predecessorRunId: string,
+  opts?: BuildImportedCacheOptions,
 ): { importedCache: ImportedRunCache; inheritedTokens: number } {
   const pred = journal.getRun(predecessorRunId);
   if (!pred) {
@@ -62,6 +136,25 @@ export function buildImportedCacheFromJournal(
 
   const allActors = journal.listActors(predecessorRunId, { withPersona: true });
   const nodes = journal.listNodes(predecessorRunId, { kinds: "all", withResult: true });
+
+  // Recover cached `sourceSessionId` provenance from this run's own durable `node-settled` events
+  // in a single scan so deleting an intermediate predecessor never severs surviving ancestor links.
+  const eventSourceSessionByActor = new Map<string, string>();
+  for (const stored of journal.listEvents(predecessorRunId, {
+    types: ["node-settled"],
+    reportItems: "all",
+  })) {
+    const ev = stored.event;
+    if (
+      ev.type === "node-settled" &&
+      ev.cached === true &&
+      ev.actor &&
+      typeof ev.sourceSessionId === "string" &&
+      ev.sourceSessionId.trim().length > 0
+    ) {
+      eventSourceSessionByActor.set(`${ev.actor.siteId}@${ev.actor.ordinal}`, ev.sourceSessionId.trim());
+    }
+  }
 
   // Group nodes by (actorSiteId, actorOrdinal).
   const nodesByActorKey = new Map<string, NodeRecord[]>();
@@ -98,12 +191,18 @@ export function buildImportedCacheFromJournal(
   const actors = new Map<string, ImportedActorCandidate>();
   for (const actor of allActors) {
     if (!actor.name || nameCounts.get(actor.name) !== 1 || !actor.persona) continue;
-    const actorNodes = (nodesByActorKey.get(`${actor.siteId}@${actor.ordinal}`) ?? []).sort(
+    const actorKey = `${actor.siteId}@${actor.ordinal}`;
+    const actorNodes = (nodesByActorKey.get(actorKey) ?? []).sort(
       (a, b) => (a.actorSeq ?? 0) - (b.actorSeq ?? 0),
     );
 
-    const source = resolveActorTranscriptSource(journal, predecessorRunId, actor.name);
-    if (!source) continue;
+    const provenance = resolveActorProvenance(
+      journal,
+      predecessorRunId,
+      actor,
+      eventSourceSessionByActor.get(actorKey),
+      opts?.lookupSession,
+    );
 
     const entries: ImportedAskEntry[] = [];
     let inFlight: ImportedInFlightAsk | undefined;
@@ -124,7 +223,7 @@ export function buildImportedCacheFromJournal(
           ...(n.stats ? { stats: n.stats } : {}),
           messageBoundary: n.messageBoundary,
         });
-      } else if (n.status === "running" && source.fromImmediatePredecessor) {
+      } else if (n.status === "running" && provenance.fromImmediatePredecessor && provenance.sessionId) {
         const prevBoundary = entries.length > 0 ? entries[entries.length - 1]!.messageBoundary : 0;
         inFlight = {
           inputHash: n.inputHash,
@@ -136,12 +235,14 @@ export function buildImportedCacheFromJournal(
       }
     }
 
+    if (entries.length === 0 && inFlight === undefined) continue;
+
     actors.set(actor.name, {
       persona: actor.persona,
       entries,
       ...(inFlight ? { inFlight } : {}),
-      transcriptSourceSessionId: source.sessionId,
-      ...(actor.resolvedModel ? { resolvedModel: actor.resolvedModel } : {}),
+      ...(provenance.sessionId ? { transcriptSourceSessionId: provenance.sessionId } : {}),
+      ...(provenance.resolvedModel ? { resolvedModel: provenance.resolvedModel } : {}),
     });
   }
 

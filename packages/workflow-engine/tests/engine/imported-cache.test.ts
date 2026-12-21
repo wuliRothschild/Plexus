@@ -1264,3 +1264,58 @@ describe("导入缓存 — 用量沿 lineage 累计（docs/execution-engine.md�
     engine.stop("user");
   });
 });
+
+describe("导入缓存 — 缺失 transcriptSourceSessionId 仍保留已完成条目命中", () => {
+  it("无前驱转录源时已完成条目零 driver 命中，分歧时退化为无种子新建会话且不续跑 inFlight", async () => {
+    const cache = cacheOf([
+      [
+        "planner",
+        candidate(
+          [
+            entry("step 1", "r1", 4, { tokens: 12, toolCalls: 0, turns: 1 }),
+            entry("step 2", "r2", 8),
+          ],
+          {
+            transcriptSourceSessionId: undefined,
+            inFlight: { inputHash: inputHash("step 3"), messageBoundary: 10 },
+          },
+        ),
+      ],
+    ]);
+    const { engine, driver, journal } = setup({ importedCache: cache });
+
+    const planner = engine.createActor("actor#1", "planner");
+    const p1 = engine.ask("ask#1", planner, "step 1");
+    await flush();
+    await expect(p1).resolves.toBe("r1");
+
+    // 命中缓存：零 driver 调用，不写悬空 sourceSessionId，messageBoundary 完整保留。
+    expect(driver.sessionCreations).toHaveLength(0);
+    expect(driver.startAskCount()).toBe(0);
+    const settled = driver.eventsOfType("node-settled");
+    expect(settled).toHaveLength(1);
+    expect(settled[0]).toMatchObject({
+      cached: true,
+      actorSeq: 0,
+      instructionsHead: "step 1",
+    });
+    expect(settled[0]?.sourceSessionId).toBeUndefined();
+    expect(journal.getNode(RUN, "ask#1", 1)).toMatchObject({
+      status: "completed",
+      result: "r1",
+      messageBoundary: 4,
+    });
+
+    // 第二步分歧：由于无存活转录源，新建 live 会话时 seed 为 undefined（绝不传 undefined sourceSessionId）。
+    const p2 = engine.ask("ask#2", planner, "step 2 revised");
+    await flush();
+    expect(driver.sessionCreations).toHaveLength(1);
+    expect(driver.sessionCreations[0]?.seed).toBeUndefined();
+    expect(driver.startAskCount()).toBe(1);
+    engine.askTurnEnded({ siteId: "ask#2", ordinal: 1 }, "live-r2");
+    await expect(p2).resolves.toBe("live-r2");
+
+    engine.complete("done");
+    await expect(engine.settled).resolves.toEqual({ status: "completed", artifact: "done" });
+  });
+});

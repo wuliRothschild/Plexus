@@ -402,7 +402,24 @@ export function createPlexusClient(
     });
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`${res.status}: ${text}`);
+      let detail = text.trim();
+      if (detail) {
+        try {
+          const parsed = JSON.parse(detail) as { message?: unknown; error?: unknown };
+          const extracted =
+            typeof parsed.message === "string" && parsed.message.trim().length > 0
+              ? parsed.message.trim()
+              : typeof parsed.error === "string" && parsed.error.trim().length > 0
+                ? parsed.error.trim()
+                : undefined;
+          if (extracted) {
+            detail = extracted;
+          }
+        } catch {
+          // Non-JSON response body; preserve raw text.
+        }
+      }
+      throw new Error(detail ? `${res.status}: ${detail}` : `HTTP ${res.status}`);
     }
     return (text ? JSON.parse(text) : {}) as T;
   }

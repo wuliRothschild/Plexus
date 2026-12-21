@@ -797,6 +797,7 @@ body,
 }
 
 .plexus-agy-pane-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -6500,26 +6501,57 @@ tr.plexus-sortable-item[data-drag-edge="after"] > td {
   color: var(--plexus-muted);
 }
 
-/* Status note toast polish */
+/* Status note toast polish (viewport-anchored above scrollable panes) */
+.plexus-status-toast-dock {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  width: min(620px, calc(100% - 28px));
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+}
+
 .plexus-status-toast {
+  pointer-events: auto;
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 12px;
-  border-radius: 9px;
+  padding: 9px 12px;
+  border-radius: 10px;
   border: 1px solid var(--plexus-border-strong);
   border-left: 3px solid var(--plexus-accent);
-  background: var(--plexus-card);
-  box-shadow: var(--plexus-shadow-sm);
+  background: color-mix(in srgb, var(--plexus-card) 92%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--plexus-shadow-md, 0 10px 28px rgba(0, 0, 0, 0.34));
   font-size: 12px;
+  line-height: 1.45;
   color: var(--plexus-text);
-  margin-bottom: 10px;
   flex-shrink: 0;
 }
 
-.plexus-agy-main-scroll.is-viewport-locked .plexus-status-toast {
-  margin: 8px 14px 0;
+.plexus-status-toast.is-error {
+  border-color: color-mix(in srgb, var(--plexus-danger) 48%, var(--plexus-border-strong));
+  border-left-color: var(--plexus-danger);
+  background: color-mix(in srgb, var(--plexus-danger) 12%, var(--plexus-card));
+}
+
+.plexus-status-toast-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.plexus-status-toast-icon {
+  color: var(--plexus-danger);
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 /* Cascading Runtime -> Model -> Effort Selector */

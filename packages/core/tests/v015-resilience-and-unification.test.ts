@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import type {
-  AdapterCapabilities,
-  HarnessAdapter,
-  RuntimeDriver,
-  SessionRecord,
-  TurnOutcome,
+import {
+  formatModelRef,
+  type AdapterCapabilities,
+  type HarnessAdapter,
+  type RuntimeDriver,
+  type SessionRecord,
+  type TurnOutcome,
 } from "@plexus/protocol";
 import {
   GroupService,
@@ -17,6 +18,7 @@ import {
   ResourcePoolRegistry,
   TeamworkService,
   WorkflowRunService,
+  buildImportedCacheFromJournal,
   registerWorkflowRoutes,
   resolvePlexusPaths,
 } from "../src/index.js";
@@ -509,4 +511,300 @@ return out;
     expect(branchJson.entries.some((e) => e.kind === "reasoning")).toBe(true);
     expect(branchJson.entries.some((e) => e.kind === "text" && e.text === "Final answer later")).toBe(false);
   });
+
+  it("keeps successor runs resumable and amendable with 100% cache preservation after deleting superseded predecessors (clean deleteRun + legacy orphaned DB) and returns structured HTTP errors", async () => {
+    const home = makeTempHome();
+    const { daemon, workflows } = createIsolatedDaemon(home);
+
+    const callsByPrompt = new Map<string, number>();
+    let failStepD = false;
+
+    daemon.registerAdapter(
+      makeAdapter({
+        harnessId: "codex",
+        onTurn: async ({ prompt }) => {
+          const match = /STEP:([A-Z0-9_-]+)/.exec(prompt);
+          const key = match?.[1] ?? "OTHER";
+          callsByPrompt.set(key, (callsByPrompt.get(key) ?? 0) + 1);
+          if (key === "D" && failStepD) {
+            return {
+              status: "failed",
+              error: "429 Too Many Requests: quota exhausted",
+            };
+          }
+          return {
+            status: "completed",
+            text: `RESULT_${key}`,
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          };
+        },
+      }),
+      "codex",
+    );
+    await daemon.start();
+
+    const waitForRunStatus = async (runId: string, targets: string[], timeoutMs = 15_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const rec = daemon.journal.getRun(runId);
+        if (rec && targets.includes(rec.status)) return rec;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for ${runId} to reach ${targets.join("/")}; got ${daemon.journal.getRun(runId)?.status}`);
+    };
+
+    const scriptR0 = `
+      const a = agent("actorA", { model: model("codex/gpt-5") });
+      const rA = await a.ask("STEP:A");
+      const b = agent("actorB", { model: model("codex/gpt-5") });
+      const rB = await b.ask("STEP:B");
+      return { rA, rB };
+    `;
+    const scriptR1 = `
+      const a = agent("actorA", { model: model("codex/gpt-5") });
+      const rA = await a.ask("STEP:A");
+      const c = agent("actorC", { model: model("codex/gpt-5") });
+      const rC = await c.ask("STEP:C");
+      return { rA, rC };
+    `;
+    const scriptR2 = `
+      const a = agent("actorA", { model: model("codex/gpt-5") });
+      const rA = await a.ask("STEP:A");
+      const c = agent("actorC", { model: model("codex/gpt-5") });
+      const rC = await c.ask("STEP:C");
+      const d = agent("actorD", { model: model("codex/gpt-5") });
+      const rD = await d.ask("STEP:D");
+      return { rA, rC, rD };
+    `;
+    const scriptR3 = `
+      const a = agent("actorA", { model: model("codex/gpt-5") });
+      const rA = await a.ask("STEP:A");
+      const c = agent("actorC", { model: model("codex/gpt-5") });
+      const rC = await c.ask("STEP:C");
+      const d = agent("actorD", { model: model("codex/gpt-5") });
+      const rD = await d.ask("STEP:D");
+      const e = agent("actorE", { model: model("codex/gpt-5") });
+      const rE = await e.ask("STEP:E");
+      return { rA, rC, rD, rE };
+    `;
+
+    // ------------------------------------------------------------------
+    // Scenario 1: R0 -> amend -> R1 -> amend -> R2 (provider stop) -> deleteRun(R1) -> resume(R2) -> amend(R2)->R3
+    // ------------------------------------------------------------------
+    const r0Handle = await workflows.launch({
+      scriptText: scriptR0,
+      cwd: home,
+      name: "Chain R0",
+      confirmed: true,
+    });
+    expect((await r0Handle.settled).status).toBe("completed");
+    expect(callsByPrompt.get("A")).toBe(1);
+    expect(callsByPrompt.get("B")).toBe(1);
+
+    const r1Handle = await workflows.amend(r0Handle.runId, scriptR1, { name: "Chain R1" });
+    expect((await r1Handle.settled).status).toBe("completed");
+    expect(callsByPrompt.get("A")).toBe(1); // Cache hit from R0
+    expect(callsByPrompt.get("C")).toBe(1); // Executed live in R1
+
+    failStepD = true;
+    const r2Handle = await workflows.amend(r1Handle.runId, scriptR2, { name: "Chain R2" });
+    const r2Stopped = await r2Handle.settled;
+    expect(r2Stopped.status).toBe("stopped");
+    expect(daemon.journal.getRun(r2Handle.runId)?.stopReason).toBe("provider");
+    expect(callsByPrompt.get("A")).toBe(1); // Cached in R2
+    expect(callsByPrompt.get("C")).toBe(1); // Cached in R2
+    expect(callsByPrompt.get("D")).toBe(1); // Hit provider stop
+
+    // Delete superseded middle run R1 via HTTP DELETE
+    const delRes = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(r1Handle.runId)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${daemon.bearerToken}` },
+      },
+    );
+    expect(delRes.status).toBe(200);
+
+    // Verify clean lineage detachment and resolvedModel backfill without hijacking session_id
+    expect(daemon.journal.getRun(r1Handle.runId)).toBeUndefined();
+    expect(daemon.journal.getRun(r2Handle.runId)?.resumedFrom).toBeUndefined();
+    expect(daemon.journal.getRun(r0Handle.runId)?.supersededBy).toBeUndefined();
+    const r2ActorsAfterDel = daemon.journal.listActors(r2Handle.runId, { withPersona: false });
+    const r2ActorA = r2ActorsAfterDel.find((a) => a.name === "actorA");
+    const r2ActorC = r2ActorsAfterDel.find((a) => a.name === "actorC");
+    expect(r2ActorA?.sessionId).toBeUndefined();
+    expect(r2ActorA?.resolvedModel).toBe("codex:codex/gpt-5");
+    expect(r2ActorC?.sessionId).toBeUndefined();
+    expect(r2ActorC?.resolvedModel).toBe("codex:codex/gpt-5");
+
+    // Resume R2 after R1 deletion: must return 202 (never 400 PredecessorNotFound) and replay A & C from cache!
+    failStepD = false;
+    const resumeR2Res = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(r2Handle.runId)}/resume`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+    expect(resumeR2Res.status).toBe(202);
+    await waitForRunStatus(r2Handle.runId, ["completed"]);
+    expect(callsByPrompt.get("A")).toBe(1); // Still 1!
+    expect(callsByPrompt.get("C")).toBe(1); // Still 1!
+    expect(callsByPrompt.get("D")).toBe(2); // Retried once and succeeded
+
+    // Amend R2 -> R3 after R1 was deleted: must preserve 100% of A, C, and D cache entries!
+    const amendR2Res = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(r2Handle.runId)}/amend`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ scriptText: scriptR3, name: "Chain R3" }),
+      },
+    );
+    expect(amendR2Res.status).toBe(202);
+    const amendR2Json = (await amendR2Res.json()) as { ok: boolean; runId: string };
+    expect(amendR2Json.ok).toBe(true);
+    await waitForRunStatus(amendR2Json.runId, ["completed"]);
+    expect(callsByPrompt.get("A")).toBe(1); // Still 1!
+    expect(callsByPrompt.get("C")).toBe(1); // Still 1!
+    expect(callsByPrompt.get("D")).toBe(2); // Still 2!
+    expect(callsByPrompt.get("E")).toBe(1); // Only new actor E ran live!
+
+    // ------------------------------------------------------------------
+    // Scenario 2: Legacy already-orphaned DB (raw SQL deleted L1 leaving L2.resumed_from dangling & dwf_actor.resolved_model NULL)
+    // ------------------------------------------------------------------
+    callsByPrompt.clear();
+    const l0 = await workflows.launch({
+      scriptText: scriptR0,
+      cwd: home,
+      name: "Legacy L0",
+      confirmed: true,
+    });
+    expect((await l0.settled).status).toBe("completed");
+    const l1 = await workflows.amend(l0.runId, scriptR1, { name: "Legacy L1" });
+    expect((await l1.settled).status).toBe("completed");
+
+    failStepD = true;
+    const l2 = await workflows.amend(l1.runId, scriptR2, { name: "Legacy L2" });
+    expect((await l2.settled).status).toBe("stopped");
+    expect(callsByPrompt.get("A")).toBe(1);
+    expect(callsByPrompt.get("C")).toBe(1);
+    expect(callsByPrompt.get("D")).toBe(1);
+
+    // Simulate legacy deleteRun(L1) by deleting L1 directly in SQL without detaching L2.resumed_from or backfilling L2 actors.
+    daemon.db.run(`DELETE FROM dwf_run WHERE run_id = ?`, l1.runId);
+    daemon.db.run(`DELETE FROM plexus_sessions WHERE scope_id = ?`, `run:${l1.runId}`);
+    expect(daemon.journal.getRun(l2.runId)?.resumedFrom).toBe(l1.runId);
+
+    // Verify buildImportedCacheFromJournal on legacy orphaned L2 preserves BOTH actorA (recovering L0's live session & model) AND actorC (deleted L1 session, entries intact)!
+    const builtL2 = buildImportedCacheFromJournal(daemon.journal, l2.runId, {
+      lookupSession: (sid) => {
+        const s = daemon.sessions.get(sid);
+        if (!s) return { exists: false };
+        const mt = s.modelTarget;
+        const resolvedModel = mt?.modelId
+          ? formatModelRef({
+              ...(mt.harnessId ? { harnessId: mt.harnessId } : { harnessId: s.harnessId }),
+              ...(mt.providerId ? { providerId: mt.providerId } : {}),
+              modelId: mt.modelId,
+            })
+          : undefined;
+        return { exists: true, ...(resolvedModel ? { resolvedModel } : {}) };
+      },
+    });
+    const candA = builtL2.importedCache.actors.get("actorA");
+    const candC = builtL2.importedCache.actors.get("actorC");
+    expect(candA?.entries).toHaveLength(1);
+    expect(candA?.transcriptSourceSessionId).toContain(l0.runId);
+    expect(candA?.resolvedModel).toBe("codex:codex/gpt-5");
+    expect(candC?.entries).toHaveLength(1);
+    expect(candC?.transcriptSourceSessionId).toBeUndefined(); // Deleted L1 session is not emitted as a broken link
+
+    // Resume legacy orphaned L2 via HTTP POST /resume -> 202 (never 400!)
+    failStepD = false;
+    const resumeL2Res = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(l2.runId)}/resume`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+    expect(resumeL2Res.status).toBe(202);
+    await waitForRunStatus(l2.runId, ["completed"]);
+    expect(callsByPrompt.get("A")).toBe(1); // Zero redundant runs!
+    expect(callsByPrompt.get("C")).toBe(1); // Zero redundant runs!
+    expect(callsByPrompt.get("D")).toBe(2);
+
+    // Amend legacy orphaned L2 -> L3 -> 202 with 100% cache preservation!
+    const amendL2Res = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(l2.runId)}/amend`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ scriptText: scriptR3, name: "Legacy L3" }),
+      },
+    );
+    expect(amendL2Res.status).toBe(202);
+    const amendL2Json = (await amendL2Res.json()) as { ok: boolean; runId: string };
+    await waitForRunStatus(amendL2Json.runId, ["completed"]);
+    expect(callsByPrompt.get("A")).toBe(1);
+    expect(callsByPrompt.get("C")).toBe(1);
+    expect(callsByPrompt.get("D")).toBe(2);
+    expect(callsByPrompt.get("E")).toBe(1);
+
+    // ------------------------------------------------------------------
+    // Scenario 3: Structured HTTP error payloads on /resume and /amend
+    // ------------------------------------------------------------------
+    const missingResume = await fetch(
+      `${daemon.url}/api/workflows/dwfrun_nonexistent/resume`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+    expect(missingResume.status).toBe(404);
+    expect(await missingResume.json()).toMatchObject({
+      ok: false,
+      code: "not_found",
+      error: expect.stringContaining("not found"),
+      message: expect.stringContaining("not found"),
+    });
+
+    const missingAmend = await fetch(
+      `${daemon.url}/api/workflows/dwfrun_nonexistent/amend`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ scriptText: scriptR0 }),
+      },
+    );
+    expect(missingAmend.status).toBe(404);
+    expect(await missingAmend.json()).toMatchObject({
+      ok: false,
+      code: "PredecessorNotFound",
+      error: expect.stringContaining("not found"),
+      message: expect.stringContaining("not found"),
+    });
+  }, 30_000);
 });

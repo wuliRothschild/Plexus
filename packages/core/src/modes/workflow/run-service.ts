@@ -4,6 +4,7 @@ import {
   WORKFLOW_RUNS_LIMITS,
   classifyRuntimeError,
   detectProviderErrorBannerInText,
+  formatModelRef,
   isPausableProviderErrorKind,
   type HarnessAdapter,
   type PermissionPolicy,
@@ -13,6 +14,7 @@ import {
   canonicalJson,
   didLastReplayViolateSettleOrder,
   refToString,
+  type ImportedRunCache,
   type JournalStorePort,
   type JsonSchema,
   type PersonaSpec,
@@ -41,7 +43,7 @@ import {
   resolveOwningAdapterAndTarget,
   validateModelReasoningSupport,
 } from "./driver.js";
-import { buildImportedCacheFromJournal } from "./imported-cache.js";
+import { AmendPredecessorError, buildImportedCacheFromJournal } from "./imported-cache.js";
 import {
   overlayActorResolvedModels,
   projectColdRunState as projectColdWorkflowRunState,
@@ -58,7 +60,8 @@ export type ResumeRejectedCode =
   | "superseded"
   | "script_changed"
   | "args_changed"
-  | "model_unavailable";
+  | "model_unavailable"
+  | "predecessor_invalid";
 
 export const DEFAULT_WORKFLOW_CONCURRENCY = 4;
 
@@ -666,9 +669,30 @@ export class WorkflowRunService {
       }
     }
 
-    const imported = run.resumedFrom
-      ? buildImportedCacheFromJournal(this.daemon.journal, run.resumedFrom)
-      : undefined;
+    // If this run was amended from an earlier predecessor that still exists, rebuild its imported
+    // cache so unreached downstream stages can still hit predecessor results. If that predecessor
+    // was already deleted, resume MUST still proceed cleanly from this run's own self-contained journal.
+    let imported: { importedCache: ImportedRunCache; inheritedTokens: number } | undefined;
+    if (run.resumedFrom && this.daemon.journal.getRun(run.resumedFrom)) {
+      try {
+        imported = buildImportedCacheFromJournal(this.daemon.journal, run.resumedFrom, {
+          lookupSession: (sid) => this.lookupImportedSession(sid),
+        });
+      } catch (err) {
+        if (err instanceof AmendPredecessorError) {
+          if (err.code !== "PredecessorNotFound") {
+            return {
+              ok: false,
+              code: "predecessor_invalid",
+              message: err.message,
+            };
+          }
+          imported = undefined;
+        } else {
+          throw err;
+        }
+      }
+    }
 
     const subagentModel = this.getEffectiveSubagentModel(runId);
 
@@ -687,7 +711,7 @@ export class WorkflowRunService {
       defaultModel: opts.defaultModel,
       permissionPolicy: this.daemon.getInheritedHostPermissionPolicy(),
       maxConcurrency: opts.maxConcurrency ?? run.caps.maxConcurrency,
-      resumedFrom: run.resumedFrom,
+      ...(imported ? { resumedFrom: run.resumedFrom } : {}),
       importedCache: imported?.importedCache,
       inheritedTokens: run.spentTokens,
       timeoutMs: opts.timeoutMs,
@@ -720,7 +744,10 @@ export class WorkflowRunService {
 
     const pred = this.daemon.journal.getRun(predecessorRunId);
     if (!pred) {
-      throw new Error(`Predecessor run "${predecessorRunId}" not found`);
+      throw new AmendPredecessorError(
+        "PredecessorNotFound",
+        `Predecessor run "${predecessorRunId}" not found for amend`,
+      );
     }
     const resolvedScriptText = newScriptText !== undefined ? newScriptText : pred.scriptText;
     if (!resolvedScriptText?.trim()) {
@@ -743,6 +770,9 @@ export class WorkflowRunService {
     const { importedCache, inheritedTokens } = buildImportedCacheFromJournal(
       this.daemon.journal,
       predecessorRunId,
+      {
+        lookupSession: (sid) => this.lookupImportedSession(sid),
+      },
     );
 
     const prepared = await this.prepare({
@@ -912,10 +942,19 @@ export class WorkflowRunService {
     if (!deleted) return false;
 
     this.runGraphs.delete(runId);
-    if (this.liveProjectionState.runs.some((r) => r.runId === runId)) {
+    const projectionChanged = this.liveProjectionState.runs.some(
+      (r) => r.runId === runId || r.resumedFrom === runId,
+    );
+    if (projectionChanged) {
       this.liveProjectionState = {
         revision: this.liveProjectionState.revision + 1,
-        runs: this.liveProjectionState.runs.filter((r) => r.runId !== runId),
+        runs: this.liveProjectionState.runs
+          .filter((r) => r.runId !== runId)
+          .map((r) => {
+            if (r.resumedFrom !== runId) return r;
+            const { resumedFrom: _detached, ...rest } = r;
+            return rest;
+          }),
       };
     }
     this.daemon.bus.publish({
@@ -924,6 +963,33 @@ export class WorkflowRunService {
       payload: { runId },
     });
     return true;
+  }
+
+  private lookupImportedSession(
+    sessionId: string,
+  ): { exists: boolean; resolvedModel?: string } {
+    if (!this.daemon.db.isOpen) return { exists: false };
+    const rec = this.daemon.sessions.get(sessionId);
+    if (!rec) return { exists: false };
+    const mt = rec.modelTarget;
+    const resolvedModel = mt?.modelId
+      ? formatModelRef({
+          ...(mt.harnessId
+            ? { harnessId: mt.harnessId }
+            : rec.harnessId
+              ? { harnessId: rec.harnessId }
+              : {}),
+          ...(mt.providerId ? { providerId: mt.providerId } : {}),
+          modelId: mt.modelId,
+          ...(mt.thinking?.mode === "effort" && mt.thinking.effort
+            ? { effort: mt.thinking.effort }
+            : {}),
+        })
+      : undefined;
+    return {
+      exists: true,
+      ...(resolvedModel ? { resolvedModel } : {}),
+    };
   }
 
   async updateSettings(

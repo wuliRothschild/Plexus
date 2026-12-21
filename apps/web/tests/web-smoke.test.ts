@@ -20,6 +20,7 @@ import {
   usePlexusStore,
 } from "@plexus/ui";
 import { App } from "../src/App.js";
+import { createPlexusClient } from "../src/api/plexus-client.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -260,5 +261,39 @@ describe("@plexus/web standalone workbench & single-file cards", () => {
       }),
     );
     expect(sessionHtml).toContain("stream ok");
+  });
+
+  it("extracts structured message/error fields cleanly in createPlexusClient instead of dumping raw JSON", async () => {
+    const origFetch = globalThis.fetch;
+    cleanups.push(() => {
+      globalThis.fetch = origFetch;
+    });
+
+    const client = createPlexusClient(() => "http://127.0.0.1:19999", () => "tok");
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: "PredecessorNotFound",
+          error: 'Predecessor run "dwfrun_old" not found for amend',
+          message: 'Predecessor run "dwfrun_old" not found for amend',
+        }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      )) as typeof fetch;
+
+    await expect(client.resumeWorkflow("dwfrun_x")).rejects.toThrow(
+      '404: Predecessor run "dwfrun_old" not found for amend',
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: "Upstream unavailable" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    await expect(client.amendWorkflow("dwfrun_x", "return 1;")).rejects.toThrow(
+      "503: Upstream unavailable",
+    );
   });
 });

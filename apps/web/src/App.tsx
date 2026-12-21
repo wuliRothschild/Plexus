@@ -15,6 +15,7 @@ import {
   type WorkflowRunState,
 } from "@plexus/workflow-engine/projections";
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Cpu,
@@ -486,12 +487,25 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
   const [busyRunActions, setBusyRunActions] = useState<Record<string, "pause" | "resume">>({});
   const [dismissedApprovalNoticeId, setDismissedApprovalNoticeId] = useState<string | undefined>();
   const [activeModalApprovalId, setActiveModalApprovalId] = useState<string | undefined>();
-  const [statusNote, setStatusNote] = useState<string | undefined>();
+  const [statusNote, setStatusNoteState] = useState<
+    { text: string; tone: "info" | "error" } | undefined
+  >();
+  const setStatusNote = useCallback((text: string | undefined, tone: "info" | "error" = "info") => {
+    setStatusNoteState(text ? { text, tone } : undefined);
+  }, []);
+  const showErrorNote = useCallback(
+    (err: unknown) => {
+      const text = err instanceof Error ? err.message : String(err);
+      setStatusNoteState({ text, tone: "error" });
+    },
+    [],
+  );
   useEffect(() => {
     if (!statusNote) return;
+    const durationMs = statusNote.tone === "error" ? 10_000 : 3_500;
     const timer = setTimeout(() => {
-      setStatusNote((prev) => (prev === statusNote ? undefined : prev));
-    }, 3_500);
+      setStatusNoteState((prev) => (prev === statusNote ? undefined : prev));
+    }, durationMs);
     return () => clearTimeout(timer);
   }, [statusNote]);
   const [isMaximized, setIsMaximized] = useState(false);
@@ -960,7 +974,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     try {
       await client.stopWorkflow(runId);
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     } finally {
       setBusyRunActions((p) => {
         const next = { ...p };
@@ -975,13 +989,34 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     try {
       await client.resumeWorkflow(runId);
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     } finally {
       setBusyRunActions((p) => {
         const next = { ...p };
         delete next[runId];
         return next;
       });
+    }
+  };
+
+  const handleAmendRun = async (runId: string, scriptText: string) => {
+    try {
+      const res = await client.amendWorkflow(runId, scriptText);
+      if (res.runId) {
+        setSelectedRunId(res.runId);
+      }
+      await hydrateAll();
+    } catch (err) {
+      showErrorNote(err);
+    }
+  };
+
+  const handleFillHole = async (runId: string, siteId: string, body: string) => {
+    try {
+      await client.fillWorkflowHole(runId, siteId, body);
+      await hydrateAll();
+    } catch (err) {
+      showErrorNote(err);
     }
   };
 
@@ -995,7 +1030,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         setSelectedRunId(remaining[0]?.runId);
       }
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     }
   };
 
@@ -1012,7 +1047,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         ...(res.subagentModel !== undefined ? { subagentModel: res.subagentModel } : {}),
       });
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     }
   };
 
@@ -1021,16 +1056,12 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     orderedIds.forEach((id, pos) =>
       usePlexusStore.getState().setWorkflowMeta(id, { sortOrder: pos }),
     );
-    await client.reorderWorkflows(orderedIds).catch((err) => {
-      setStatusNote(err instanceof Error ? err.message : String(err));
-    });
+    await client.reorderWorkflows(orderedIds).catch(showErrorNote);
   };
 
   const handleAssignGroup = async (runId: string, groupName: string | null) => {
     usePlexusStore.getState().setWorkflowMeta(runId, { groupName });
-    await client.updateWorkflowMetadata(runId, { groupName }).catch((err) => {
-      setStatusNote(err instanceof Error ? err.message : String(err));
-    });
+    await client.updateWorkflowMetadata(runId, { groupName }).catch(showErrorNote);
   };
 
   const handleRenameRun = async (runId: string, title: string) => {
@@ -1042,7 +1073,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       await client.updateWorkflowMetadata(runId, { title: trimmed });
     } catch (err) {
       usePlexusStore.getState().setWorkflowMeta(runId, { name: prevName });
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     }
   };
 
@@ -1064,7 +1095,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         cwd: store.selectedProjectCwd ?? activeMeta?.cwd ?? ".",
       });
       if (!res.prepared.ok) {
-        setStatusNote(res.prepared.error ?? "Workflow validation failed");
+        setStatusNote(res.prepared.error ?? "Workflow validation failed", "error");
         return;
       }
       const approval: PendingConfirmWorkflow = {
@@ -1083,7 +1114,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       usePlexusStore.getState().upsertPendingApproval(approval);
       setActiveModalApprovalId(approval.approvalId);
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     }
   };
 
@@ -1119,7 +1150,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       );
       usePlexusStore.getState().setSavedWorkflows(res.workflows);
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     }
   };
 
@@ -1128,7 +1159,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
       await client.nudgeWorkflowHole(runId, holeSiteId);
       setStatusNote(msg.workflow.holeNudgeSent);
     } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
+      showErrorNote(err);
     }
   };
 
@@ -1192,7 +1223,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         usePlexusStore.getState().upsertSession(res.session);
         setStatusNote(msg.sessions.renamedNotice);
       } catch (err) {
-        setStatusNote(err instanceof Error ? err.message : String(err));
+        showErrorNote(err);
       }
     },
     [client, msg.sessions.renamedNotice],
@@ -1209,7 +1240,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         navigateTab("sessions");
         setStatusNote(msg.sessions.branchedNotice);
       } catch (err) {
-        setStatusNote(err instanceof Error ? err.message : String(err));
+        showErrorNote(err);
       }
     },
     [client, msg.sessions.branchedNotice, navigateTab],
@@ -1222,7 +1253,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         usePlexusStore.getState().upsertKanbanBoard(res.board);
         setStatusNote(msg.kanban.boardRenamedNotice);
       } catch (err) {
-        setStatusNote(err instanceof Error ? err.message : String(err));
+        showErrorNote(err);
       }
     },
     [client, msg.kanban.boardRenamedNotice],
@@ -1239,7 +1270,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         setSelectedBoardId((prev) => (prev === boardId ? remaining[0]?.id : prev));
         setStatusNote(msg.kanban.boardDeletedNotice);
       } catch (err) {
-        setStatusNote(err instanceof Error ? err.message : String(err));
+        showErrorNote(err);
       }
     },
     [client, msg.kanban.boardDeletedNotice],
@@ -1252,7 +1283,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         usePlexusStore.getState().upsertTeamRun(res.run);
         setStatusNote(msg.teamwork.teamRenamedNotice);
       } catch (err) {
-        setStatusNote(err instanceof Error ? err.message : String(err));
+        showErrorNote(err);
       }
     },
     [client, msg.teamwork.teamRenamedNotice],
@@ -1269,7 +1300,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         setSelectedTeamId((prev) => (prev === teamRunId ? remaining[0]?.id : prev));
         setStatusNote(msg.teamwork.teamDeletedNotice);
       } catch (err) {
-        setStatusNote(err instanceof Error ? err.message : String(err));
+        showErrorNote(err);
       }
     },
     [client, msg.teamwork.teamDeletedNotice],
@@ -1286,7 +1317,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         navigateTab("sessions");
         setStatusNote(msg.sessions.duplicatedNotice);
       } catch (err) {
-        setStatusNote(err instanceof Error ? err.message : String(err));
+        showErrorNote(err);
       }
     },
     [client, msg.sessions.duplicatedNotice, navigateTab],
@@ -1539,19 +1570,19 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                 void client
                   .renameGroup(groupId, name)
                   .then((r) => usePlexusStore.getState().upsertGroup(r.group))
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+                  .catch(showErrorNote)
               }
               onPauseGroup={(groupId) =>
                 void client
                   .pauseGroup(groupId)
                   .then((r) => usePlexusStore.getState().upsertGroup(r.group))
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+                  .catch(showErrorNote)
               }
               onResumeGroup={(groupId) =>
                 void client
                   .resumeGroup(groupId)
                   .then((r) => usePlexusStore.getState().upsertGroup(r.group))
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+                  .catch(showErrorNote)
               }
               onDeleteGroup={(groupId) =>
                 void client
@@ -1570,7 +1601,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       );
                     }
                   })
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+                  .catch(showErrorNote)
               }
               onSelectTeam={(teamId) => setSelectedTeamId(teamId)}
               onRenameTeam={(teamId, title) => void handleRenameTeamRun(teamId, title)}
@@ -1590,7 +1621,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                 void client
                   .cancelSession(sessionId)
                   .then(() => hydrateAll())
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+                  .catch(showErrorNote)
               }
               onDeleteSession={(sessionId) =>
                 void client
@@ -1605,7 +1636,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     );
                     setStatusNote(msg.sessions.deletedNotice);
                   })
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+                  .catch(showErrorNote)
               }
               onCopySessionId={(sessionId) => {
                 void navigator.clipboard?.writeText(sessionId).catch(() => {});
@@ -1655,16 +1686,19 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         {/* Center Main Pane */}
         <section className="plexus-agy-pane plexus-agy-pane-main" aria-label={currentTabLabel}>
           <div className="plexus-agy-pane-body">
-            <main
-              className={
-                activeTab === "sessions" || activeTab === "groups"
-                  ? "plexus-agy-main-scroll is-viewport-locked"
-                  : "plexus-agy-main-scroll"
-              }
-            >
-              {statusNote ? (
-                <div className="plexus-status-toast" role="status">
-                  <span>{statusNote}</span>
+            {statusNote ? (
+              <div className="plexus-status-toast-dock">
+                <div
+                  className={`plexus-status-toast${statusNote.tone === "error" ? " is-error" : ""}`}
+                  role={statusNote.tone === "error" ? "alert" : "status"}
+                  aria-live={statusNote.tone === "error" ? "assertive" : "polite"}
+                >
+                  <div className="plexus-status-toast-body">
+                    {statusNote.tone === "error" ? (
+                      <AlertTriangle size={14} className="plexus-status-toast-icon" />
+                    ) : null}
+                    <span>{statusNote.text}</span>
+                  </div>
                   <button
                     type="button"
                     className="plexus-btn-xs"
@@ -1674,7 +1708,16 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     <X size={11} />
                   </button>
                 </div>
-              ) : null}
+              </div>
+            ) : null}
+
+            <main
+              className={
+                activeTab === "sessions" || activeTab === "groups"
+                  ? "plexus-agy-main-scroll is-viewport-locked"
+                  : "plexus-agy-main-scroll"
+              }
+            >
 
               {showApprovalBanner && latestPendingApproval ? (
                 <div className="plexus-approval-banner">
@@ -1804,7 +1847,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     void client
                       .respondInteraction(interactionId, decision)
                       .then(() => hydrateAll())
-                      .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)))
+                      .catch(showErrorNote)
                   }
                   onNudgeHole={(id, siteId) => handleNudgeHole(id, siteId)}
                   onApproveWorkflow={(approval, opts) => {
@@ -1824,7 +1867,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         }
                         await hydrateAll();
                       })
-                      .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+                      .catch(showErrorNote);
                   }}
                   onRejectWorkflow={(approval, reason) => {
                     if (!approval.approvalId) return;
@@ -1835,7 +1878,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                           .getState()
                           .removePendingApproval(approval.approvalId, approval.scriptHash);
                       })
-                      .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+                      .catch(showErrorNote);
                   }}
                 />
               ) : activeTab === "kanban" ? (
@@ -1985,7 +2028,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         usePlexusStore.getState().upsertGroup(res.group);
                         return;
                       }
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onResumeGroup={async (groupId) => {
@@ -1998,7 +2041,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         usePlexusStore.getState().upsertGroup(res.group);
                         return;
                       }
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onCreateChannel={async (groupId, channel, topic) => {
@@ -2010,7 +2053,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       });
                       usePlexusStore.getState().upsertGroup(res.group);
                     } catch (err) {
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onArchiveChannel={async (groupId, channel) => {
@@ -2021,7 +2064,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       });
                       usePlexusStore.getState().upsertGroup(res.group);
                     } catch (err) {
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onToggleMemberChannel={async (groupId, alias, channel, subscribed) => {
@@ -2033,7 +2076,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       });
                       usePlexusStore.getState().upsertGroup(res.group);
                     } catch (err) {
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onUpdateLoopGuard={async (groupId, patch) => {
@@ -2041,7 +2084,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       const res = await client.updateGroupLoopGuard(groupId, patch);
                       usePlexusStore.getState().upsertGroup(res.group);
                     } catch (err) {
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onResetLoopGuard={async (groupId) => {
@@ -2049,7 +2092,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       const res = await client.resetGroupLoopGuard(groupId);
                       usePlexusStore.getState().upsertGroup(res.group);
                     } catch (err) {
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onDispatchCard={async (groupId, cardId, memberAlias) => {
@@ -2183,7 +2226,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         );
                       })
                       .catch((err) => {
-                        setStatusNote(err instanceof Error ? err.message : String(err));
+                        showErrorNote(err);
                       });
                   }}
                   onOpenNativeSession={(nid, hid) => {
@@ -2198,7 +2241,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         );
                       })
                       .catch((err) => {
-                        setStatusNote(err instanceof Error ? err.message : String(err));
+                        showErrorNote(err);
                       });
                   }}
                   onCancelSession={(sid) =>
@@ -2216,7 +2259,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       );
                       setStatusNote(msg.sessions.deletedNotice);
                     } catch (err) {
-                      setStatusNote(err instanceof Error ? err.message : String(err));
+                      showErrorNote(err);
                     }
                   }}
                   onSendMessage={(to, body) =>
@@ -2400,14 +2443,10 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       onStop={(id) => void handleStopRun(id)}
                       onResume={(id) => void handleResumeRun(id)}
                       onDelete={(id) => void handleDeleteRun(id)}
-                      onAmend={(id, txt) =>
-                        void client.amendWorkflow(id, txt).then(() => hydrateAll())
-                      }
-                      onFillHole={(id, siteId, body) =>
-                        void client.fillWorkflowHole(id, siteId, body).then(() => hydrateAll())
-                      }
+                      onAmend={(id, txt) => void handleAmendRun(id, txt)}
+                      onFillHole={(id, siteId, body) => void handleFillHole(id, siteId, body)}
                       onSendHoleDecision={(id, siteId, decision) =>
-                        void client.sendWorkflowHoleDecision(id, siteId, decision)
+                        void client.sendWorkflowHoleDecision(id, siteId, decision).catch(showErrorNote)
                       }
                       onNudgeHole={(id, siteId) => handleNudgeHole(id, siteId)}
                       onOpenNeedsYou={(siteId) => {
@@ -2422,10 +2461,12 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                         navigateTab("inbox");
                       }}
                       onReplyEscalation={(qid, answer) =>
-                        void client.replyEscalation(qid, answer)
+                        void client.replyEscalation(qid, answer).catch(showErrorNote)
                       }
                       onDismissEscalation={(qid) =>
-                        void client.dismissEscalation(qid, { runId: activeRun.runId })
+                        void client
+                          .dismissEscalation(qid, { runId: activeRun.runId })
+                          .catch(showErrorNote)
                       }
                       onUpdateSettings={(id, next) => void handleUpdateRunSettings(id, next)}
                       onOpenArtifact={(artifactId) => {
@@ -2501,7 +2542,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   }
                   await hydrateAll();
                 })
-                .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+                .catch(showErrorNote);
             } else {
               void client
                 .launchWorkflow({
@@ -2517,7 +2558,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   store.setWorkflowSubView("canvas");
                   await hydrateAll();
                 })
-                .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+                .catch(showErrorNote);
             }
           }}
           onCancel={(reason) => {
@@ -2621,7 +2662,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     navigateTab("kanban");
                     await hydrateAll();
                   })
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+                  .catch(showErrorNote);
               } else {
                 void client
                   .createTeamRun(trimmed)
@@ -2630,7 +2671,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     navigateTab("teamwork");
                     await hydrateAll();
                   })
-                  .catch((err) => setStatusNote(err instanceof Error ? err.message : String(err)));
+                  .catch(showErrorNote);
               }
             }}
           >

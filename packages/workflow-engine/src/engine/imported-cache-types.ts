@@ -57,10 +57,11 @@ export interface ImportedActorCandidate {
    */
   inFlight?: ImportedInFlightAsk;
   /**
-   * 经 `resumed_from` 链解析出的转录源会话 id。service 保证在场——链上没有任何祖先
-   * 持有该 actor 会话的候选在 service 侧就已弃置（降级为全新 actor），所以这里不是可选。
+   * 经 `resumed_from` 链或自身历史结算事件解析出的存活转录源会话 id。
+   * 可选：当被取代的前驱 run 已被删除且无存活祖先会话时为空——此时已完成 `entries`
+   * 仍可正常命中缓存，但分歧后无法复制前驱转录（降级为无种子新建会话，且不续跑 `inFlight`）。
    */
-  transcriptSourceSessionId: string;
+  transcriptSourceSessionId?: string;
   /**
    * 前驱解析出的模型 pin，随种子带给 driver。**仅当真的导入了转录时生效**：一条也没命中的
    * actor 走全新解析、不带 pin（见 scheduler 的 ensureSession）。

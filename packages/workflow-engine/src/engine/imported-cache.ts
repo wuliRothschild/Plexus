@@ -171,6 +171,7 @@ export class ImportedActorState {
     if (
       cacheOpen &&
       inFlight !== undefined &&
+      this.candidate.transcriptSourceSessionId !== undefined &&
       seq === this.candidate.entries.length &&
       this.consumed === seq &&
       inFlight.inputHash === hash
@@ -180,9 +181,11 @@ export class ImportedActorState {
     this.diverged = true;
   }
 
-  private seedAt(messageCount: number): ActorSessionSeed {
+  private seedAt(messageCount: number): ActorSessionSeed | undefined {
+    const sourceSessionId = this.candidate.transcriptSourceSessionId;
+    if (sourceSessionId === undefined) return undefined;
     const seed: ActorSessionSeed = {
-      sourceSessionId: this.candidate.transcriptSourceSessionId,
+      sourceSessionId,
       messageCount,
     };
     if (this.candidate.resolvedModel !== undefined) seed.resolvedModel = this.candidate.resolvedModel;

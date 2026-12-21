@@ -675,10 +675,73 @@ export class SqliteJournalStore implements JournalStorePort {
   }
 
   /**
-   * Atomically deletes a settled/stopped workflow run and all cascaded `dwf_*` and scoped records.
+   * Atomically deletes a settled/stopped workflow run and all cascaded `dwf_*` and scoped records,
+   * while keeping any surviving successor/ancestor runs self-contained:
+   * - Backfills missing `dwf_actor.resolved_model` onto surviving child runs before removing `runId`.
+   * - Detaches dangling `resumed_from` and `superseded_by` references pointing to `runId`.
    */
   deleteRun(runId: string): boolean {
     return this.db.transaction(() => {
+      const target = this.db
+        .prepare(`SELECT run_id FROM dwf_run WHERE run_id = ?`)
+        .get(runId) as { run_id: string } | undefined;
+      if (!target) return false;
+
+      const childRuns = this.db
+        .prepare(`SELECT run_id FROM dwf_run WHERE resumed_from = ?`)
+        .all(runId) as Array<{ run_id: string }>;
+
+      if (childRuns.length > 0) {
+        // Materialize unique named actors' resolvedModel along the surviving lineage onto child runs
+        // before deleting `runId`, without copying `session_id` (which belongs strictly to live sessions).
+        const resolvedModelByName = new Map<string, string>();
+        let cursor: string | undefined = runId;
+        const visited = new Set<string>();
+        while (cursor && !visited.has(cursor)) {
+          visited.add(cursor);
+          const ancestorActors = this.db
+            .prepare(
+              `SELECT name, resolved_model
+               FROM dwf_actor
+               WHERE run_id = ? AND name IS NOT NULL AND name != ''`,
+            )
+            .all(cursor) as Array<{ name: string; resolved_model: string | null }>;
+          const nameCounts = new Map<string, number>();
+          for (const a of ancestorActors) {
+            nameCounts.set(a.name, (nameCounts.get(a.name) ?? 0) + 1);
+          }
+          for (const a of ancestorActors) {
+            if (nameCounts.get(a.name) !== 1) continue;
+            if (a.resolved_model && !resolvedModelByName.has(a.name)) {
+              resolvedModelByName.set(a.name, a.resolved_model);
+            }
+          }
+          const row = this.db
+            .prepare(`SELECT resumed_from FROM dwf_run WHERE run_id = ?`)
+            .get(cursor) as { resumed_from: string | null } | undefined;
+          cursor = row?.resumed_from ?? undefined;
+        }
+
+        if (resolvedModelByName.size > 0) {
+          const backfillStmt = this.db.prepare(
+            `UPDATE dwf_actor
+             SET resolved_model = ?
+             WHERE run_id = ? AND name = ? AND resolved_model IS NULL`,
+          );
+          for (const child of childRuns) {
+            for (const [actorName, model] of resolvedModelByName) {
+              backfillStmt.run(model, child.run_id, actorName);
+            }
+          }
+        }
+
+        // Detach child runs cleanly so they rely on their own self-contained journal.
+        this.db.run(`UPDATE dwf_run SET resumed_from = NULL WHERE resumed_from = ?`, runId);
+      }
+
+      // Clear any surviving predecessor's superseded_by pointer referencing this deleted run.
+      this.db.run(`UPDATE dwf_run SET superseded_by = NULL WHERE superseded_by = ?`, runId);
+
       const runScope = `run:${runId}`;
       this.db.run(
         `DELETE FROM plexus_session_events

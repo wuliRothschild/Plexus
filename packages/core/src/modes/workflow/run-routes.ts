@@ -7,6 +7,7 @@ import {
 import { ModelSwitchValidationError } from "../../runtime/model-switch-service.js";
 import { holeInteractionId } from "../../bus/interactions.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
+import { AmendPredecessorError } from "./imported-cache.js";
 import type {
   LaunchWorkflowInput,
   PendingWorkflowApproval,
@@ -442,23 +443,56 @@ export function registerWorkflowRoutes(
     const resumeMatch = /^\/api\/workflows\/([^/]+)\/resume$/.exec(ctx.pathname);
     if (resumeMatch && ctx.method === "POST") {
       const runId = decodeURIComponent(resumeMatch[1]!);
-      const body = await ctx.readJsonBody<Record<string, unknown>>();
-      const res = await service.resume(runId, body);
-      ctx.sendJson(res.ok ? 202 : 409, res.ok ? { ok: true, runId: res.handle.runId } : res);
+      try {
+        const body = await ctx.readJsonBody<Record<string, unknown>>();
+        const res = await service.resume(runId, body);
+        if (res.ok) {
+          ctx.sendJson(202, { ok: true, runId: res.handle.runId });
+        } else {
+          const status = res.code === "not_found" ? 404 : 409;
+          ctx.sendJson(status, { ...res, error: res.message });
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof AmendPredecessorError) {
+          ctx.sendJson(err.code === "PredecessorNotFound" ? 404 : 409, {
+            ok: false,
+            code: err.code,
+            error: message,
+            message,
+          });
+        } else {
+          ctx.sendJson(500, { ok: false, code: "resume_failed", error: message, message });
+        }
+      }
       return true;
     }
 
     const amendMatch = /^\/api\/workflows\/([^/]+)\/amend$/.exec(ctx.pathname);
     if (amendMatch && ctx.method === "POST") {
       const runId = decodeURIComponent(amendMatch[1]!);
-      const body = await ctx.readJsonBody<{
-        scriptText?: string;
-        name?: string;
-        subagentModel?: string;
-        maxConcurrency?: number;
-      }>();
-      const handle = await service.amend(runId, body.scriptText, body);
-      ctx.sendJson(202, { runId: handle.runId, resumedFrom: runId });
+      try {
+        const body = await ctx.readJsonBody<{
+          scriptText?: string;
+          name?: string;
+          subagentModel?: string;
+          maxConcurrency?: number;
+        }>();
+        const handle = await service.amend(runId, body.scriptText, body);
+        ctx.sendJson(202, { ok: true, runId: handle.runId, resumedFrom: runId });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof AmendPredecessorError) {
+          ctx.sendJson(err.code === "PredecessorNotFound" ? 404 : 409, {
+            ok: false,
+            code: err.code,
+            error: message,
+            message,
+          });
+        } else {
+          ctx.sendJson(400, { ok: false, code: "amend_failed", error: message, message });
+        }
+      }
       return true;
     }
 
