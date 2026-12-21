@@ -19,6 +19,7 @@ import {
 } from "@agentclientprotocol/sdk";
 import {
   classifyRuntimeError,
+  detectProviderErrorBannerInText,
   extractStructuredJson,
   type AdapterCapabilities,
   type HarnessAdapter,
@@ -110,6 +111,7 @@ interface ActiveAcpSession {
   systemPromptInjectedNatively?: boolean;
   firstTurnSent: boolean;
   suppressSessionUpdates?: boolean;
+  modelResyncAttempted?: boolean;
   gatewayToken?: string;
   mcpCleanup?: () => void;
   runtimePatchCleanup?: () => void;
@@ -1393,10 +1395,22 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       if (extractedModels.length > 0) {
         this.cachedNativeModels = extractedModels;
       }
-      const latestConfigOptions =
-        input.modelTarget && hasModelMetadata
-          ? await this.applySessionModelIfSupported(state, syntheticSessionRes, target)
-          : resumeRes?.configOptions ?? undefined;
+      let latestConfigOptions: NewSessionResponse["configOptions"] | undefined =
+        resumeRes?.configOptions ?? undefined;
+      if (input.modelTarget) {
+        if (hasModelMetadata) {
+          latestConfigOptions = await this.applySessionModelIfSupported(
+            state,
+            syntheticSessionRes,
+            target,
+          );
+        } else if (target.modelId && target.modelId.toLowerCase() !== "default") {
+          const resynced = await this.resyncSessionModelDirect(state, target, 500);
+          if (resynced) {
+            latestConfigOptions = resynced;
+          }
+        }
+      }
       if (
         !state.nativeUnrestricted &&
         (latestConfigOptions?.length ?? syntheticSessionRes.configOptions?.length ?? 0) > 0
@@ -1644,6 +1658,112 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     }
 
     return activeConfigOptions;
+  }
+
+  /**
+   * Proactively re-syncs the requested model on a resumed ACP session even when
+   * `session/load` or `session/resume` omitted `configOptions` / `models` metadata
+   * (e.g., Antigravity sessions carrying a stale `MODEL_PLACEHOLDER_*` key after
+   * account switch or process restart).
+   */
+  private async resyncSessionModelDirect(
+    state: ActiveAcpSession,
+    target: ModelTarget,
+    timeoutMs = 2_500,
+  ): Promise<NewSessionResponse["configOptions"] | undefined> {
+    const rawModelId = target.modelId?.trim();
+    if (!rawModelId || rawModelId.toLowerCase() === "default" || !state.nativeSessionId) {
+      return undefined;
+    }
+    const providerId = target.providerId?.trim() || this.profile.id;
+    const extractReturnedOptions = (
+      response: unknown,
+    ): NewSessionResponse["configOptions"] | undefined => {
+      if (typeof response !== "object" || response === null) return undefined;
+      const candidate = (response as { configOptions?: unknown }).configOptions;
+      return Array.isArray(candidate)
+        ? (candidate as NewSessionResponse["configOptions"])
+        : undefined;
+    };
+
+    const requestBounded = async (
+      method: string,
+      params: Record<string, unknown>,
+    ): Promise<{ ok: true; value: unknown } | { ok: false; timedOut: boolean }> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutSentinel = Symbol("timeout");
+      try {
+        const result = await Promise.race([
+          state.connection.agent.request(method, params),
+          new Promise<typeof timeoutSentinel>((resolveTimeout) => {
+            timer = setTimeout(() => resolveTimeout(timeoutSentinel), timeoutMs);
+          }),
+        ]);
+        if (result === timeoutSentinel) {
+          return { ok: false, timedOut: true };
+        }
+        return { ok: true, value: result };
+      } catch {
+        return { ok: false, timedOut: false };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const cachedMatch = this.cachedNativeModels.find(
+      (m) =>
+        m.modelId === rawModelId ||
+        m.modelId === `${providerId}/${rawModelId}` ||
+        (m.providerId === providerId && m.modelId === rawModelId),
+    );
+    const preferredValue = cachedMatch?.modelId ?? rawModelId;
+    const candidateValues = [...new Set([preferredValue, rawModelId])];
+
+    for (const candidate of candidateValues) {
+      const res = await requestBounded(methods.agent.session.setConfigOption, {
+        sessionId: state.nativeSessionId,
+        configId: "model",
+        value: candidate,
+      });
+      if (res.ok) {
+        const refreshed = extractReturnedOptions(res.value);
+        if (refreshed && refreshed.length > 0) {
+          return await this.applySessionModelIfSupported(
+            state,
+            { sessionId: state.nativeSessionId, configOptions: refreshed },
+            target,
+          );
+        }
+        return refreshed;
+      }
+      // If the peer silently dropped the unknown RPC without replying, do not compound
+      // speculative timeout delays across fallback methods.
+      if (res.timedOut) {
+        return undefined;
+      }
+    }
+
+    for (const candidate of candidateValues) {
+      const res = await requestBounded("session/set_model", {
+        sessionId: state.nativeSessionId,
+        modelId: candidate,
+      });
+      if (res.ok) {
+        const refreshed = extractReturnedOptions(res.value);
+        if (refreshed && refreshed.length > 0) {
+          return await this.applySessionModelIfSupported(
+            state,
+            { sessionId: state.nativeSessionId, configOptions: refreshed },
+            target,
+          );
+        }
+        return refreshed;
+      }
+      if (res.timedOut) {
+        return undefined;
+      }
+    }
+    return undefined;
   }
 
   private handleSessionUpdate(state: ActiveAcpSession, params: SessionNotification): void {
@@ -1957,10 +2077,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       }
 
       promptDispatched = true;
-      const res = (await state.connection.agent.request(methods.agent.session.prompt, {
-        sessionId: state.nativeSessionId,
-        prompt: blocks,
-      })) as {
+      type PromptRpcResponse = {
         stopReason?: string;
         usage?: {
           inputTokens?: number;
@@ -1979,12 +2096,66 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         text?: string;
       };
 
-      const rawText = state.activeTurn.text || (typeof res.text === "string" ? res.text : "");
+      const dispatchPrompt = async (): Promise<PromptRpcResponse> =>
+        (await state.connection.agent.request(methods.agent.session.prompt, {
+          sessionId: state.nativeSessionId,
+          prompt: blocks,
+        })) as PromptRpcResponse;
+
+      let res = await dispatchPrompt();
+
+      const detectBannerOutcome = (
+        text: string,
+        toolsUsed: number,
+      ): ReturnType<typeof detectProviderErrorBannerInText> => {
+        if (extractStructuredJson(text) !== undefined) return undefined;
+        if (toolsUsed > 0 && !/^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(text)) return undefined;
+        return detectProviderErrorBannerInText(text);
+      };
+
+      let rawText = state.activeTurn.text || (typeof res.text === "string" ? res.text : "");
+      let toolCallCount = state.activeTurn.toolCallCount;
+      let bannerErr =
+        res.stopReason !== "cancelled" && !input.signal?.aborted
+          ? detectBannerOutcome(rawText, toolCallCount)
+          : undefined;
+
+      // Single bounded in-place model re-sync retry when a resumed ACP session fails
+      // executor construction due to a stale native model key (e.g., Antigravity's
+      // `MODEL_PLACEHOLDER_*` mismatch after account switch or reload).
+      if (
+        bannerErr &&
+        toolCallCount === 0 &&
+        !state.modelResyncAttempted &&
+        /\bfailed\s+to\s+construct\s+executor\b/i.test(rawText) &&
+        /\b(?:unknown\s+model\s+key|plan\s+model\s+not\s+specified|model\s+not\s+found)\b/i.test(
+          rawText,
+        ) &&
+        state.record.modelTarget.modelId.toLowerCase() !== "default"
+      ) {
+        state.modelResyncAttempted = true;
+        await this.resyncSessionModelDirect(state, state.record.modelTarget, 2_500);
+        if (!input.signal?.aborted) {
+          state.activeTurn.text = "";
+          state.activeTurn.lastReasoning = "";
+          state.activeTurn.lastReasoningMessageId = undefined;
+          state.activeTurn.lastReasoningResetPending = false;
+          state.activeTurn.toolCallCount = 0;
+          state.activeTurn.lastMessageId = undefined;
+          res = await dispatchPrompt();
+          rawText = state.activeTurn.text || (typeof res.text === "string" ? res.text : "");
+          toolCallCount = state.activeTurn.toolCallCount;
+          bannerErr =
+            res.stopReason !== "cancelled" && !input.signal?.aborted
+              ? detectBannerOutcome(rawText, toolCallCount)
+              : undefined;
+        }
+      }
+
       const lastReasoning = state.activeTurn.lastReasoning.trim() || undefined;
-      const toolCallCount = state.activeTurn.toolCallCount;
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : undefined;
       const usageMeta = res.usage ?? res._meta?.usage;
-      const usageOutcome = finalizeAcpTurnUsage(state.activeTurn, usageMeta, true);
+      const usageOutcome = finalizeAcpTurnUsage(state.activeTurn, usageMeta, !bannerErr);
 
       if (res.stopReason === "cancelled" || input.signal?.aborted) {
         const errInfo = classifyRuntimeError("ACP turn cancelled", true);
@@ -1997,6 +2168,21 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           ...(toolCallCount > 0 ? { toolCallCount } : {}),
           errorClass: errInfo.kind,
           runtimeError: errInfo,
+          ...usageOutcome,
+        };
+      }
+
+      if (bannerErr) {
+        state.record = { ...state.record, status: "failed", updatedAt: Date.now() };
+        return {
+          status: "failed",
+          text: "",
+          ...(lastReasoning ? { lastReasoning } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          ...(toolCallCount > 0 ? { toolCallCount } : {}),
+          error: rawText.trim(),
+          errorClass: bannerErr.kind,
+          runtimeError: bannerErr,
           ...usageOutcome,
         };
       }

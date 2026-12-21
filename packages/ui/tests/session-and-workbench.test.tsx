@@ -1024,4 +1024,77 @@ describe("v0.1.1 UI components: artifacts, side-pane persistence, transcripts, c
       cwd: "/workspace",
     });
   });
+
+  it("clears SessionComposer input immediately on submit before turn completion and guards workflow-owned sessions with resume/open/duplicate controls", async () => {
+    // 1. SessionComposer clears text immediately even while onSend is still in flight
+    let resolveTurn!: () => void;
+    const pendingSend = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveTurn = resolve;
+        }),
+    );
+    render(<SessionComposer onSend={pendingSend} />);
+    const textarea = screen.getByTestId("session-composer").querySelector("textarea")!;
+    fireEvent.change(textarea, { target: { value: "继续执行当前分析" } });
+    expect(textarea.value).toBe("继续执行当前分析");
+    fireEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+    expect(pendingSend).toHaveBeenCalledTimes(1);
+    expect(textarea.value).toBe("");
+    resolveTurn();
+    await Promise.resolve();
+    cleanup();
+
+    // 2. Workflow-managed session shows ownership bar (Open, Resume, Duplicate) and locks standalone composer
+    const onOpenWorkflowRun = vi.fn();
+    const onResumeWorkflowRun = vi.fn();
+    const onDuplicateSession = vi.fn();
+    const onSendTurn = vi.fn();
+    const wfSession: SessionRecord = {
+      sessionId: "wf_dwfrun_demo_actor_1",
+      harnessId: "antigravity",
+      runtimeTier: "L1",
+      modelTarget: {
+        harnessId: "antigravity",
+        providerId: "antigravity",
+        modelId: "gemini-4-neon-xhigh",
+      },
+      cwd: "/repo",
+      workspaceMode: "inherit",
+      status: "failed",
+      mode: "workflow",
+      scopeId: "run:dwfrun_demo",
+      parentSessionId: "dwfrun_demo",
+      role: "Analyst-27",
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    render(
+      <SessionInspectorView
+        sessions={[wfSession]}
+        activeSessionId={wfSession.sessionId}
+        sessionStreams={{}}
+        transcripts={{}}
+        hideSessionRail
+        workflowRuns={[{ runId: "dwfrun_demo", name: "Manuscript Audit", status: "errored" }]}
+        onOpenWorkflowRun={onOpenWorkflowRun}
+        onResumeWorkflowRun={onResumeWorkflowRun}
+        onDuplicateSession={onDuplicateSession}
+        onSendTurn={onSendTurn}
+      />,
+    );
+
+    expect(screen.getByTestId("workflow-session-owner-bar")).toBeInTheDocument();
+    expect(screen.getByTestId("session-composer").querySelector("textarea")).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId("workflow-session-resume-btn"));
+    expect(onResumeWorkflowRun).toHaveBeenCalledWith("dwfrun_demo");
+
+    fireEvent.click(screen.getByTestId("workflow-session-open-btn"));
+    expect(onOpenWorkflowRun).toHaveBeenCalledWith("dwfrun_demo");
+
+    fireEvent.click(screen.getByTestId("workflow-session-duplicate-btn"));
+    expect(onDuplicateSession).toHaveBeenCalledWith(wfSession.sessionId);
+    expect(onSendTurn).not.toHaveBeenCalled();
+  });
 });

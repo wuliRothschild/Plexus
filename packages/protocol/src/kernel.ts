@@ -62,6 +62,9 @@ function extractRetryAfterMs(message: string): number | undefined {
 }
 
 const PROVIDER_ERROR_BANNER_MAX_CHARS = 800;
+const PROVIDER_ERROR_BANNER_MAX_LINES = 6;
+const EXPLICIT_ERROR_BANNER_PREFIX_RE =
+  /^(?:⚠|⚠️|❌|⛔|🚨|error\s*:|fatal\s*:|http\s+[45]\d\d\s*[:\-])\s*/i;
 
 const PROVIDER_ERROR_BANNER_PATTERNS: readonly RegExp[] = [
   // Quota / usage limit banners (e.g. Antigravity "⚠ Individual quota reached. Please upgrade your subscription... Resets in 3h55m12s.")
@@ -73,8 +76,9 @@ const PROVIDER_ERROR_BANNER_PATTERNS: readonly RegExp[] = [
   /\b(?:censorship_blocked|content_policy_violation|content_filter|the\s+content\s+you\s+provided(?:\s+or\s+machine\s+outputted)?\s+is\s+blocked|prohibited_content|recitation_blocked)\b/i,
   // Short banner-prefixed auth / upstream unavailability / overload errors
   /^(?:⚠|⚠️|❌|⛔|error[:\s]|http\s+[45]\d\d[:\s])\s*(?:unauthorized|forbidden|authentication\s+(?:failed|required)|invalid\s+api\s+key|service\s+unavailable|bad\s+gateway|gateway\s+timeout|overloaded|model\s+is\s+currently\s+overloaded)\b/i,
-  // Antigravity / ACP transient executor initialization failure banners (e.g. loadCodeAssist: EOF -> "failed to construct executor: plan model not specified")
-  /\bfailed\s+to\s+construct\s+executor\b[\s\S]{0,200}\b(?:plan\s+model\s+not\s+specified|specify\s+a\s+valid\s+model|loadcodeassist|eof)\b/i,
+  // Antigravity / ACP executor initialization & stale model-key failure banners
+  /\bfailed\s+to\s+construct\s+executor\s*:/i,
+  /\bunknown\s+model\s+key\b[\s\S]{0,160}\b(?:model\s+not\s+found|not\s+found|unavailable)\b/i,
   /\bloadcodeassist\b[\s\S]{0,160}\b(?:eof|connection\s+reset|timed?\s*out|unavailable)\b/i,
 ];
 
@@ -83,16 +87,31 @@ const SHORT_AUTH_OR_BILLING_BANNER_RE =
 
 /**
  * Detects plain-text provider error banners emitted by ACP/harness adapters as a
- * `"completed"` zero-tool turn (e.g., Antigravity's `"⚠ Individual quota reached..."`
- * banner). Deliberately conservative so normal analytical prose mentioning words like
- * "quota" or "rate limit" never false-positives.
+ * `"completed"` turn (e.g., Antigravity's `"⚠ Individual quota reached..."` or
+ * `"⚠ failed to construct executor: unknown model key ...: model not found"`).
+ * Separates structural banner gating (length, line budget, explicit CLI error prefix,
+ * or exact provider signatures) from semantic error classification (`classifyRuntimeError`)
+ * so newly introduced harness banners never slip through ad-hoc suffix regexes while
+ * normal analytical prose mentioning words like "quota" or "rate limit" never false-positives.
  */
 export function detectProviderErrorBannerInText(text: string | undefined): RuntimeError | undefined {
   if (typeof text !== "string") return undefined;
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > PROVIDER_ERROR_BANNER_MAX_CHARS) return undefined;
+  if (trimmed.includes("```")) return undefined;
 
+  const nonEmptyLines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (nonEmptyLines.length === 0 || nonEmptyLines.length > PROVIDER_ERROR_BANNER_MAX_LINES) {
+    return undefined;
+  }
+
+  const hasExplicitBannerPrefix =
+    trimmed.length <= 480 && EXPLICIT_ERROR_BANNER_PREFIX_RE.test(trimmed);
   const matched =
+    hasExplicitBannerPrefix ||
     PROVIDER_ERROR_BANNER_PATTERNS.some((re) => re.test(trimmed)) ||
     (trimmed.length <= 320 && SHORT_AUTH_OR_BILLING_BANNER_RE.test(trimmed));
   if (!matched) return undefined;
@@ -186,6 +205,14 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("input_blocked")
   ) {
     return { kind: "content_blocked", message, retryable: false, ...(code ? { code } : {}) };
+  }
+
+  if (
+    lower.includes("unknown model key") ||
+    lower.includes("model not found") ||
+    lower.includes("model_unavailable")
+  ) {
+    return { kind: "unavailable", message, retryable: false, ...(code ? { code } : {}) };
   }
 
   if (

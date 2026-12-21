@@ -127,6 +127,8 @@ export const SessionRecordSchema = z
     workspaceMode: z.enum(["inherit", "share", "branch"]).default("inherit"),
     workspacePath: z.string().max(1_024).optional(),
     status: z.enum(["idle", "running", "waiting", "completed", "failed", "cancelled"]),
+    mode: z.string().max(64).optional(),
+    scopeId: z.string().max(256).optional(),
     parentSessionId: z.string().max(256).optional(),
     role: z.string().max(128).optional(),
     createdAt: z.number().int().nonnegative(),

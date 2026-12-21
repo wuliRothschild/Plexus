@@ -357,4 +357,133 @@ rl.on("line", (line) => {
     });
     expect(parsed.firstPrompt).toBe("USER TASK");
   });
+
+  it("proactively resyncs model on metadata-less session/load and promotes persistent executor error banners to failed turns", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "plexus-acp-resync-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const scriptPath = join(dir, "mock-resync-acp.mjs");
+    writeFileSync(
+      scriptPath,
+      `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let activeModel = "MODEL_PLACEHOLDER_M535";
+const setConfigCalls = [];
+let promptCount = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "Mock Antigravity ACP", version: "1.0.0" },
+        agentCapabilities: { loadSession: true }
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/load") {
+    // Deliberately omit configOptions and models (mimicking Antigravity session/load).
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    setConfigCalls.push(msg.params);
+    if (msg.params?.configId === "model" && typeof msg.params?.value === "string") {
+      activeModel = msg.params.value;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    promptCount += 1;
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    const outText = text.includes("FORCE_BANNER")
+      ? "\\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\\n"
+      : JSON.stringify({ activeModel, setConfigCalls, promptCount });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: outText }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const daemon = new PlexusDaemon({
+      paths: resolvePlexusPaths({ plexusHome: join(dir, "home"), cwd: dir }),
+      port: 0,
+      enableLock: false,
+    });
+    cleanups.push(() => daemon.stop());
+    await daemon.start();
+
+    daemon.harnesses.upsert({
+      id: "antigravity",
+      displayName: "Google Antigravity",
+      transport: "acp-stdio",
+      command: process.execPath,
+      args: [scriptPath],
+      modelInjection: { mode: "none" },
+      permissionPolicy: "auto-edit",
+      advertiseFsWrite: false,
+      injectPlexusMcp: false,
+      enabled: true,
+      defaultForExternalModels: false,
+    });
+    await daemon.syncConfiguredHarnesses();
+
+    const adapter = daemon.getAdapter("antigravity")!;
+    await adapter.runtime.resumeSession!({
+      sessionId: "s-resync",
+      nativeSessionId: "nat-stale-535",
+      cwd: dir,
+      modelTarget: {
+        harnessId: "antigravity",
+        providerId: "antigravity",
+        modelId: "gemini-4-neon-xhigh",
+      },
+    });
+
+    // 1. Resume proactively sent session/set_config_option("model", "gemini-4-neon-xhigh") despite empty session/load response
+    const okTurn = await adapter.runtime.sendTurn({
+      sessionId: "s-resync",
+      prompt: "CHECK_RESYNC",
+    });
+    expect(okTurn.status).toBe("completed");
+    const okParsed = JSON.parse(okTurn.text) as {
+      activeModel: string;
+      setConfigCalls: Array<{ configId: string; value: string }>;
+    };
+    expect(okParsed.activeModel).toBe("gemini-4-neon-xhigh");
+    expect(okParsed.setConfigCalls).toContainEqual({
+      sessionId: "nat-stale-535",
+      configId: "model",
+      value: "gemini-4-neon-xhigh",
+    });
+
+    // 2. Persistent plain-text executor banner is promoted at the ACP runtime boundary to a structured failed outcome
+    const bannerTurn = await adapter.runtime.sendTurn({
+      sessionId: "s-resync",
+      prompt: "FORCE_BANNER",
+    });
+    expect(bannerTurn.status).toBe("failed");
+    expect(bannerTurn.errorClass).toBe("unavailable");
+    expect(bannerTurn.runtimeError?.kind).toBe("unavailable");
+    expect(bannerTurn.error).toContain("MODEL_PLACEHOLDER_M535");
+  });
 });

@@ -2335,9 +2335,31 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   onSendMessage={(to, body) =>
                     void client.sendMessage(to, body).then(() => hydrateAll())
                   }
+                  workflowRuns={store.workflowRuns.runs.map((r) => ({
+                    runId: r.runId,
+                    name: store.workflowMeta[r.runId]?.name,
+                    status: r.status,
+                  }))}
+                  onOpenWorkflowRun={(runId) => {
+                    setSelectedRunId(runId);
+                    navigateTab("workflow");
+                  }}
+                  onResumeWorkflowRun={async (runId) => {
+                    await handleResumeRun(runId);
+                    await hydrateAll();
+                  }}
                   onSendTurn={async (sid, req) => {
-                    const res = await client.sendSessionTurn(sid, req);
-                    usePlexusStore.getState().setSessionTranscript(sid, res.entries);
+                    try {
+                      const res = await client.sendSessionTurn(sid, req);
+                      usePlexusStore.getState().setSessionTranscript(sid, res.entries);
+                    } catch (err) {
+                      showErrorNote(err);
+                      void client
+                        .getSessionTranscript(sid)
+                        .then((tr) => usePlexusStore.getState().setSessionTranscript(sid, tr.entries))
+                        .catch(() => {});
+                      void hydrateAll();
+                    }
                   }}
                   onSwitchModel={async (sid, target) => {
                     await client.switchSessionModel(sid, target);

@@ -5,8 +5,10 @@ import {
   Cpu,
   ExternalLink,
   Folder,
+  GitBranch,
   GripVertical,
   Pencil,
+  Play,
   Plus,
   Square,
   Terminal,
@@ -20,6 +22,12 @@ import type {
   SessionTurnRequest,
   SkillCatalogItem,
 } from "@plexus/protocol";
+
+export interface SessionOwnerWorkflowSummary {
+  runId: string;
+  name?: string;
+  status: string;
+}
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
 import { ContextMenu } from "../layout/ContextMenu.js";
@@ -58,6 +66,9 @@ export interface SessionInspectorViewProps {
   onSendMessage?: (toSessionId: string, body: string) => void;
   onSendTurn?: (sessionId: string, req: SessionTurnRequest) => Promise<void> | void;
   onSwitchModel?: (sessionId: string, targetModel: string) => Promise<void> | void;
+  workflowRuns?: readonly SessionOwnerWorkflowSummary[];
+  onOpenWorkflowRun?: (runId: string) => void;
+  onResumeWorkflowRun?: (runId: string) => Promise<void> | void;
 }
 
 function effortSuffix(s: SessionRecord): string {
@@ -125,6 +136,9 @@ export function SessionInspectorView({
   onSendMessage,
   onSendTurn,
   onSwitchModel,
+  workflowRuns = [],
+  onOpenWorkflowRun,
+  onResumeWorkflowRun,
 }: SessionInspectorViewProps) {
   const locale = usePlexusStore((s) => s.locale);
   const appMsg = getMessages(locale).app;
@@ -581,22 +595,116 @@ export function SessionInspectorView({
                 </div>
               ) : null}
 
-              <SessionComposer
-                isRunning={selected.status === "running"}
-                skills={skills}
-                onCancel={
-                  selected.status === "running" && onCancelSession
-                    ? () => onCancelSession(selected.sessionId)
-                    : undefined
-                }
-                onSend={async (req) => {
-                  if (onSendTurn) {
-                    await onSendTurn(selected.sessionId, req);
-                  } else if (onSendMessage && req.prompt.trim()) {
-                    onSendMessage(selected.sessionId, req.prompt.trim());
-                  }
-                }}
-              />
+              {(() => {
+                const ownerRunId =
+                  selected.mode === "workflow"
+                    ? (selected.parentSessionId?.startsWith("dwfrun_")
+                        ? selected.parentSessionId
+                        : selected.scopeId?.startsWith("run:")
+                          ? selected.scopeId.slice(4)
+                          : undefined)
+                    : selected.scopeId?.startsWith("run:dwfrun_")
+                      ? selected.scopeId.slice(4)
+                      : undefined;
+                const isWorkflowManaged = selected.mode === "workflow" || ownerRunId !== undefined;
+                const ownerRun = ownerRunId
+                  ? workflowRuns.find((r) => r.runId === ownerRunId)
+                  : undefined;
+                const canResumeOwner = Boolean(
+                  ownerRunId &&
+                    onResumeWorkflowRun &&
+                    (ownerRun?.status === "stopped" || ownerRun?.status === "errored"),
+                );
+                const ownerStatusClass =
+                  ownerRun?.status === "errored"
+                    ? "is-errored"
+                    : ownerRun?.status === "stopped"
+                      ? "is-stopped"
+                      : "";
+                return (
+                  <>
+                    {isWorkflowManaged ? (
+                      <div
+                        className={`sc-workflow-owner-bar ${ownerStatusClass}`}
+                        data-testid="workflow-session-owner-bar"
+                      >
+                        <div className="sc-workflow-owner-copy">
+                          <div className="sc-workflow-owner-head">
+                            <GitBranch size={12} />
+                            <span>{msg.workflowOwnedBadge}</span>
+                            {ownerRun?.name || ownerRunId ? (
+                              <span className="plexus-badge">
+                                {ownerRun?.name ?? ownerRunId}
+                              </span>
+                            ) : null}
+                            {ownerRun ? (
+                              <span className={`plexus-pill ${ownerRun.status}`}>
+                                {ownerRun.status}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="sc-workflow-owner-hint">{msg.workflowOwnedHint}</div>
+                        </div>
+                        <div className="sc-workflow-owner-actions">
+                          {canResumeOwner && ownerRunId && onResumeWorkflowRun ? (
+                            <button
+                              type="button"
+                              className="plexus-btn-xs plexus-btn-primary"
+                              data-testid="workflow-session-resume-btn"
+                              onClick={() => void onResumeWorkflowRun(ownerRunId)}
+                            >
+                              <Play size={11} />
+                              <span>{msg.resumeWorkflowBtn}</span>
+                            </button>
+                          ) : null}
+                          {ownerRunId && onOpenWorkflowRun ? (
+                            <button
+                              type="button"
+                              className="plexus-btn-xs"
+                              data-testid="workflow-session-open-btn"
+                              onClick={() => onOpenWorkflowRun(ownerRunId)}
+                            >
+                              <ExternalLink size={11} />
+                              <span>{msg.openWorkflowBtn}</span>
+                            </button>
+                          ) : null}
+                          {onDuplicateSession ? (
+                            <button
+                              type="button"
+                              className="plexus-btn-xs"
+                              data-testid="workflow-session-duplicate-btn"
+                              onClick={() => void onDuplicateSession(selected.sessionId)}
+                            >
+                              <Copy size={11} />
+                              <span>{msg.duplicateStandaloneBtn}</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <SessionComposer
+                      disabled={isWorkflowManaged}
+                      placeholder={isWorkflowManaged ? msg.workflowComposerLocked : undefined}
+                      isRunning={selected.status === "running"}
+                      skills={skills}
+                      onCancel={
+                        selected.status === "running" && onCancelSession
+                          ? () => onCancelSession(selected.sessionId)
+                          : undefined
+                      }
+                      onSend={async (req) => {
+                        if (isWorkflowManaged) return;
+                        if (onSendTurn) {
+                          await onSendTurn(selected.sessionId, req);
+                        } else if (onSendMessage && req.prompt.trim()) {
+                          onSendMessage(selected.sessionId, req.prompt.trim());
+                        }
+                      }}
+                    />
+                  </>
+                );
+              })()}
             </div>
           ) : null}
         </div>

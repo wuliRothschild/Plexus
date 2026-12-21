@@ -1035,4 +1035,156 @@ return out;
     expect(daemon.broker.getEscalation(orphanEsc.qid)?.status).toBe("resolved");
     expect(daemon.interactions.get(survivingHole.record.interactionId)?.status).toBe("pending");
   });
+
+  it("resumes legacy errored runs stranded by unknown-model-key banners, blocks detached workflow session turns (409), and recovers stale running sessions on daemon boot", async () => {
+    const home = makeTempHome();
+    const { daemon, workflows } = createIsolatedDaemon(home);
+    let ask2Attempts = 0;
+    daemon.registerAdapter(
+      makeAdapter({
+        harnessId: "antigravity",
+        onTurn: async ({ prompt }) => {
+          if (prompt.includes("STEP_ONE")) {
+            return { status: "completed", text: '{"value":"step1-done"}' };
+          }
+          ask2Attempts += 1;
+          return { status: "completed", text: '{"value":"step2-recovered"}' };
+        },
+      }),
+    );
+
+    // Seed a zombie `running` session before daemon.start() to verify boot convergence
+    const now = Date.now();
+    daemon.sessions.upsert(
+      {
+        sessionId: "wf_zombie_actor_1",
+        harnessId: "antigravity",
+        runtimeTier: "L1",
+        modelTarget: {
+          harnessId: "antigravity",
+          providerId: "antigravity",
+          modelId: "gemini-4-neon-xhigh",
+        },
+        cwd: home,
+        workspaceMode: "inherit",
+        status: "running",
+        parentSessionId: "dwfrun_zombie_owner",
+        role: "Zombie Worker",
+        createdAt: now - 60_000,
+        updatedAt: now - 60_000,
+      },
+      { mode: "workflow", scopeId: "run:dwfrun_zombie_owner" },
+    );
+    daemon.transcripts.append(
+      {
+        sessionId: "wf_zombie_actor_1",
+        turnIndex: 4,
+        timestamp: now - 50_000,
+        kind: "user_message",
+        text: "继续",
+      },
+      { scopeId: "run:dwfrun_zombie_owner" },
+    );
+
+    await daemon.start();
+
+    // 1. Boot recovery converged stale running session to cancelled and closed dangling transcript turn
+    const recoveredZombie = daemon.sessions.get("wf_zombie_actor_1");
+    expect(recoveredZombie?.status).toBe("cancelled");
+    expect(recoveredZombie?.mode).toBe("workflow");
+    expect(recoveredZombie?.scopeId).toBe("run:dwfrun_zombie_owner");
+    const zombieEntries = daemon.transcripts.list("wf_zombie_actor_1");
+    expect(zombieEntries[zombieEntries.length - 1]).toMatchObject({
+      kind: "turn_status",
+      status: "cancelled",
+      turnIndex: 4,
+    });
+
+    // 2. Direct POST /api/sessions/:id/turn on a workflow-owned session returns structured 409 workflow_session_detached
+    const detachedRes = await fetch(
+      `${daemon.url}/api/sessions/${encodeURIComponent("wf_zombie_actor_1")}/turn`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ prompt: "继续" }),
+      },
+    );
+    expect(detachedRes.status).toBe(409);
+    const detachedBody = (await detachedRes.json()) as {
+      ok: boolean;
+      code: string;
+      runId?: string;
+    };
+    expect(detachedBody.ok).toBe(false);
+    expect(detachedBody.code).toBe("workflow_session_detached");
+    expect(detachedBody.runId).toBe("dwfrun_zombie_owner");
+
+    // 3. Legacy errored(DriverError) run whose ask failed with ResultNotSubmitted + unknown model key banner resumes cleanly in-place
+    const scriptText = `
+      const worker = agent("Worker", { model: model("antigravity/gemini-4-neon-xhigh") });
+      const a = await worker.ask<{ value: string }>("STEP_ONE");
+      const b = await worker.ask<{ value: string }>("STEP_TWO");
+      return { a: a.value, b: b.value };
+    `;
+    const run1 = await workflows.launch({
+      cwd: home,
+      name: "Legacy Unknown Model Key Resume",
+      confirmed: true,
+      scriptText,
+    });
+    const settled1 = await run1.settled;
+    expect(settled1.status).toBe("completed");
+
+    // Mutate ask#2 in journal to mimic the exact pre-fix stranded DB state:
+    // run status = errored(DriverError), ask#1 = completed, ask#2 = failed(ResultNotSubmitted + MODEL_PLACEHOLDER_M535 banner)
+    const nodes = daemon.journal.listNodes(run1.runId, { kinds: "all", withResult: true });
+    const askNodes = nodes.filter((n) => n.kind === "ask");
+    expect(askNodes.length).toBe(2);
+    const secondAsk = askNodes[1]!;
+    daemon.db.run(
+      `UPDATE dwf_node SET status = 'failed', result_json = NULL, error_json = ? WHERE run_id = ? AND site_id = ? AND ordinal = ?`,
+      JSON.stringify({
+        code: "ResultNotSubmitted",
+        message: "The typed ask ended without a submit_result call, so there is no result.",
+        finalText:
+          "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n",
+      }),
+      run1.runId,
+      secondAsk.siteId,
+      secondAsk.ordinal,
+    );
+    daemon.journal.updateRunStatus(run1.runId, "errored", {
+      failure: {
+        code: "DriverError",
+        message: "The typed ask ended without a submit_result call, so there is no result.",
+      },
+    });
+
+    ask2Attempts = 0;
+    const resumeHttp = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(run1.runId)}/resume`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(resumeHttp.status).toBe(202);
+
+    // Wait for resumed run to settle completed and confirm ask#1 stayed cached while ask#2 re-ran
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const cur = daemon.journal.getRun(run1.runId);
+      if (cur?.status === "completed" || cur?.status === "errored") break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(daemon.journal.getRun(run1.runId)?.status).toBe("completed");
+    expect(ask2Attempts).toBe(1);
+  }, 20_000);
 });

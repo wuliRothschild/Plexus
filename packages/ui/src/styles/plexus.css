@@ -5713,6 +5713,59 @@ button:focus-visible {
   font-size: 11.5px;
 }
 
+.sc-workflow-owner-bar {
+  flex-shrink: 0;
+  padding: 9px 18px;
+  border-top: 1px solid var(--plexus-border);
+  background: var(--wf-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sc-workflow-owner-bar.is-errored {
+  border-top-color: var(--plexus-danger);
+  background: color-mix(in srgb, var(--plexus-danger) 7%, var(--wf-surface));
+}
+
+.sc-workflow-owner-bar.is-stopped {
+  border-top-color: var(--plexus-warning);
+  background: color-mix(in srgb, var(--plexus-warning) 7%, var(--wf-surface));
+}
+
+.sc-workflow-owner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 300px;
+}
+
+.sc-workflow-owner-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--plexus-fg);
+}
+
+.sc-workflow-owner-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--plexus-muted);
+}
+
+.sc-workflow-owner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .sc-composer-dock {
   flex-shrink: 0;
   padding: 6px 18px 14px;

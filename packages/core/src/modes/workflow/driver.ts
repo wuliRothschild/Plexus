@@ -1724,12 +1724,12 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       }
 
       // Some ACP/harness adapters emit plain-text provider error banners (e.g., Antigravity's
-      // "⚠ Individual quota reached...") as a zero-tool "completed" turn. Promote those into
-      // structured pausable provider failures so they never burn nudges or poison nodes as
-      // permanent ResultNotSubmitted failures.
+      // "⚠ Individual quota reached..." or "⚠ failed to construct executor: ...") as a
+      // "completed" turn. Promote those into structured pausable provider failures so they never
+      // burn nudges or poison nodes as permanent ResultNotSubmitted failures.
       if (
         outcome.status === "completed" &&
-        turnToolCalls === 0 &&
+        (turnToolCalls === 0 || /^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(outcome.text)) &&
         outcome.structuredResult === undefined &&
         extractStructuredJson(outcome.text) === undefined
       ) {

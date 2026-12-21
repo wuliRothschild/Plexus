@@ -53,8 +53,8 @@ export class SessionRegistryStore {
   get(sessionId: string): SessionRecord | undefined {
     const row = this.db
       .prepare(
-        `SELECT session_id, harness_id, tier, actor_name, native_session_id, resolved_model,
-                status, workspace_id, cwd, metadata_json, created_at, updated_at
+        `SELECT session_id, harness_id, tier, mode, scope_id, actor_name, native_session_id,
+                resolved_model, status, workspace_id, cwd, metadata_json, created_at, updated_at
          FROM plexus_sessions WHERE session_id = ?`,
       )
       .get(sessionId) as RawSessionRow | undefined;
@@ -78,13 +78,44 @@ export class SessionRegistryStore {
 
     const rows = this.db
       .prepare(
-        `SELECT session_id, harness_id, tier, actor_name, native_session_id, resolved_model,
-                status, workspace_id, cwd, metadata_json, created_at, updated_at
+        `SELECT session_id, harness_id, tier, mode, scope_id, actor_name, native_session_id,
+                resolved_model, status, workspace_id, cwd, metadata_json, created_at, updated_at
          FROM plexus_sessions ${where} ORDER BY updated_at DESC${limitSql}`,
       )
       .all(...params) as unknown as RawSessionRow[];
 
     return rows.map(decodeSessionRow);
+  }
+
+  /**
+   * Converges any `plexus_sessions` rows stranded in `status = 'running'` after a daemon
+   * crash, restart, or abnormal stream drop back to `cancelled` so the UI never displays
+   * phantom running sessions with no live in-memory turn.
+   */
+  recoverStaleRunningSessions(
+    now = Date.now(),
+  ): Array<{ session: SessionRecord; scopeId: string }> {
+    const staleRows = this.db
+      .prepare(
+        `SELECT session_id, harness_id, tier, mode, scope_id, actor_name, native_session_id,
+                resolved_model, status, workspace_id, cwd, metadata_json, created_at, updated_at
+         FROM plexus_sessions WHERE status = 'running'`,
+      )
+      .all() as unknown as RawSessionRow[];
+    if (staleRows.length === 0) return [];
+    const updateStmt = this.db.prepare(
+      `UPDATE plexus_sessions SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND status = 'running'`,
+    );
+    const recovered: Array<{ session: SessionRecord; scopeId: string }> = [];
+    for (const row of staleRows) {
+      updateStmt.run(now, row.session_id);
+      const updated = decodeSessionRow({ ...row, status: "cancelled", updated_at: now });
+      recovered.push({
+        session: updated,
+        scopeId: row.scope_id ?? updated.parentSessionId ?? updated.sessionId,
+      });
+    }
+    return recovered;
   }
 
   updateStatus(
@@ -188,6 +219,8 @@ interface RawSessionRow {
   session_id: string;
   harness_id: string;
   tier: SessionRecord["runtimeTier"];
+  mode?: string | null;
+  scope_id?: string | null;
   actor_name: string | null;
   native_session_id: string | null;
   resolved_model: string | null;
@@ -225,6 +258,8 @@ function decodeSessionRow(row: RawSessionRow): SessionRecord {
     workspaceMode: meta.workspaceMode ?? "inherit",
     ...(row.workspace_id ? { workspacePath: row.workspace_id } : {}),
     status: row.status,
+    ...(row.mode ? { mode: row.mode } : {}),
+    ...(row.scope_id ? { scopeId: row.scope_id } : {}),
     ...(meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
     ...(row.actor_name ? { role: row.actor_name } : {}),
     createdAt: Number(row.created_at),

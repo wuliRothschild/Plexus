@@ -717,12 +717,47 @@ export class PlexusDaemon {
     return `ws://${this.host}:${this.boundPort}/ws`;
   }
 
+  /**
+   * Reconciles any sessions stranded in `running` status from an earlier daemon process
+   * before live turns exist, appending a closing `turn_status` if needed and publishing
+   * converged state on the bus.
+   */
+  recoverOrphanSessionsOnBoot(): number {
+    const now = Date.now();
+    const recovered = this.sessions.recoverStaleRunningSessions(now);
+    for (const { session, scopeId } of recovered) {
+      const entries = this.transcripts.list(session.sessionId);
+      const last = entries[entries.length - 1];
+      if (last && (last.kind !== "turn_status" || last.status === "started")) {
+        this.transcripts.append(
+          {
+            sessionId: session.sessionId,
+            ...(last.turnIndex !== undefined ? { turnIndex: last.turnIndex } : {}),
+            timestamp: now,
+            kind: "turn_status",
+            status: "cancelled",
+            error: "Session interrupted before turn completed (daemon restarted)",
+          },
+          { scopeId },
+        );
+      }
+      this.bus.publish({
+        scope: scopeId,
+        type: "session.updated",
+        senderId: session.sessionId,
+        payload: { session },
+      });
+    }
+    return recovered.length;
+  }
+
   async start(): Promise<{ url: string; wsUrl: string; port: number; token: string }> {
     if (this.started) {
       return { url: this.url, wsUrl: this.wsUrl, port: this.boundPort, token: this.tokenValue };
     }
 
     this.turnRollback.cleanupOrphanedBackups();
+    this.recoverOrphanSessionsOnBoot();
     this.tokenValue = ensureDaemonToken(this.paths.tokenPath);
 
     const server = createServer((req, res) => {

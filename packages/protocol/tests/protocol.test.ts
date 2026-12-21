@@ -252,6 +252,35 @@ describe("@plexus/protocol contracts", () => {
     expect(isPausableProviderErrorKind(classifiedAgy.kind)).toBe(true);
     expect(detectProviderErrorBannerInText(agyPlanErr)?.kind).toBe("transient");
     expect(detectProviderErrorBannerInText("loadCodeAssist: EOF")?.kind).toBe("transient");
+
+    // Antigravity stale native model key banner (`unknown model key MODEL_PLACEHOLDER_*: model not found`)
+    const agyUnknownKey =
+      "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n";
+    const classifiedUnknownKey = classifyRuntimeError(agyUnknownKey);
+    expect(classifiedUnknownKey.kind).toBe("unavailable");
+    expect(isPausableProviderErrorKind(classifiedUnknownKey.kind)).toBe(true);
+    expect(detectProviderErrorBannerInText(agyUnknownKey)?.kind).toBe("unavailable");
+
+    // Generic prefixed executor/provider banners delegate cleanly to classifyRuntimeError
+    expect(
+      detectProviderErrorBannerInText("⚠ failed to construct executor: upstream stream closed")
+        ?.kind,
+    ).toBe("transient");
+    expect(
+      detectProviderErrorBannerInText("❌ Service unavailable while refreshing model token")?.kind,
+    ).toBe("transient");
+
+    // Code-fenced or multi-paragraph analytical prose must NOT false-positive
+    expect(
+      detectProviderErrorBannerInText(
+        "```text\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found\n```",
+      ),
+    ).toBeUndefined();
+    expect(
+      detectProviderErrorBannerInText(
+        "During audit we documented that the legacy config referenced an unknown model key.\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7",
+      ),
+    ).toBeUndefined();
   });
 
   it("parses and formats canonical harness:provider/model$effort references uniformly", () => {

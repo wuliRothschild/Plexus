@@ -359,16 +359,19 @@ export function SessionComposer({
       ...(showSteerToggle && isRunning && steer ? { steer: true } : {}),
     };
 
+    // Clear composer immediately on submit so sent text never lingers in the input box
+    // while a long-running turn executes or if the stream errors mid-flight.
+    setPrompt("");
+    setCaretPos(0);
+    setImages([]);
+    setFiles([]);
+    setSelectedSkills([]);
+    setSkillCatalogOpen(false);
+    setDismissedPopoverCaret(null);
+
     setSubmitting(true);
     try {
       await Promise.resolve(onSend(req));
-      setPrompt("");
-      setCaretPos(0);
-      setImages([]);
-      setFiles([]);
-      setSelectedSkills([]);
-      setSkillCatalogOpen(false);
-      setDismissedPopoverCaret(null);
     } finally {
       setSubmitting(false);
     }

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   buildContextHandoff,
+  detectProviderErrorBannerInText,
   parseModelRef,
   renderContextHandoffPrompt,
   SessionBranchRequestSchema,
@@ -223,6 +224,25 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const metaRow = daemon.sessions.getWithMetadata(sessionId);
     if (!metaRow) {
       throw Object.assign(new Error(`Session "${sessionId}" not found`), { status: 404 });
+    }
+
+    if (metaRow.mode === "workflow") {
+      const ownerRunId =
+        metaRow.session.parentSessionId ??
+        (metaRow.scopeId.startsWith("run:") ? metaRow.scopeId.slice(4) : undefined);
+      const ownerRun = ownerRunId ? daemon.journal.getRun(ownerRunId) : undefined;
+      const runStatus = ownerRun?.status ?? "managed";
+      throw Object.assign(
+        new Error(
+          `Session "${sessionId}" is owned by workflow "${ownerRunId ?? "unknown"}" (${runStatus}). Direct messages here will not flow back into the workflow engine — resume or switch models on the workflow instead, or duplicate this session into a standalone chat.`,
+        ),
+        {
+          status: 409,
+          code: "workflow_session_detached",
+          runId: ownerRunId,
+          runStatus,
+        },
+      );
     }
 
     const session = metaRow.session;
@@ -553,6 +573,22 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         };
       }
 
+      if (
+        outcome.status === "completed" &&
+        ((outcome.toolCallCount ?? 0) === 0 || /^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(outcome.text))
+      ) {
+        const bannerErr = detectProviderErrorBannerInText(outcome.text);
+        if (bannerErr) {
+          outcome = {
+            ...outcome,
+            status: "failed",
+            error: outcome.text.trim(),
+            errorClass: bannerErr.kind,
+            runtimeError: bannerErr,
+          };
+        }
+      }
+
       if (outcome.status === "completed") {
         daemon.turnRollback.commitTurn(sessionId);
         daemon.sessions.updateStatus(sessionId, "idle");
@@ -623,7 +659,29 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           entries: daemon.transcripts.list(sessionId),
         };
       }
+      const errMsg = err instanceof Error ? err.message : String(err);
       daemon.sessions.updateStatus(sessionId, "failed");
+      daemon.transcripts.append(
+        {
+          sessionId,
+          turnIndex,
+          timestamp: Date.now(),
+          kind: "turn_status",
+          status: "failed",
+          error: errMsg,
+          durationMs: Math.max(0, Date.now() - startedAt),
+        },
+        { scopeId: metaRow.scopeId },
+      );
+      const failedLatest = daemon.sessions.get(sessionId);
+      if (failedLatest) {
+        daemon.bus.publish({
+          scope: metaRow.scopeId,
+          type: "session.updated",
+          senderId: sessionId,
+          payload: { session: failedLatest },
+        });
+      }
       throw err;
     }
   };
@@ -925,11 +983,20 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         const res = await runTurnOnSession(sessionId, parsed);
         ctx.sendJson(200, res);
       } catch (err) {
-        const status =
-          typeof (err as { status?: number })?.status === "number"
-            ? (err as { status: number }).status
-            : 400;
-        ctx.sendJson(status, { error: err instanceof Error ? err.message : String(err) });
+        const errObj = err as {
+          status?: number;
+          code?: string;
+          runId?: string;
+          runStatus?: string;
+        };
+        const status = typeof errObj?.status === "number" ? errObj.status : 400;
+        ctx.sendJson(status, {
+          ok: false,
+          ...(typeof errObj?.code === "string" ? { code: errObj.code } : {}),
+          ...(typeof errObj?.runId === "string" ? { runId: errObj.runId } : {}),
+          ...(typeof errObj?.runStatus === "string" ? { runStatus: errObj.runStatus } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
       return true;
     }

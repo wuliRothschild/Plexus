@@ -497,6 +497,12 @@ export interface PlexusMessages {
     branchedNotice: string;
     duplicatedNotice: string;
     runningCountLabel: string;
+    workflowOwnedBadge: string;
+    workflowOwnedHint: string;
+    workflowComposerLocked: string;
+    openWorkflowBtn: string;
+    resumeWorkflowBtn: string;
+    duplicateStandaloneBtn: string;
   };
   providers: {
     title: string;
@@ -1242,6 +1248,12 @@ const ZH_CN: PlexusMessages = {
     branchedNotice: "已创建分支会话",
     duplicatedNotice: "已复制会话",
     runningCountLabel: "{count} 运行中",
+    workflowOwnedBadge: "工作流托管会话",
+    workflowOwnedHint: "此会话由工作流编排器托管，直接发送消息不会回流至工作流引擎。请在工作流中恢复或切换模型，或复制为独立会话继续对话。",
+    workflowComposerLocked: "该会话由工作流托管；请点击上方「恢复工作流」或「复制为独立会话」",
+    openWorkflowBtn: "打开工作流",
+    resumeWorkflowBtn: "恢复工作流",
+    duplicateStandaloneBtn: "复制为独立会话",
   },
   providers: {
     title: "模型与运行时",
@@ -1987,6 +1999,12 @@ const EN: PlexusMessages = {
     branchedNotice: "Branched session created",
     duplicatedNotice: "Session duplicated",
     runningCountLabel: "{count} running",
+    workflowOwnedBadge: "Workflow-Managed Session",
+    workflowOwnedHint: "This session is owned by a workflow run; direct messages here will not flow back into the workflow engine. Resume or switch models on the workflow, or duplicate into a standalone session.",
+    workflowComposerLocked: "Managed by workflow — use Resume Workflow or Duplicate as Standalone above",
+    openWorkflowBtn: "Open Workflow",
+    resumeWorkflowBtn: "Resume Workflow",
+    duplicateStandaloneBtn: "Duplicate as Standalone",
   },
   providers: {
     title: "Models & Runtimes",
