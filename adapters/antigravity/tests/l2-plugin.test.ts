@@ -370,9 +370,32 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
         runName: "InterruptedTest",
         status: "stopped",
         reason: "interrupted",
+        stopSource: "daemon:shutdown",
       },
     });
-    expect(stoppedInterruptedMsg).toContain('<workflow-stopped run_id="r-int" run_name="InterruptedTest" reason="interrupted">');
+    expect(stoppedInterruptedMsg).toContain(
+      '<workflow-stopped run_id="r-int" run_name="InterruptedTest" reason="interrupted" source="daemon:shutdown">',
+    );
+    expect(stoppedInterruptedMsg).toContain("触发来源：daemon:shutdown");
+
+    const stoppedModelMsg = formatWorkflowWakeupMessage({
+      sequence: 12,
+      timestamp: Date.now(),
+      scope: "run:r-mcp",
+      type: "workflow.notification",
+      payload: {
+        kind: "settled",
+        runId: "r-mcp",
+        runName: "McpStopTest",
+        status: "stopped",
+        reason: "model",
+        stopSource: "mcp",
+      },
+    });
+    expect(stoppedModelMsg).toContain(
+      '<workflow-stopped run_id="r-mcp" run_name="McpStopTest" reason="model" source="mcp">',
+    );
+    expect(stoppedModelMsg).toContain("触发来源：mcp");
 
     const homeDir = mkdtempSync(join(tmpdir(), "plexus-agy-resume-home-"));
     const repoDir = mkdtempSync(join(tmpdir(), "plexus-agy-resume-repo-"));

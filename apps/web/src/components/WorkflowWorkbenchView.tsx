@@ -9,7 +9,6 @@ import {
   GripVertical,
   Layers,
   LayoutGrid,
-  Pause,
   Play,
   Plus,
   Trash2,
@@ -18,6 +17,7 @@ import {
 import {
   ContextMenu,
   WorkflowHubView,
+  WorkflowPauseButton,
   WorkflowRunDigest,
   getEffectiveWorkflowStatus,
   getMessages,
@@ -60,7 +60,7 @@ export interface WorkflowWorkbenchViewProps {
   onPrepareQuickScript: () => void;
   onOpenSaveComposerAsTemplate: () => void;
   onSelectRunCanvas: (runId: string) => void;
-  onStopRun: (runId: string) => void;
+  onStopRun: (runId: string, source?: string) => void;
   onResumeRun: (runId: string) => void;
   onDeleteRun: (runId: string) => void;
   onReorderRuns?: (orderedRunIds: string[]) => void;
@@ -484,16 +484,15 @@ export function WorkflowWorkbenchView({
                               className="wf-overview-card-actions"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <button
-                                type="button"
-                                className="plexus-run-action-btn"
-                                disabled={!controls.canPause || busy !== undefined}
-                                aria-label={msg.workflow.pauseBtn}
-                                title={msg.workflow.pauseBtn}
-                                onClick={() => onStopRun(item.runId)}
-                              >
-                                <Pause size={12} />
-                              </button>
+                              <WorkflowPauseButton
+                                runId={item.runId}
+                                source="ui:workbench-overview"
+                                variant="card-icon"
+                                iconSize={12}
+                                canPause={controls.canPause}
+                                disabled={busy !== undefined}
+                                onConfirmStop={(id, source) => onStopRun(id, source)}
+                              />
                               <button
                                 type="button"
                                 className="plexus-run-action-btn"
@@ -654,7 +653,7 @@ export function WorkflowWorkbenchView({
                     setGroupDraft(target.groupName ?? "");
                   }
                 : undefined,
-              onStop: () => onStopRun(target.runId),
+              onStop: () => onStopRun(target.runId, "ui:workbench-context-menu"),
               onResume: () => onResumeRun(target.runId),
               onSaveAsTemplate: () => onSaveRunAsTemplate(target.runId),
               onCopyId: onCopyRunId ? () => onCopyRunId(target.runId) : undefined,

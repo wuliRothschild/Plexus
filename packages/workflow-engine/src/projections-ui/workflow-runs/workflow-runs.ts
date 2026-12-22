@@ -134,6 +134,7 @@ export interface WorkflowRunState {
   toolCallId?: string;
   status: "pending" | "running" | "completed" | "errored" | "stopped";
   stopReason?: "user" | "model" | "provider" | "interrupted" | "superseded";
+  stopSource?: string;
   resumedFrom?: string;
   supersededBy?: string;
   usage: WorkflowRunUsage;
@@ -169,6 +170,7 @@ export const WORKFLOW_RUN_FIELD_ORDER: readonly (keyof WorkflowRunState)[] = [
   "toolCallId",
   "status",
   "stopReason",
+  "stopSource",
   "resumedFrom",
   "supersededBy",
   "usage",

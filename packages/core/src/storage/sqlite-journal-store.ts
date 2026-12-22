@@ -65,6 +65,7 @@ interface RawRunRow {
   spent_tokens: number;
   status: string;
   stop_reason: string | null;
+  stop_source: string | null;
   superseded_by: string | null;
   failure_json: string | null;
   result_json: string | null;
@@ -126,6 +127,7 @@ function decodeRunRow(row: RawRunRow): RunRecord {
   if (row.args_json !== null) out.args = JSON.parse(row.args_json) as Record<string, unknown>;
   if (row.resumed_from !== null) out.resumedFrom = row.resumed_from;
   if (row.stop_reason !== null) out.stopReason = row.stop_reason as RunStopReason;
+  if (row.stop_source !== null) out.stopSource = row.stop_source;
   if (row.superseded_by !== null) out.supersededBy = row.superseded_by;
   if (row.failure_json !== null) out.failure = JSON.parse(row.failure_json) as WorkflowErrorJson;
   if (row.result_json !== null) out.result = JSON.parse(row.result_json) as unknown;
@@ -183,8 +185,8 @@ export class SqliteJournalStore implements JournalStorePort {
       `INSERT INTO dwf_run (
         run_id, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
         args_json, resumed_from, caps_max_concurrency, spent_tokens, status,
-        stop_reason, superseded_by, failure_json, result_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        stop_reason, stop_source, superseded_by, failure_json, result_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       record.runId,
       record.parentSessionId ?? null,
       record.cwd ?? null,
@@ -198,6 +200,7 @@ export class SqliteJournalStore implements JournalStorePort {
       record.spentTokens,
       record.status,
       record.stopReason ?? null,
+      record.stopSource ?? null,
       record.supersededBy ?? null,
       serializeOptionalJson(record.failure),
       serializeOptionalJson(record.result),
@@ -211,7 +214,7 @@ export class SqliteJournalStore implements JournalStorePort {
       .prepare(
         `SELECT run_id, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
                 args_json, resumed_from, caps_max_concurrency, spent_tokens, status,
-                stop_reason, superseded_by, failure_json, result_json
+                stop_reason, stop_source, superseded_by, failure_json, result_json
          FROM dwf_run WHERE run_id = ?`,
       )
       .get(runId) as RawRunRow | undefined;
@@ -224,7 +227,7 @@ export class SqliteJournalStore implements JournalStorePort {
     if (status === "pending" || status === "running") {
       changes = this.db.run(
         `UPDATE dwf_run
-         SET status = ?, stop_reason = NULL, superseded_by = NULL, failure_json = NULL, result_json = NULL, updated_at = ?
+         SET status = ?, stop_reason = NULL, stop_source = NULL, superseded_by = NULL, failure_json = NULL, result_json = NULL, updated_at = ?
          WHERE run_id = ?`,
         status,
         now,
@@ -233,10 +236,11 @@ export class SqliteJournalStore implements JournalStorePort {
     } else if (settlement && "result" in settlement && settlement.result !== undefined) {
       changes = this.db.run(
         `UPDATE dwf_run
-         SET status = ?, stop_reason = ?, superseded_by = ?, failure_json = ?, result_json = ?, updated_at = ?
+         SET status = ?, stop_reason = ?, stop_source = ?, superseded_by = ?, failure_json = ?, result_json = ?, updated_at = ?
          WHERE run_id = ?`,
         status,
         settlement.stopReason ?? null,
+        settlement.stopSource ?? null,
         settlement.supersededBy ?? null,
         serializeOptionalJson(settlement.failure),
         JSON.stringify(settlement.result),
@@ -246,10 +250,11 @@ export class SqliteJournalStore implements JournalStorePort {
     } else {
       changes = this.db.run(
         `UPDATE dwf_run
-         SET status = ?, stop_reason = ?, superseded_by = ?, failure_json = ?, updated_at = ?
+         SET status = ?, stop_reason = ?, stop_source = ?, superseded_by = ?, failure_json = ?, updated_at = ?
          WHERE run_id = ?`,
         status,
         settlement?.stopReason ?? null,
+        settlement?.stopSource ?? null,
         settlement?.supersededBy ?? null,
         serializeOptionalJson(settlement?.failure),
         now,
@@ -657,7 +662,7 @@ export class SqliteJournalStore implements JournalStorePort {
       .prepare(
         `SELECT run_id, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
                 args_json, resumed_from, caps_max_concurrency, spent_tokens, status,
-                stop_reason, superseded_by, failure_json, result_json
+                stop_reason, stop_source, superseded_by, failure_json, result_json
          FROM dwf_run
          ORDER BY updated_at DESC, created_at DESC
          LIMIT ?`,

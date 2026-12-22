@@ -17,3 +17,10 @@ export function readWorkflowRunStopReason(value: unknown): WorkflowRunState["sto
     ? (value as WorkflowRunState["stopReason"])
     : undefined;
 }
+
+/** 载荷上的停止来源：非空裁剪串，超长安全截断，防止单字段污染状态树。 */
+export function readWorkflowRunStopSource(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 256) : undefined;
+}

@@ -39,6 +39,7 @@ import {
   type Caps,
   type ImportedRunCache,
   type RunSettlement,
+  type RunStopMeta,
   type ValidateFn,
   type WorkflowDriver,
   type WorkflowReportSink,
@@ -498,26 +499,32 @@ function bridge(deps: BridgeDeps): Promise<RunSettlement> {
     // 关闭，见下），其余一律 "user"。
     function onAbort(): void {
       if (finalized) return;
-      const reason: unknown = signal?.reason;
-      const supersededBy = readSupersededBy(reason);
+      const rawReason: unknown = signal?.reason;
+      const stopSource = readStopSource(rawReason);
+      const stopMeta = readStopMeta(rawReason);
+      const supersededBy = readSupersededBy(rawReason);
       if (supersededBy !== undefined) {
-        engine.stop("superseded", undefined, supersededBy);
+        engine.stop("superseded", undefined, supersededBy, stopSource, stopMeta);
         return;
       }
+      const normalizedReason = readAbortReasonKind(rawReason);
       // 宿主主动停下自己拥有的 run（run service 的 close()）。它不是用户取消：带 Interrupted 失败编码落库，与超时 /
       // 沙箱崩溃同一族——stopped(interrupted) 可 resume，而 stopped(user) 在 UI 上读作
       // 「用户按了停止」。错误文本指名 run 与成因，下一次激活时详情页据它解释这一行。
-      if (reason === "interrupted") {
+      if (normalizedReason === "interrupted") {
         engine.stop(
           "interrupted",
           new WorkflowError(
             "Interrupted",
             `dynamic workflow run ${runId} was interrupted: the owning session closed before the run settled`,
           ),
+          undefined,
+          stopSource,
+          stopMeta,
         );
         return;
       }
-      engine.stop(reason === "model" ? "model" : "user");
+      engine.stop(normalizedReason === "model" ? "model" : "user", undefined, undefined, stopSource, stopMeta);
     }
 
     // 一切结算（complete / fail / stop / 引擎内部 cap 失败）都经 engine.settled 冒出到 finalize。
@@ -785,4 +792,44 @@ function readSupersededBy(reason: unknown): string | undefined {
   if (typeof reason !== "object" || reason === null) return undefined;
   const value = (reason as { superseded?: unknown }).superseded;
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/** 兼容纯字符串与结构化 `{ reason, source, meta }` 两种 abort reason 形态。 */
+function readAbortReasonKind(reason: unknown): "user" | "model" | "interrupted" {
+  const raw =
+    typeof reason === "string"
+      ? reason
+      : typeof reason === "object" && reason !== null
+        ? (reason as { reason?: unknown }).reason
+        : undefined;
+  if (raw === "model" || raw === "interrupted") return raw;
+  return "user";
+}
+
+function readStopSource(reason: unknown): string | undefined {
+  if (typeof reason !== "object" || reason === null) return undefined;
+  const value = (reason as { source?: unknown }).source;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 256) : undefined;
+}
+
+function readStopMeta(reason: unknown): RunStopMeta | undefined {
+  if (typeof reason !== "object" || reason === null) return undefined;
+  const meta = (reason as { meta?: unknown }).meta;
+  if (typeof meta !== "object" || meta === null) return undefined;
+  const rec = meta as { remoteAddress?: unknown; userAgent?: unknown };
+  const remoteAddress =
+    typeof rec.remoteAddress === "string" && rec.remoteAddress.trim()
+      ? rec.remoteAddress.trim().slice(0, 128)
+      : undefined;
+  const userAgent =
+    typeof rec.userAgent === "string" && rec.userAgent.trim()
+      ? rec.userAgent.trim().slice(0, 256)
+      : undefined;
+  if (!remoteAddress && !userAgent) return undefined;
+  return {
+    ...(remoteAddress ? { remoteAddress } : {}),
+    ...(userAgent ? { userAgent } : {}),
+  };
 }

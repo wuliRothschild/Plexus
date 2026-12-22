@@ -3831,6 +3831,56 @@ button:focus-visible {
   background: rgba(224, 108, 117, 0.28);
 }
 
+.plexus-pause-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.plexus-pause-confirm.is-tight {
+  gap: 3px;
+}
+
+.plexus-btn-warning-xs {
+  border-radius: var(--plexus-r-md);
+  border: 1px solid rgba(236, 150, 62, 0.55);
+  background: rgba(236, 150, 62, 0.16);
+  color: var(--plexus-accent);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  height: 24px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  transition: background var(--wf-t-fast) var(--wf-ease), border-color var(--wf-t-fast) var(--wf-ease);
+}
+
+.plexus-btn-warning-xs:hover {
+  background: rgba(236, 150, 62, 0.28);
+  border-color: rgba(236, 150, 62, 0.78);
+}
+
+.plexus-btn-warning-xs.is-tight {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+
+.plexus-pause-cancel-btn.is-tight {
+  height: 20px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.plexus-run-actions:has(.plexus-pause-confirm),
+.wf-overview-card-actions:has(.plexus-pause-confirm) {
+  opacity: 1 !important;
+}
+
 /* ZCode v4.0.0 1:1 WorkflowWorkspaceSidePane Logbook */
 .wf-ws-pane {
   display: flex;

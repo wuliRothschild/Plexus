@@ -18,6 +18,7 @@ import type {
   InstanceRef,
   JournalStorePort,
   RunEvent,
+  RunStopMeta,
   RunStopReason,
   WorkflowDriver,
   WorkflowError,
@@ -31,7 +32,14 @@ import type {
 export type RunSettlement =
   | { status: "completed"; artifact: unknown }
   | { status: "errored"; error: WorkflowError }
-  | { status: "stopped"; reason: RunStopReason; supersededBy?: string; error?: WorkflowError };
+  | {
+      status: "stopped";
+      reason: RunStopReason;
+      stopSource?: string;
+      stopMeta?: RunStopMeta;
+      supersededBy?: string;
+      error?: WorkflowError;
+    };
 
 /**
  * 一个用户面产物 id 在本 run 内的状态：它属于哪个成员种类、已成功几版、（预置才有）它的

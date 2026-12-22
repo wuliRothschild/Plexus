@@ -68,7 +68,11 @@ import {
   workflowInstanceRef,
 } from "./workflow-runs-entries.js";
 import { canonicalWorkflowRun, workflowRunUnchanged } from "./workflow-runs-delta.js";
-import { readRunIdField, readWorkflowRunStopReason } from "./workflow-runs-lineage.js";
+import {
+  readRunIdField,
+  readWorkflowRunStopReason,
+  readWorkflowRunStopSource,
+} from "./workflow-runs-lineage.js";
 import { carryNodeProgress, reduceNodeProgress } from "./workflow-runs-node-progress.js";
 import { reduceHoleFilled, reduceHoleReached, withoutWaitingHoles } from "./workflow-runs-holes.js";
 import { reducePhaseEntered, reduceRunLaunched } from "./workflow-runs-phases.js";
@@ -573,6 +577,8 @@ function applyWorkflowRunEvent(
       // 后继指针只随 superseded 到达（卡片据它画「已被 run X 替代」的链接）。
       const carriedStopReason =
         status === "stopped" ? readWorkflowRunStopReason(payload.stopReason) : undefined;
+      const carriedStopSource =
+        status === "stopped" ? readWorkflowRunStopSource(payload.stopSource) : undefined;
       const supersededBy =
         carriedStopReason === "superseded" ? readRunIdField(payload.supersededBy) : undefined;
       // 之前的 journal 里 `run-settled` 的 status 是
@@ -588,6 +594,7 @@ function applyWorkflowRunEvent(
         ...cleared,
         status: terminal ? status : "errored",
         ...(carriedStopReason === undefined ? {} : { stopReason: carriedStopReason }),
+        ...(carriedStopSource === undefined ? {} : { stopSource: carriedStopSource }),
         ...(supersededBy === undefined ? {} : { supersededBy }),
         ...(settledMessage === undefined
           ? {}

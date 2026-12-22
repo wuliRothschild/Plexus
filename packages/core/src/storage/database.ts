@@ -22,6 +22,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     spent_tokens INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     stop_reason TEXT,
+    stop_source TEXT,
     superseded_by TEXT,
     failure_json TEXT,
     result_json TEXT,
@@ -449,6 +450,13 @@ export class PlexusDatabase {
     this.transaction(() => {
       for (const ddl of SCHEMA_STATEMENTS) {
         this.db.exec(ddl);
+      }
+      const dwfRunCols = this.db
+        .prepare(`PRAGMA table_info(dwf_run)`)
+        .all() as Array<{ name?: string }>;
+      const dwfRunColNames = new Set(dwfRunCols.map((c) => c.name));
+      if (!dwfRunColNames.has("stop_source")) {
+        this.db.exec(`ALTER TABLE dwf_run ADD COLUMN stop_source TEXT`);
       }
       const dwfNodeCols = this.db
         .prepare(`PRAGMA table_info(dwf_node)`)

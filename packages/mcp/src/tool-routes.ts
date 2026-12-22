@@ -36,7 +36,7 @@ export function routeWorkflowAction(input: {
     resume: ["POST", `/api/workflows/${id}/resume`, input],
     amend: ["POST", `/api/workflows/${id}/amend`, input],
     fill_hole: ["POST", `/api/workflows/${id}/holes/${enc(input.holeSiteId)}/fill`, { body: input.body }],
-    stop: ["POST", `/api/workflows/${id}/stop`, {}],
+    stop: ["POST", `/api/workflows/${id}/stop`, { reason: "model", source: "mcp" }],
     delete: ["DELETE", `/api/workflows/${id}`],
     hub: ["GET", `/api/workflows/hub?cwd=${enc(input.cwd)}`],
   };

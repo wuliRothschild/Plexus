@@ -232,6 +232,22 @@ export const WorkflowRunArtifactSummarySchema = z
   .strict();
 export type WorkflowRunArtifactSummary = z.infer<typeof WorkflowRunArtifactSummarySchema>;
 
+export const WorkflowStopMetaSchema = z
+  .object({
+    remoteAddress: z.string().min(1).max(128).optional(),
+    userAgent: z.string().min(1).max(256).optional(),
+  })
+  .strict();
+export type WorkflowStopMeta = z.infer<typeof WorkflowStopMetaSchema>;
+
+export const WorkflowStopRequestSchema = z
+  .object({
+    reason: z.enum(["user", "model", "interrupted"]).optional(),
+    source: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type WorkflowStopRequest = z.infer<typeof WorkflowStopRequestSchema>;
+
 export const WorkflowNotificationSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -239,6 +255,8 @@ export const WorkflowNotificationSchema = z.discriminatedUnion("kind", [
       runId: z.string().min(1).max(128),
       status: z.enum(["completed", "errored", "stopped"]),
       stopReason: z.enum(["user", "model", "provider", "interrupted", "superseded"]).optional(),
+      stopSource: z.string().min(1).max(256).optional(),
+      stopMeta: WorkflowStopMetaSchema.optional(),
       summary: z.string().max(500),
       result: z.string().max(4_000).optional(),
       resultForm: z.enum(["prose", "json"]).optional(),

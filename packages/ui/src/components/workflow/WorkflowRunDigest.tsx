@@ -4,7 +4,6 @@ import {
   CircleHelp,
   GitBranch,
   Maximize2,
-  Pause,
   PenLine,
   Play,
   SlidersHorizontal,
@@ -26,6 +25,7 @@ import {
 import type { RuntimeModelCatalogEntry } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { WorkflowPauseButton } from "./WorkflowPauseButton.js";
 import { WorkflowRunSettingsPopover } from "./WorkflowRunSettingsPopover.js";
 import {
   canEditWorkflowRunSettings,
@@ -74,7 +74,7 @@ export interface WorkflowRunDigestProps {
   catalogLoading?: boolean;
   onRefreshCatalog?: () => Promise<void> | void;
   busyAction?: "pause" | "resume";
-  onStop?: (runId: string) => void;
+  onStop?: (runId: string, source?: string) => void;
   onResume?: (runId: string) => void;
   onDelete?: (runId: string) => void;
   onUpdateSettings?: (runId: string, next: WorkflowRunSettingsUpdate) => void;
@@ -292,16 +292,15 @@ export function WorkflowRunDigest({
           </button>
 
           {onStop ? (
-            <button
-              type="button"
-              aria-label={msg.pauseBtn}
-              title={controls.canPause ? msg.pauseBtn : msg.pauseDisabledHint}
-              className="wf-header-icon-btn"
-              disabled={!controls.canPause || busyAction !== undefined}
-              onClick={() => onStop(run.runId)}
-            >
-              <Pause size={12} />
-            </button>
+            <WorkflowPauseButton
+              runId={run.runId}
+              source="ui:digest"
+              variant="header-icon"
+              iconSize={12}
+              canPause={controls.canPause}
+              disabled={busyAction !== undefined}
+              onConfirmStop={(id, source) => onStop(id, source)}
+            />
           ) : null}
 
           {onResume ? (

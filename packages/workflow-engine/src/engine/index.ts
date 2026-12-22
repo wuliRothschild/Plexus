@@ -81,6 +81,7 @@ export {
   type RunSettlementRecord,
   type RunStallInfo,
   type RunStatus,
+  type RunStopMeta,
   type RunStopReason,
   type SessionRef,
   type StoredEvent,

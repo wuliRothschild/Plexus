@@ -307,6 +307,12 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
 
     if (status === "stopped") {
       const stopReason = reason || "stopped";
+      const stopSource =
+        typeof payload.stopSource === "string" && payload.stopSource.trim()
+          ? payload.stopSource.trim()
+          : undefined;
+      const sourceAttr = stopSource ? ` source="${stopSource.replace(/"/g, "&quot;")}"` : "";
+      const sourceLine = stopSource ? `触发来源：${stopSource}` : undefined;
       const errObj =
         typeof payload.error === "object" && payload.error !== null
           ? (payload.error as Record<string, unknown>)
@@ -314,8 +320,9 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
       const errMsg = typeof errObj?.message === "string" ? errObj.message : undefined;
       if (stopReason === "provider") {
         return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="provider">`,
+          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="provider"${sourceAttr}>`,
           `工作流「${runName}」因外部提供方异常已安全自动暂停（已完成阶段结果已保留）：`,
+          ...(sourceLine ? [sourceLine] : []),
           `原因：${errMsg ?? "模型额度耗尽、网络连接中断或上游服务暂不可用"}`,
           `请告知用户检查账户额度、切换账号或恢复网络后，在 Plexus 界面点击「恢复并重试」或由你调用 plexus_workflow(action: "resume", runId: "${runId}") 无损续跑。`,
           `</workflow-stopped>`,
@@ -323,8 +330,9 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
       }
       if (stopReason === "user") {
         return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="user">`,
+          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="user"${sourceAttr}>`,
           `工作流「${runName}」已被用户手动暂停/中止（已完成节点成果与原生会话现场均已保留）。`,
+          ...(sourceLine ? [sourceLine] : []),
           ...(errMsg ? [`原因：${errMsg}`] : []),
           `如需从断点无损恢复，可在 Plexus 界面点击「恢复继续」或由你调用 plexus_workflow(action: "resume", runId: "${runId}")。`,
           `</workflow-stopped>`,
@@ -332,8 +340,9 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
       }
       if (stopReason === "interrupted") {
         return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="interrupted">`,
+          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="interrupted"${sourceAttr}>`,
           `工作流「${runName}」因守护进程中断/重启而自动安全暂停（已完成节点与原生会话现场均已保留）。`,
+          ...(sourceLine ? [sourceLine] : []),
           ...(errMsg ? [`详情：${errMsg}`] : []),
           `如需从断点无损恢复，可在 Plexus 界面点击「恢复继续」或由你调用 plexus_workflow(action: "resume", runId: "${runId}")。`,
           `</workflow-stopped>`,
@@ -341,16 +350,17 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
       }
       if (stopReason === "model") {
         return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="model">`,
-          `工作流「${runName}」因模型/运行时配置原因已安全暂停（已完成节点已保留）。`,
+          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="model"${sourceAttr}>`,
+          `工作流「${runName}」已由代理/模型指令暂停（已完成节点已保留）。`,
+          ...(sourceLine ? [sourceLine] : []),
           ...(errMsg ? [`原因：${errMsg}`] : []),
-          `请检查或调整模型后调用 plexus_workflow(action: "resume", runId: "${runId}") 无损续跑。`,
+          `如需继续执行，请调用 plexus_workflow(action: "resume", runId: "${runId}") 无损续跑。`,
           `</workflow-stopped>`,
         ].join("\n");
       }
       return [
-        `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="${stopReason}">`,
-        `工作流「${runName}」已暂停（reason=${stopReason}）。${errMsg ? `\n详情：${errMsg}` : ""}`,
+        `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="${stopReason}"${sourceAttr}>`,
+        `工作流「${runName}」已暂停（reason=${stopReason}）。${sourceLine ? `\n${sourceLine}` : ""}${errMsg ? `\n详情：${errMsg}` : ""}`,
         `如需从断点继续执行，请调用 plexus_workflow(action: "resume", runId: "${runId}")。`,
         `</workflow-stopped>`,
       ].join("\n");

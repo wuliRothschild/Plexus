@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   SwitchModelRequestSchema,
+  WorkflowStopRequestSchema,
   WORKFLOW_WORKSPACE_LIMITS,
   type PermissionPolicy,
 } from "@plexus/protocol";
@@ -509,9 +510,65 @@ export function registerWorkflowRoutes(
     const stopMatch = /^\/api\/workflows\/([^/]+)\/stop$/.exec(ctx.pathname);
     if (stopMatch && ctx.method === "POST") {
       const runId = decodeURIComponent(stopMatch[1]!);
-      const body = await ctx.readJsonBody<{ reason?: "user" | "model" | "interrupted" }>();
-      const stopped = await service.stop(runId, body.reason ?? "user");
-      ctx.sendJson(200, { stopped });
+      let rawBody: Record<string, unknown> = {};
+      try {
+        const body = await ctx.readJsonBody<Record<string, unknown>>();
+        if (body && typeof body === "object" && !Array.isArray(body)) {
+          rawBody = body;
+        }
+      } catch {
+        // Treat empty/absent body cleanly as default stop request.
+      }
+      const parsed = WorkflowStopRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        ctx.sendJson(400, {
+          ok: false,
+          code: "invalid_stop_request",
+          error: parsed.error.issues.map((i) => i.message).join("; "),
+        });
+        return true;
+      }
+      const reason = parsed.data.reason ?? "user";
+      const headerSourceRaw = ctx.req.headers["x-plexus-source"];
+      const headerSource =
+        typeof headerSourceRaw === "string" && headerSourceRaw.trim().length > 0
+          ? headerSourceRaw.trim().slice(0, 160)
+          : undefined;
+      const stopSource = parsed.data.source ?? headerSource ?? "http:unknown";
+      const remoteAddressRaw = ctx.req.socket?.remoteAddress;
+      const remoteAddress =
+        typeof remoteAddressRaw === "string" && remoteAddressRaw.trim().length > 0
+          ? remoteAddressRaw.trim().slice(0, 128)
+          : undefined;
+      const uaRaw = ctx.req.headers["user-agent"];
+      const userAgent =
+        typeof uaRaw === "string" && uaRaw.trim().length > 0
+          ? uaRaw.replace(/[\r\n]+/g, " ").trim().slice(0, 256)
+          : undefined;
+      const stopMeta =
+        remoteAddress || userAgent
+          ? {
+              ...(remoteAddress ? { remoteAddress } : {}),
+              ...(userAgent ? { userAgent } : {}),
+            }
+          : undefined;
+
+      const stopped = await service.stop(runId, reason, {
+        source: stopSource,
+        ...(stopMeta ? { meta: stopMeta } : {}),
+      });
+      console.info(
+        "[plexus:workflow-stop]",
+        JSON.stringify({
+          runId,
+          reason,
+          stopSource,
+          ...(remoteAddress ? { remoteAddress } : {}),
+          ...(userAgent ? { userAgent } : {}),
+          stopped,
+        }),
+      );
+      ctx.sendJson(200, { stopped, reason, stopSource });
       return true;
     }
 

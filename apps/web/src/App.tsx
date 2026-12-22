@@ -1042,10 +1042,10 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     [client, hydrateAll, showErrorNote],
   );
 
-  const handleStopRun = async (runId: string) => {
+  const handleStopRun = async (runId: string, source = "ui:workbench") => {
     setBusyRunActions((p) => ({ ...p, [runId]: "pause" }));
     try {
-      await client.stopWorkflow(runId);
+      await client.stopWorkflow(runId, { reason: "user", source });
     } catch (err) {
       showErrorNote(err);
     } finally {

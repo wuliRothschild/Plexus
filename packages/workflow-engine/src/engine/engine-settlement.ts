@@ -8,7 +8,7 @@
  */
 
 import type { EngineState } from "./engine-state.js";
-import type { RunSettlementRecord, RunStatus, RunStopReason } from "./types.js";
+import type { RunSettlementRecord, RunStatus, RunStopMeta, RunStopReason } from "./types.js";
 import { WorkflowError } from "./types.js";
 
 /**
@@ -43,6 +43,8 @@ export function settleStopped(
   reason: RunStopReason,
   error?: WorkflowError,
   supersededBy?: string,
+  stopSource?: string,
+  stopMeta?: RunStopMeta,
 ): void {
   if (state.isRunSettled()) return;
   state.markSettled();
@@ -51,12 +53,16 @@ export function settleStopped(
   // stopped 信封整体重写，分两笔写就有一个「已 superseded 却不知道被谁替代」的窗口。
   finishRun(state, "stopped", {
     stopReason: reason,
+    ...(stopSource === undefined ? {} : { stopSource }),
+    ...(stopMeta === undefined ? {} : { stopMeta }),
     ...(supersededBy === undefined ? {} : { supersededBy }),
     ...(error === undefined ? {} : { failure: error.toJSON() }),
   });
   state.resolveSettled({
     status: "stopped",
     reason,
+    ...(stopSource === undefined ? {} : { stopSource }),
+    ...(stopMeta === undefined ? {} : { stopMeta }),
     ...(supersededBy === undefined ? {} : { supersededBy }),
     ...(error === undefined ? {} : { error }),
   });
@@ -84,6 +90,8 @@ function finishRun(state: EngineState, status: RunStatus, settlement?: RunSettle
     type: "run-settled",
     status,
     ...(settlement?.stopReason === undefined ? {} : { stopReason: settlement.stopReason }),
+    ...(settlement?.stopSource === undefined ? {} : { stopSource: settlement.stopSource }),
+    ...(settlement?.stopMeta === undefined ? {} : { stopMeta: settlement.stopMeta }),
     ...(settlement?.supersededBy === undefined ? {} : { supersededBy: settlement.supersededBy }),
     ...(settlement?.failure === undefined ? {} : { error: settlement.failure }),
   });

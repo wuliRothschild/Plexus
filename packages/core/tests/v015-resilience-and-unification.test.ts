@@ -1187,4 +1187,171 @@ return out;
     expect(daemon.journal.getRun(run1.runId)?.status).toBe("completed");
     expect(ask2Attempts).toBe(1);
   }, 20_000);
+
+  it("audits stop provenance across /api/workflows/:id/stop, dwf_run, dwf_event run-settled, workflow.notification, and cold projection", async () => {
+    const home = makeTempHome();
+    const { daemon, workflows } = createIsolatedDaemon(home);
+    let releaseTurn: (() => void) | undefined;
+    let turnStarted!: () => void;
+    let turnStartedPromise = new Promise<void>((r) => {
+      turnStarted = r;
+    });
+    let allowComplete = false;
+    daemon.registerAdapter(
+      makeAdapter({
+        harnessId: "dsh",
+        onTurn: async () => {
+          if (allowComplete) {
+            return { status: "completed", text: "finished" };
+          }
+          turnStarted();
+          await new Promise<void>((resolve) => {
+            releaseTurn = resolve;
+          });
+          return { status: "cancelled", text: "" };
+        },
+      }),
+    );
+    await daemon.start();
+
+    const settledNotifications: Array<Record<string, unknown>> = [];
+    const unsub = daemon.bus.subscribe((env) => {
+      if (env.type === "workflow.notification") {
+        settledNotifications.push(env.payload as Record<string, unknown>);
+      }
+    });
+    cleanups.push(() => unsub());
+
+    const scriptText = `
+      const w = agent("Worker", { model: model("dsh/deepseek-flash") });
+      return await w.ask("LONG_TASK");
+    `;
+
+    // 1. MCP-style stop with explicit { reason: "model", source: "mcp" } + User-Agent
+    const runMcp = await workflows.launch({
+      cwd: home,
+      name: "MCP Stop Audit",
+      confirmed: true,
+      scriptText,
+    });
+    await turnStartedPromise;
+
+    const stopMcpRes = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(runMcp.runId)}/stop`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "Content-Type": "application/json",
+          "User-Agent": "plexus-mcp-audit-test/1.0",
+        },
+        body: JSON.stringify({ reason: "model", source: "mcp" }),
+      },
+    );
+    releaseTurn?.();
+    expect(stopMcpRes.status).toBe(200);
+    expect(await stopMcpRes.json()).toEqual({
+      stopped: true,
+      reason: "model",
+      stopSource: "mcp",
+    });
+
+    const settledMcp = await runMcp.settled;
+    expect(settledMcp).toMatchObject({
+      status: "stopped",
+      reason: "model",
+      stopSource: "mcp",
+    });
+
+    // Persisted on dwf_run
+    const mcpRunRow = daemon.journal.getRun(runMcp.runId);
+    expect(mcpRunRow?.status).toBe("stopped");
+    expect(mcpRunRow?.stopReason).toBe("model");
+    expect(mcpRunRow?.stopSource).toBe("mcp");
+
+    // Persisted on dwf_event run-settled with stopMeta (remoteAddress + userAgent)
+    const mcpSettledEvent = daemon.journal
+      .listEvents(runMcp.runId, { types: ["run-settled"], reportItems: "all" })
+      .at(-1)?.event;
+    expect(mcpSettledEvent).toMatchObject({
+      type: "run-settled",
+      status: "stopped",
+      stopReason: "model",
+      stopSource: "mcp",
+      stopMeta: {
+        userAgent: "plexus-mcp-audit-test/1.0",
+      },
+    });
+    expect(
+      (mcpSettledEvent as { stopMeta?: { remoteAddress?: string } })?.stopMeta?.remoteAddress,
+    ).toBeTruthy();
+
+    // Surfaced on workflow.notification (settled)
+    const mcpNotif = settledNotifications.find(
+      (n) => n.kind === "settled" && n.runId === runMcp.runId,
+    );
+    expect(mcpNotif).toMatchObject({
+      status: "stopped",
+      reason: "model",
+      stopSource: "mcp",
+      stopMeta: {
+        userAgent: "plexus-mcp-audit-test/1.0",
+      },
+    });
+
+    // Preserved in cold projection and cleared cleanly upon resume completion
+    const coldProjected = workflows.projectColdRunState(runMcp.runId);
+    expect(coldProjected?.stopReason).toBe("model");
+    expect(coldProjected?.stopSource).toBe("mcp");
+
+    allowComplete = true;
+    const resumedMcp = await workflows.resume(runMcp.runId);
+    expect(resumedMcp.ok).toBe(true);
+    if (resumedMcp.ok) {
+      expect((await resumedMcp.handle.settled).status).toBe("completed");
+    }
+    expect(daemon.journal.getRun(runMcp.runId)?.stopSource).toBeUndefined();
+
+    // 2. Empty-body stop falls back cleanly to reason="user", stopSource="http:unknown" with transport stopMeta
+    allowComplete = false;
+    turnStartedPromise = new Promise<void>((r) => {
+      turnStarted = r;
+    });
+    const runUnknown = await workflows.launch({
+      cwd: home,
+      name: "Unknown HTTP Stop Audit",
+      confirmed: true,
+      scriptText,
+    });
+    await turnStartedPromise;
+
+    const stopUnknownRes = await fetch(
+      `${daemon.url}/api/workflows/${encodeURIComponent(runUnknown.runId)}/stop`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.bearerToken}`,
+          "User-Agent": "MysteryClient/9.9",
+        },
+      },
+    );
+    releaseTurn?.();
+    expect(stopUnknownRes.status).toBe(200);
+    expect(await stopUnknownRes.json()).toEqual({
+      stopped: true,
+      reason: "user",
+      stopSource: "http:unknown",
+    });
+    await runUnknown.settled;
+    const unknownSettledEvent = daemon.journal
+      .listEvents(runUnknown.runId, { types: ["run-settled"], reportItems: "all" })
+      .at(-1)?.event;
+    expect(unknownSettledEvent).toMatchObject({
+      type: "run-settled",
+      status: "stopped",
+      stopReason: "user",
+      stopSource: "http:unknown",
+      stopMeta: { userAgent: "MysteryClient/9.9" },
+    });
+  }, 20_000);
 });

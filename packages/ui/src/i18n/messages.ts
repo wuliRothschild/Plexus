@@ -122,6 +122,9 @@ export interface PlexusMessages {
     moreActorsLabel: string;
     configBtn: string;
     pauseBtn: string;
+    confirmPauseBtn: string;
+    cancelPauseBtn: string;
+    pauseArmHint: string;
     resumeBtn: string;
     pauseDisabledHint: string;
     resumeDisabledHint: string;
@@ -863,6 +866,9 @@ const ZH_CN: PlexusMessages = {
     moreActorsLabel: "展开其余 {count} 个",
     configBtn: "配置",
     pauseBtn: "暂停",
+    confirmPauseBtn: "确认暂停",
+    cancelPauseBtn: "取消暂停",
+    pauseArmHint: "点击进入暂停确认",
     resumeBtn: "继续",
     pauseDisabledHint: "当前状态不可暂停",
     resumeDisabledHint: "当前状态不可继续",
@@ -1614,6 +1620,9 @@ const EN: PlexusMessages = {
     moreActorsLabel: "+{count} more",
     configBtn: "Settings",
     pauseBtn: "Pause",
+    confirmPauseBtn: "Confirm Pause",
+    cancelPauseBtn: "Cancel Pause",
+    pauseArmHint: "Click to confirm pause",
     resumeBtn: "Resume",
     pauseDisabledHint: "Cannot pause in current state",
     resumeDisabledHint: "Cannot resume in current state",

@@ -183,7 +183,10 @@ export interface PlexusApiClient {
     input: { maxConcurrency?: number; subagentModel?: string | null },
   ): Promise<{ runId?: string; ok?: boolean }>;
   rejectPendingWorkflow(approvalId: string, reason?: string): Promise<{ ok?: boolean }>;
-  stopWorkflow(runId: string): Promise<{ stopped?: boolean }>;
+  stopWorkflow(
+    runId: string,
+    opts?: { reason?: "user" | "model" | "interrupted"; source?: string },
+  ): Promise<{ stopped?: boolean; reason?: string; stopSource?: string }>;
   resumeWorkflow(runId: string): Promise<{ ok?: boolean; runId?: string; resumed?: boolean }>;
   updateWorkflowSettings(
     runId: string,
@@ -546,10 +549,17 @@ export function createPlexusClient(
         },
       );
     },
-    stopWorkflow(runId) {
-      return request<{ stopped?: boolean }>(`/api/workflows/${encodeURIComponent(runId)}/stop`, {
-        method: "POST",
-      });
+    stopWorkflow(runId, opts) {
+      return request<{ stopped?: boolean; reason?: string; stopSource?: string }>(
+        `/api/workflows/${encodeURIComponent(runId)}/stop`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            reason: opts?.reason ?? "user",
+            source: opts?.source ?? "ui:workbench",
+          }),
+        },
+      );
     },
     resumeWorkflow(runId) {
       return request<{ ok?: boolean; runId?: string; resumed?: boolean }>(

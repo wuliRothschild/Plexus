@@ -54,6 +54,7 @@ import type {
   RunEvent,
   RunStallInfo,
   RunStatus,
+  RunStopMeta,
   RunStopReason,
   ValidateFn,
   WorkflowDriver,
@@ -526,8 +527,14 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
    * `provider`（driver 经 `stopRun` 报上来的确定性模型侧错误）。`error` 只对后两者在场。
    * first-wins：已结算即忽略。方法体在 engine-settlement.ts 的 settleStopped。
    */
-  stop(reason: RunStopReason, error?: WorkflowError, supersededBy?: string): void {
-    settleStopped(this.state, reason, error, supersededBy);
+  stop(
+    reason: RunStopReason,
+    error?: WorkflowError,
+    supersededBy?: string,
+    stopSource?: string,
+    stopMeta?: RunStopMeta,
+  ): void {
+    settleStopped(this.state, reason, error, supersededBy, stopSource, stopMeta);
   }
 
   /**

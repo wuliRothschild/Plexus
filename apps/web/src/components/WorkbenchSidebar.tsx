@@ -8,7 +8,6 @@ import {
   GripVertical,
   Kanban,
   MessagesSquare,
-  Pause,
   Play,
   Plus,
   Search,
@@ -21,6 +20,7 @@ import {
 import {
   ContextMenu,
   HoverPreviewCard,
+  WorkflowPauseButton,
   getActivePlexusDrag,
   getEffectiveWorkflowStatus,
   getMessages,
@@ -102,7 +102,7 @@ export interface WorkbenchSidebarProps {
   onCopySessionId?: (sessionId: string) => void;
   onSelectProjectCwd: (cwd: string | null) => void;
   onChangeSearch: (q: string) => void;
-  onStopRun: (runId: string) => void;
+  onStopRun: (runId: string, source?: string) => void;
   onResumeRun: (runId: string) => void;
   onRequestDeleteRun: (runId?: string) => void;
   onDeleteRun: (runId: string) => void;
@@ -780,16 +780,15 @@ export function WorkbenchSidebar({
                                   ) : (
                                     <>
                                       {controls.canPause ? (
-                                        <button
-                                          type="button"
-                                          className="plexus-run-action-btn"
+                                        <WorkflowPauseButton
+                                          runId={item.runId}
+                                          source="ui:sidebar"
+                                          variant="card-icon"
+                                          iconSize={11}
+                                          canPause={controls.canPause}
                                           disabled={busy !== undefined}
-                                          aria-label={msg.workflow.pauseBtn}
-                                          title={msg.workflow.pauseBtn}
-                                          onClick={() => onStopRun(item.runId)}
-                                        >
-                                          <Pause size={11} />
-                                        </button>
+                                          onConfirmStop={(id, source) => onStopRun(id, source)}
+                                        />
                                       ) : controls.canResume ? (
                                         <button
                                           type="button"
@@ -1464,7 +1463,7 @@ export function WorkbenchSidebar({
                 setEditingGroupRunId(target.runId);
                 setGroupDraft(target.groupName ?? "");
               },
-              onStop: () => onStopRun(target.runId),
+              onStop: () => onStopRun(target.runId, "ui:sidebar-context-menu"),
               onResume: () => onResumeRun(target.runId),
               onSaveAsTemplate: onSaveRunAsTemplate
                 ? () => onSaveRunAsTemplate(target.runId)

@@ -159,8 +159,12 @@ describe("Workflow card context menu & waiting status dots", () => {
 
     expect(sidebarHtml).toContain('class="plexus-status-dot" data-status="waiting"');
     expect(sidebarHtml).toContain("发布流水线主线");
+    expect(sidebarHtml).toContain('data-testid="workflow-pause-btn"');
+    expect(sidebarHtml).toContain("点击进入暂停确认");
     expect(overviewHtml).toContain('class="plexus-status-dot" data-status="waiting"');
     expect(overviewHtml).toContain("发布流水线主线");
+    expect(overviewHtml).toContain('data-testid="workflow-pause-btn"');
+    expect(overviewHtml).toContain("点击进入暂停确认");
 
     const renameInputHtml = renderToString(
       React.createElement(InlineRenameInput, {

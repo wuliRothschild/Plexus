@@ -223,6 +223,9 @@ export function projectColdRunState(
   return overlayActorResolvedModels(
     {
       ...projected,
+      ...(projected.status === "stopped" && !projected.stopSource && run.stopSource
+        ? { stopSource: run.stopSource }
+        : {}),
       ...(subagentModel ? { subagentModel } : {}),
     },
     actors,

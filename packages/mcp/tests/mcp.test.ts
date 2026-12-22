@@ -197,6 +197,21 @@ describe("@plexus/mcp thin MCP server contract", () => {
       subagentModel: "dsh/deepseek-flash",
     });
 
+    const wfStop = await client.callTool({
+      name: "plexus_workflow",
+      arguments: {
+        action: "stop",
+        runId: "dwfrun_test_1",
+      },
+    });
+    expect(wfStop.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.method).toBe("POST");
+    expect(seenRequests.at(-1)!.url).toBe("/api/workflows/dwfrun_test_1/stop");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toEqual({
+      reason: "model",
+      source: "mcp",
+    });
+
     const reqDecision = await client.callTool({
       name: "plexus_message",
       arguments: {

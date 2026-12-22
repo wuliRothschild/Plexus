@@ -21,6 +21,7 @@ import {
   type RunEvent,
   type RunRecord,
   type RunSettlement,
+  type RunStopMeta,
   type RunStopReason,
   type StoredEvent,
   validate,
@@ -331,12 +332,14 @@ export class WorkflowRunService {
       const run = this.daemon.journal.getRun(runId);
       this.daemon.journal.updateRunStatus(runId, "stopped", {
         stopReason: "interrupted",
+        stopSource: "daemon:orphan-recovery",
         failure: orphanError,
       });
       this.daemon.journal.appendEvent(runId, {
         type: "run-settled",
         status: "stopped",
         stopReason: "interrupted",
+        stopSource: "daemon:orphan-recovery",
         error: orphanError,
       });
       this.daemon.bus.publish({
@@ -349,6 +352,7 @@ export class WorkflowRunService {
           ...(run?.parentSessionId ? { parentSessionId: run.parentSessionId } : {}),
           status: "stopped",
           reason: "interrupted",
+          stopSource: "daemon:orphan-recovery",
           error: orphanError,
         },
       });
@@ -741,7 +745,7 @@ export class WorkflowRunService {
     const activePred = this.activeRuns.get(predecessorRunId);
     if (activePred) {
       activePred.stopOverrideReason = "superseded";
-      activePred.abortController.abort("superseded");
+      activePred.abortController.abort({ superseded: newRunId, source: "amend" });
       await activePred.settled.catch(() => {});
     }
 
@@ -762,6 +766,7 @@ export class WorkflowRunService {
     if (pred.status === "stopped" && pred.stopReason !== "superseded") {
       this.daemon.journal.updateRunStatus(predecessorRunId, "stopped", {
         stopReason: "superseded",
+        stopSource: "amend",
         supersededBy: newRunId,
         ...(pred.failure ? { failure: pred.failure } : {}),
       });
@@ -906,18 +911,26 @@ export class WorkflowRunService {
     return { ok: true, effectiveScript: patched.effectiveScript };
   }
 
-  async stop(runId: string, reason: "user" | "model" | "interrupted" = "user"): Promise<boolean> {
+  async stop(
+    runId: string,
+    reason: "user" | "model" | "interrupted" = "user",
+    opts?: { source?: string; meta?: RunStopMeta },
+  ): Promise<boolean> {
     const active = this.activeRuns.get(runId);
     if (!active) return false;
     active.stopOverrideReason = reason;
-    active.abortController.abort(reason);
+    active.abortController.abort({
+      reason,
+      ...(opts?.source ? { source: opts.source } : {}),
+      ...(opts?.meta ? { meta: opts.meta } : {}),
+    });
     await active.settled.catch(() => {});
     return true;
   }
 
   async deleteRun(runId: string): Promise<boolean> {
     if (this.activeRuns.has(runId)) {
-      await this.stop(runId, "user");
+      await this.stop(runId, "user", { source: "daemon:delete" });
     }
     if (this.daemon.db.isOpen) {
       this.daemon.interactions.cancelOpenForRun(runId, "Workflow run deleted");
@@ -1527,7 +1540,11 @@ export class WorkflowRunService {
     daemon.registerBeforeStop(async () => {
       unsubBus();
       unsubInteractionResolved();
-      await Promise.allSettled([...this.activeRuns.keys()].map((id) => this.stop(id, "interrupted")));
+      await Promise.allSettled(
+        [...this.activeRuns.keys()].map((id) =>
+          this.stop(id, "interrupted", { source: "daemon:shutdown" }),
+        ),
+      );
     });
     daemon.registerWorkflowActorModelSwitcher((runId, siteId, ordinal, targetModel) =>
       this.switchActorModel(runId, siteId, ordinal, targetModel),
@@ -1739,6 +1756,12 @@ export class WorkflowRunService {
             status: settlement.status,
             ...(settlement.status === "completed" ? { artifact: settlement.artifact } : {}),
             ...(settlement.status === "stopped" ? { reason: settlement.reason } : {}),
+            ...(settlement.status === "stopped" && settlement.stopSource
+              ? { stopSource: settlement.stopSource }
+              : {}),
+            ...(settlement.status === "stopped" && settlement.stopMeta
+              ? { stopMeta: settlement.stopMeta }
+              : {}),
             ...(settlement.status === "stopped" && settlement.error
               ? { error: settlement.error.toJSON() }
               : {}),

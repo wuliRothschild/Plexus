@@ -10,7 +10,6 @@ import {
   GitBranch,
   Inbox,
   IterationCw,
-  Pause,
   PenLine,
   Play,
   RotateCcw,
@@ -41,6 +40,7 @@ import { WorkflowAgentFace } from "../workflow-timeline/WorkflowAgentFace.js";
 import { WorkflowCompletionCard } from "./WorkflowCompletionCard.js";
 import { WorkflowArtifactsDock } from "./WorkflowArtifactsDock.js";
 import { WorkflowArtifactViewer } from "./WorkflowArtifactViewer.js";
+import { WorkflowPauseButton } from "./WorkflowPauseButton.js";
 import { WorkflowRunSettingsPopover } from "./WorkflowRunSettingsPopover.js";
 import { WorkflowScriptTranscriptTab } from "./WorkflowScriptTranscriptTab.js";
 import { WorkflowWorkspaceSidePane } from "./WorkflowWorkspaceSidePane.js";
@@ -77,7 +77,7 @@ export interface WorkflowRunSidePaneProps {
   catalogLoading?: boolean;
   onRefreshCatalog?: () => Promise<void> | void;
   busyAction?: "pause" | "resume";
-  onStop?: (runId: string) => void;
+  onStop?: (runId: string, source?: string) => void;
   onResume?: (runId: string) => void;
   onDelete?: (runId: string) => void;
   onAmend?: (runId: string, scriptText: string) => void;
@@ -576,17 +576,15 @@ export function WorkflowRunSidePane({
             <span>{msg.configBtn}</span>
           </button>
           {onStop ? (
-            <button
-              type="button"
-              className="plexus-btn-xs"
-              aria-label={msg.pauseBtn}
-              title={controls.canPause ? msg.pauseBtn : msg.pauseDisabledHint}
-              disabled={!controls.canPause || busyAction !== undefined}
-              onClick={() => onStop(run.runId)}
-            >
-              <Pause size={11} />
-              <span>{msg.pauseBtn}</span>
-            </button>
+            <WorkflowPauseButton
+              runId={run.runId}
+              source="ui:sidepane"
+              variant="compact"
+              iconSize={11}
+              canPause={controls.canPause}
+              disabled={busyAction !== undefined}
+              onConfirmStop={(id, source) => onStop(id, source)}
+            />
           ) : null}
           {onResume ? (
             <button

@@ -1306,7 +1306,11 @@ rl.on("line", (line) => {
       body: JSON.stringify({ reason: "user" }),
     });
     expect(stopRes.status).toBe(200);
-    expect(await stopRes.json()).toEqual({ stopped: true });
+    expect(await stopRes.json()).toEqual({
+      stopped: true,
+      reason: "user",
+      stopSource: "http:unknown",
+    });
     expect(daemon.journal.getRun(waitLaunch.runId)).toMatchObject({
       status: "stopped",
       stopReason: "user",

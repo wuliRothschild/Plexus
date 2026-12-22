@@ -829,10 +829,20 @@ export type RunEvent =
       type: "run-settled";
       status: RunStatus;
       stopReason?: RunStopReason;
+      /** `status === "stopped"` 时记录停止触发来源（如 `ui:sidebar` / `mcp` / `cli` / `daemon:shutdown`）。 */
+      stopSource?: string;
+      /** 经 HTTP 接口触发停止时附带的无敏感传输审计信息（remoteAddress / userAgent）。 */
+      stopMeta?: RunStopMeta;
       /** `stopReason === "superseded"` 时在场：停下本 run 的那次修订铸出的新 run。 */
       supersededBy?: string;
       error?: WorkflowErrorJson;
     };
+
+/** HTTP/RPC 停止请求的脱敏审计上下文（绝不包含认证凭据）。 */
+export interface RunStopMeta {
+  remoteAddress?: string;
+  userAgent?: string;
+}
 
 // ————————————————————————————————————————————————————————————————
 // Journal 存储端口 + 记录
@@ -878,6 +888,8 @@ export interface RunRecord {
   status: RunStatus;
   /** `status === "stopped"` 时在场（老行解码时缺席 ⇒ `user`，见仓储编解码）。 */
   stopReason?: RunStopReason;
+  /** `status === "stopped"` 时在场：停止触发来源（如 `ui:sidebar` / `mcp` / `cli`）。 */
+  stopSource?: string;
   /** `stopReason === "superseded"` 时在场：替代本 run 的后继 run（与它的 `resumedFrom` 是同一条边的两端）。 */
   supersededBy?: string;
   failure?: WorkflowErrorJson;
@@ -998,6 +1010,10 @@ export type {
 export interface RunSettlementRecord {
   /** 与 `status === "stopped"` 同时写入；其余状态不带。 */
   stopReason?: RunStopReason;
+  /** 与 `status === "stopped"` 同时写入：触发来源标识。 */
+  stopSource?: string;
+  /** 经 HTTP 接口停止时的脱敏传输审计上下文。 */
+  stopMeta?: RunStopMeta;
   /** 与 `stopReason === "superseded"` 同一笔写入（stopped 信封整体重写，分两笔会丢）。 */
   supersededBy?: string;
   failure?: WorkflowErrorJson;

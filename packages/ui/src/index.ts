@@ -114,6 +114,11 @@ export {
   type WorkflowRunSettingsPopoverProps,
 } from "./components/workflow/WorkflowRunSettingsPopover.js";
 export {
+  WorkflowPauseButton,
+  type WorkflowPauseButtonProps,
+  type WorkflowPauseButtonVariant,
+} from "./components/workflow/WorkflowPauseButton.js";
+export {
   WorkflowRunDigest,
   type WorkflowRunDigestProps,
 } from "./components/workflow/WorkflowRunDigest.js";

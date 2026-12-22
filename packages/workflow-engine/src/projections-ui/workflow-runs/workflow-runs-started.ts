@@ -57,6 +57,7 @@ export function reduceRunStarted(
     pendingQuestions: staleQuestions,
     resumable: staleResumable,
     stopReason: staleStopReason,
+    stopSource: staleStopSource,
     unlistedByPhase: staleUnlisted,
     ...rebased
   } = run;
@@ -66,6 +67,7 @@ export function reduceRunStarted(
     staleQuestions,
     staleResumable,
     staleStopReason,
+    staleStopSource,
     staleUnlisted,
   ];
   // lineage 指针随 `run-started` 到达（CLI 从 launch 入参或 journal 行派生）；重臂带同一个值，搬运即可。

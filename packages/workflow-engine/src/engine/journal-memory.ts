@@ -72,6 +72,7 @@ export class InMemoryJournalStore implements JournalStorePort {
       delete r.failure;
       delete r.result;
       delete r.stopReason;
+      delete r.stopSource;
       delete r.supersededBy;
       return;
     }
@@ -81,6 +82,8 @@ export class InMemoryJournalStore implements JournalStorePort {
     // （SQLite 侧是同一条 coalesce，两实现同语义）。
     if (settlement?.stopReason === undefined) delete r.stopReason;
     else r.stopReason = settlement.stopReason;
+    if (settlement?.stopSource === undefined) delete r.stopSource;
+    else r.stopSource = settlement.stopSource;
     if (settlement?.supersededBy === undefined) delete r.supersededBy;
     else r.supersededBy = settlement.supersededBy;
     if (settlement?.failure === undefined) delete r.failure;

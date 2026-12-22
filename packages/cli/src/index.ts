@@ -1070,14 +1070,20 @@ export async function runCli(
           { body: flagStr(flags, "body") ?? flagStr(flags, "code") ?? scriptText },
         );
         break;
-      case "stop":
+      case "stop": {
+        const rawReason = flagStr(flags, "reason");
+        const reason =
+          rawReason === "model" || rawReason === "interrupted" || rawReason === "user"
+            ? rawReason
+            : "user";
         result = await apiRequest(
           target,
           "POST",
           `/api/workflows/${encodeURIComponent(positional[2]!)}/stop`,
-          {},
+          { reason, source: "cli" },
         );
         break;
+      }
       case "delete":
         result = await apiRequest(
           target,

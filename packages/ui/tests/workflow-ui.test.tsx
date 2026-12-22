@@ -632,8 +632,30 @@ describe("@plexus/ui workflow components", () => {
     expect(deleteBtns).toHaveLength(2);
     pauseBtns.forEach((b) => expect(b).toBeEnabled());
     resumeBtns.forEach((b) => expect(b).toBeDisabled());
+
+    // Single click arms confirmation without stopping immediately (anti-misclick guard)
     fireEvent.click(pauseBtns[0]!);
-    fireEvent.click(pauseBtns[1]!);
+    expect(onStop).not.toHaveBeenCalled();
+    // Keyboard-origin arming focuses Cancel rather than Confirm so repeated Enter/Space disarms safely
+    fireEvent.click(pauseBtns[1]!, { detail: 0 });
+    expect(onStop).not.toHaveBeenCalled();
+    const cancelBtns = screen.getAllByTestId("workflow-pause-cancel-btn");
+    expect(cancelBtns).toHaveLength(2);
+    expect(document.activeElement).toBe(cancelBtns[1]);
+    // Cancelling disarms without calling onStop
+    fireEvent.click(cancelBtns[1]!);
+    expect(onStop).not.toHaveBeenCalled();
+
+    // Confirming armed pause invokes onStop with exact UI component provenance
+    const digestConfirmBtn = screen.getByTestId("workflow-pause-confirm-btn");
+    fireEvent.click(digestConfirmBtn);
+    expect(onStop).toHaveBeenNthCalledWith(1, sampleRun.runId, "ui:digest");
+
+    // Re-arm SidePane pause and confirm
+    const sidePanePauseBtn = screen.getAllByRole("button", { name: "暂停" })[1]!;
+    fireEvent.click(sidePanePauseBtn);
+    fireEvent.click(screen.getByTestId("workflow-pause-confirm-btn"));
+    expect(onStop).toHaveBeenNthCalledWith(2, sampleRun.runId, "ui:sidepane");
     expect(onStop).toHaveBeenCalledTimes(2);
 
     // Stopped (user): Pause disabled, Resume enabled
