@@ -189,6 +189,8 @@ export interface PlexusMessages {
     turnOnlyLabel: string;
     truncatedGraphNotice: string;
     sessionBtn: string;
+    cachedBadge: string;
+    cachedSessionArchivedHint: string;
     holeHoverPrefix: string;
     holeHoverSuffix: string;
     waitingReviewTitle: string;
@@ -743,11 +745,30 @@ export interface PlexusMessages {
       teamwork_gate: string;
     };
     awaitingAgentBriefBadge: string;
+    agentHandlingBadge: string;
     briefReadyBadge: string;
     awaitingAgentBriefHint: string;
+    agentHandlingHint: string;
     nudgeMainAgentBtn: string;
     nudgeSentHint: string;
     technicalDetailsToggle: string;
+    sentAtLabel: string;
+    resolvedAtLabel: string;
+    durationLabel: string;
+    sourceWorkflowLabel: string;
+    sourceActorLabel: string;
+    responderLabel: string;
+    responderYou: string;
+    responderAgent: string;
+    responderSystem: string;
+    promptLabel: string;
+    decisionLabel: string;
+    openWorkflowBtn: string;
+    openSessionBtn: string;
+    justNow: string;
+    minutesAgo: string;
+    hoursAgo: string;
+    daysAgo: string;
     statusLabels: {
       pending: string;
       escalated: string;
@@ -892,6 +913,8 @@ const ZH_CN: PlexusMessages = {
     turnOnlyLabel: "第 {turn} 轮",
     truncatedGraphNotice: "工作流节点数超出静态图展示上限，后续阶段已基于实时运行状态自动补全展示。",
     sessionBtn: "会话",
+    cachedBadge: "已缓存",
+    cachedSessionArchivedHint: "该节点直接复用前驱运行缓存，前驱会话已在本次运行前被清理。",
     holeHoverPrefix: "待填节点",
     holeHoverSuffix: "· 由主代理补全",
     waitingReviewTitle: "等待确认",
@@ -1497,11 +1520,30 @@ const ZH_CN: PlexusMessages = {
       teamwork_gate: "阶段闸口",
     },
     awaitingAgentBriefBadge: "整理中",
+    agentHandlingBadge: "主代理处理中",
     briefReadyBadge: "待确认",
     awaitingAgentBriefHint: "主代理正在整理确认说明。可以稍候、点击下方提醒，或直接输入指令。",
+    agentHandlingHint: "主代理正在自动处理该请求，若长时间未响应可直接在此介入处理。",
     nudgeMainAgentBtn: "提醒主代理",
     nudgeSentHint: "已提醒主代理。",
     technicalDetailsToggle: "技术详情",
+    sentAtLabel: "发送于",
+    resolvedAtLabel: "处理于",
+    durationLabel: "耗时",
+    sourceWorkflowLabel: "工作流",
+    sourceActorLabel: "来源代理",
+    responderLabel: "处理方",
+    responderYou: "我",
+    responderAgent: "主代理",
+    responderSystem: "系统",
+    promptLabel: "请求内容",
+    decisionLabel: "处理结果",
+    openWorkflowBtn: "打开工作流",
+    openSessionBtn: "查看会话",
+    justNow: "刚刚",
+    minutesAgo: "{n} 分钟前",
+    hoursAgo: "{n} 小时前",
+    daysAgo: "{n} 天前",
     statusLabels: {
       pending: "等待处理",
       escalated: "已转人工",
@@ -1646,6 +1688,8 @@ const EN: PlexusMessages = {
     turnOnlyLabel: "turn {turn}",
     truncatedGraphNotice: "Workflow exceeded static graph bounds; trailing phases are rendered live from runtime state.",
     sessionBtn: "Session",
+    cachedBadge: "Cached",
+    cachedSessionArchivedHint: "This node reused a cached predecessor result whose original session was already archived.",
     holeHoverPrefix: "Node",
     holeHoverSuffix: "· lead agent fills",
     waitingReviewTitle: "Awaiting Review",
@@ -2251,11 +2295,30 @@ const EN: PlexusMessages = {
       teamwork_gate: "Stage Gate",
     },
     awaitingAgentBriefBadge: "Preparing",
+    agentHandlingBadge: "Agent handling",
     briefReadyBadge: "Ready for review",
     awaitingAgentBriefHint: "Waiting for the lead agent's summary. Wait a moment, nudge below, or send an instruction directly.",
+    agentHandlingHint: "The lead agent is handling this request automatically. You can still intervene directly below if needed.",
     nudgeMainAgentBtn: "Nudge Lead Agent",
     nudgeSentHint: "Lead agent nudged.",
     technicalDetailsToggle: "Technical Details",
+    sentAtLabel: "Sent",
+    resolvedAtLabel: "Resolved",
+    durationLabel: "Duration",
+    sourceWorkflowLabel: "Workflow",
+    sourceActorLabel: "Actor",
+    responderLabel: "Handled by",
+    responderYou: "You",
+    responderAgent: "Lead Agent",
+    responderSystem: "System",
+    promptLabel: "Request",
+    decisionLabel: "Resolution",
+    openWorkflowBtn: "Open workflow",
+    openSessionBtn: "Open session",
+    justNow: "just now",
+    minutesAgo: "{n}m ago",
+    hoursAgo: "{n}h ago",
+    daysAgo: "{n}d ago",
     statusLabels: {
       pending: "Pending",
       escalated: "Escalated",

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolvePlexusPaths } from "../src/config/paths.js";
 import { HarnessRegistryStore } from "../src/config/harnesses.js";
 import { PlexusDaemon } from "../src/daemon/index.js";
-import { probeAcpHarness } from "../src/runtime/acp-driver.js";
+import { AcpHarnessAdapter, probeAcpHarness } from "../src/runtime/acp-driver.js";
 import { WorkflowRunService } from "../src/modes/workflow/index.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -485,5 +485,197 @@ rl.on("line", (line) => {
     expect(bannerTurn.errorClass).toBe("unavailable");
     expect(bannerTurn.runtimeError?.kind).toBe("unavailable");
     expect(bannerTurn.error).toContain("MODEL_PLACEHOLDER_M535");
-  });
+  }, 15_000);
+
+  it("auto-terminates and rebuilds Antigravity ACP child processes on cold-start empty model tables and turn-time executor init banners", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "plexus-acp-coldstart-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    // 1. Cold-start empty model table on boot #1 -> automatic backoff rebuild -> boot #2 succeeds
+    const emptyBootCounter = join(dir, "empty-boots.txt");
+    const emptyModelScript = join(dir, "mock-empty-model-acp.mjs");
+    writeFileSync(
+      emptyModelScript,
+      `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const counterFile = ${JSON.stringify(emptyBootCounter)};
+const boot = (existsSync(counterFile) ? Number(readFileSync(counterFile, "utf8")) : 0) + 1;
+writeFileSync(counterFile, String(boot), "utf8");
+const rl = createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.0.0" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    if (boot === 1) {
+      process.stderr.write("v1internal:loadCodeAssist: EOF\\n");
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: "nat-empty-1",
+          configOptions: [{ id: "model", category: "model", type: "select", currentValue: "", options: [] }]
+        }
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "nat-healthy-2",
+        configOptions: [
+          {
+            id: "model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-neon-xhigh",
+            options: [{ value: "gemini-4-neon-xhigh", name: "Gemini Neon" }]
+          }
+        ]
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "HEALTHY_BOOT_" + boot } }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const closedEvents: string[] = [];
+    const emptyAdapter = new AcpHarnessAdapter({
+      profile: {
+        id: "antigravity",
+        displayName: "Google Antigravity",
+        transport: "acp-stdio",
+        command: process.execPath,
+        args: [emptyModelScript],
+        modelInjection: { mode: "none" },
+        permissionPolicy: "auto-edit",
+        advertiseFsWrite: false,
+        injectPlexusMcp: false,
+        enabled: true,
+        defaultForExternalModels: false,
+      },
+      coldStartRetryDelaysMs: [10, 10],
+      onSessionClosed: (sid) => closedEvents.push(sid),
+    });
+    cleanups.push(() => emptyAdapter.dispose());
+
+    const rec = await emptyAdapter.runtime.spawnSession({
+      sessionId: "sess-empty-recover",
+      cwd: dir,
+      modelTarget: { harnessId: "antigravity", providerId: "antigravity", modelId: "gemini-4-neon-xhigh" },
+    });
+    expect(rec.nativeSessionId).toBe("nat-healthy-2");
+    expect(Number(readFileSync(emptyBootCounter, "utf8"))).toBe(2);
+    expect(closedEvents).toEqual([]);
+    const turn1 = await emptyAdapter.runtime.sendTurn({ sessionId: "sess-empty-recover", prompt: "hi" });
+    expect(turn1.status).toBe("completed");
+    expect(turn1.text).toBe("HEALTHY_BOOT_2");
+
+    // 2. Turn-time `failed to construct executor: plan model not specified` -> kills crippled process, rebuilds, completes seamlessly
+    const turnBootCounter = join(dir, "turn-boots.txt");
+    const turnBannerScript = join(dir, "mock-turn-banner-acp.mjs");
+    writeFileSync(
+      turnBannerScript,
+      `
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const counterFile = ${JSON.stringify(turnBootCounter)};
+const boot = (existsSync(counterFile) ? Number(readFileSync(counterFile, "utf8")) : 0) + 1;
+writeFileSync(counterFile, String(boot), "utf8");
+const rl = createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.0.0" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "nat-turn-boot-" + boot } });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "empty registry" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const outText =
+      boot === 1
+        ? "\\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\\n"
+        : "RECOVERED_ON_FRESH_PROCESS_" + boot;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: outText } }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const closedEvents2: string[] = [];
+    const turnAdapter = new AcpHarnessAdapter({
+      profile: {
+        id: "antigravity",
+        displayName: "Google Antigravity",
+        transport: "acp-stdio",
+        command: process.execPath,
+        args: [turnBannerScript],
+        modelInjection: { mode: "none" },
+        permissionPolicy: "auto-edit",
+        advertiseFsWrite: false,
+        injectPlexusMcp: false,
+        enabled: true,
+        defaultForExternalModels: false,
+      },
+      coldStartRetryDelaysMs: [10, 10],
+      onSessionClosed: (sid) => closedEvents2.push(sid),
+    });
+    cleanups.push(() => turnAdapter.dispose());
+
+    await turnAdapter.runtime.spawnSession({
+      sessionId: "sess-turn-recover",
+      cwd: dir,
+      modelTarget: { harnessId: "antigravity", providerId: "antigravity", modelId: "gemini-4-neon-xhigh" },
+    });
+    const turn2 = await turnAdapter.runtime.sendTurn({
+      sessionId: "sess-turn-recover",
+      prompt: "run task",
+    });
+    expect(turn2.status).toBe("completed");
+    expect(turn2.text).toBe("RECOVERED_ON_FRESH_PROCESS_2");
+    expect(Number(readFileSync(turnBootCounter, "utf8"))).toBe(2);
+    expect(closedEvents2).toEqual([]);
+    const statusAfter = await turnAdapter.runtime.getSessionStatus!("sess-turn-recover");
+    expect(statusAfter?.nativeSessionId).toBe("nat-turn-boot-2");
+  }, 15_000);
 });

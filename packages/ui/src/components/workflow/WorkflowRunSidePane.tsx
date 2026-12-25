@@ -1056,6 +1056,13 @@ export function WorkflowRunSidePane({
                       >
                         {msg.sessionBtn}
                       </button>
+                    ) : onOpenSession && pill.laneClass !== "workspace" && pill.status === "done" ? (
+                      <span
+                        className="wf-pill-cached-badge"
+                        title={msg.cachedSessionArchivedHint}
+                      >
+                        {msg.cachedBadge}
+                      </span>
                     ) : null}
                     {onSwitchActorModel && pill.instance ? (
                       <button

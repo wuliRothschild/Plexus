@@ -932,8 +932,13 @@ export class WorkflowRunService {
     if (this.activeRuns.has(runId)) {
       await this.stop(runId, "user", { source: "daemon:delete" });
     }
+    let transferred = new Map<
+      string,
+      { targetRunId: string; refs: Array<{ runId: string; siteId: string; ordinal: number }> }
+    >();
     if (this.daemon.db.isOpen) {
       this.daemon.interactions.cancelOpenForRun(runId, "Workflow run deleted");
+      transferred = this.daemon.journal.findTransferredSessionsForRunDeletion(runId);
       const sessionIds = new Set<string>();
       for (const rec of this.daemon.sessions.list({ scopeId: `run:${runId}` })) {
         sessionIds.add(rec.sessionId);
@@ -942,6 +947,8 @@ export class WorkflowRunService {
         sessionIds.add(driverRow.sessionId);
       }
       for (const sessionId of sessionIds) {
+        // Keep sessions that are being seamlessly transferred to surviving successor runs intact.
+        if (transferred.has(sessionId)) continue;
         const meta = this.daemon.sessions.getWithMetadata(sessionId);
         if (!meta) continue;
         const adapter = this.daemon.getAdapter(meta.session.harnessId);
@@ -960,19 +967,53 @@ export class WorkflowRunService {
     const deleted = this.daemon.journal.deleteRun(runId);
     if (!deleted) return false;
 
+    const affectedSuccessorRunIds = new Set<string>();
+    if (this.daemon.db.isOpen && transferred.size > 0) {
+      for (const [sessionId, info] of transferred) {
+        for (const ref of info.refs) {
+          affectedSuccessorRunIds.add(ref.runId);
+        }
+        const updatedSession = this.daemon.sessions.get(sessionId);
+        if (updatedSession) {
+          this.daemon.bus.publish({
+            scope: `run:${info.targetRunId}`,
+            type: "session.updated",
+            senderId: sessionId,
+            payload: { session: updatedSession },
+          });
+        }
+      }
+    }
+
     this.runGraphs.delete(runId);
     const projectionChanged = this.liveProjectionState.runs.some(
-      (r) => r.runId === runId || r.resumedFrom === runId,
+      (r) =>
+        r.runId === runId ||
+        r.resumedFrom === runId ||
+        affectedSuccessorRunIds.has(r.runId),
     );
     if (projectionChanged) {
+      const hasSession = (sid: string) =>
+        !this.daemon.db.isOpen || Boolean(this.daemon.sessions.get(sid));
       this.liveProjectionState = {
         revision: this.liveProjectionState.revision + 1,
         runs: this.liveProjectionState.runs
           .filter((r) => r.runId !== runId)
           .map((r) => {
-            if (r.resumedFrom !== runId) return r;
-            const { resumedFrom: _detached, ...rest } = r;
-            return rest;
+            let nextRun = r;
+            if (nextRun.resumedFrom === runId) {
+              const { resumedFrom: _detached, ...rest } = nextRun;
+              nextRun = rest;
+            }
+            if (affectedSuccessorRunIds.has(nextRun.runId) && this.daemon.db.isOpen) {
+              nextRun = overlayActorResolvedModels(
+                nextRun,
+                this.daemon.journal.listActors(nextRun.runId, { withPersona: false }),
+                this.daemon.journal.listNodes(nextRun.runId, { kinds: ["ask"], withResult: false }),
+                { hasSession },
+              );
+            }
+            return nextRun;
           }),
       };
     }
@@ -1189,6 +1230,7 @@ export class WorkflowRunService {
       live,
       this.daemon.journal.listActors(runId, { withPersona: false }),
       this.daemon.journal.listNodes(runId, { kinds: ["ask"], withResult: false }),
+      { hasSession: (sid) => Boolean(this.daemon.sessions.get(sid)) },
     );
   }
 
@@ -1211,6 +1253,9 @@ export class WorkflowRunService {
       runId,
       this.daemon.journal,
       DEFAULT_WORKFLOW_CONCURRENCY,
+      {
+        hasSession: (sid) => !this.daemon.db.isOpen || Boolean(this.daemon.sessions.get(sid)),
+      },
     );
   }
 
@@ -1614,6 +1659,9 @@ export class WorkflowRunService {
       params.runId,
       this.daemon.journal,
       DEFAULT_WORKFLOW_CONCURRENCY,
+      {
+        hasSession: (sid) => !this.daemon.db.isOpen || Boolean(this.daemon.sessions.get(sid)),
+      },
     );
 
     const controlRecord: ActiveRunControl = {
@@ -1744,6 +1792,10 @@ export class WorkflowRunService {
             params.runId,
             `Workflow ${settlement.status}`,
           );
+        } else {
+          // Even when a workflow settles while waiting on a hole, cancel ephemeral worker
+          // escalations/permissions whose live waiters can no longer resume after settlement.
+          this.cancelEphemeralRunInteractions(params.runId, `Workflow ${settlement.status}`);
         }
         this.daemon.bus.publish({
           scope: `run:${params.runId}`,

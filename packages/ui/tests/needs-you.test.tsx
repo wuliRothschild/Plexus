@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import React from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { InteractionRequest } from "@plexus/protocol";
+import { isInteractionActionableForHuman, type InteractionRequest } from "@plexus/protocol";
 import { NeedsYouView, usePlexusStore } from "../src/index.js";
 
 afterEach(() => {
@@ -304,5 +304,133 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
       createdAt: baseTime + 20_000,
     });
     expect(usePlexusStore.getState().interactions[0]?.status).toBe("cancelled");
+  });
+
+  it("excludes agent-in-progress interactions from human actionable badge, enforces terminal dominance, and renders timestamps & expandable resolved history", () => {
+    const baseTime = 1_797_900_000_000;
+    const awaitingHole: InteractionRequest = {
+      interactionId: "hole_wait_1",
+      scope: "run:dwfrun_alpha",
+      sourceKind: "workflow_hole",
+      sessionId: "dwfrun_alpha",
+      parentSessionId: "host_parent_1",
+      actorName: "主代理",
+      title: "阶段一检查点",
+      prompt: "正在整理中",
+      status: "pending",
+      runId: "dwfrun_alpha",
+      holeSiteId: "hole#1",
+      briefState: "awaiting_agent",
+      createdAt: baseTime,
+      updatedAt: baseTime,
+    };
+    const parentHandledEsc: InteractionRequest = {
+      interactionId: "esc_agent_1",
+      scope: "run:dwfrun_alpha",
+      sourceKind: "broker_escalation",
+      sessionId: "sess_worker_1",
+      parentSessionId: "host_parent_1",
+      actorName: "Worker-1",
+      title: "主代理处理中的求助",
+      prompt: "等待主代理自动处理",
+      status: "pending",
+      createdAt: baseTime + 1_000,
+      updatedAt: baseTime + 1_000,
+    };
+    const escalatedHuman: InteractionRequest = {
+      interactionId: "esc_human_1",
+      scope: "run:dwfrun_alpha",
+      sourceKind: "broker_escalation",
+      sessionId: "sess_worker_2",
+      actorName: "Beta-5",
+      title: "需要人工确认配额切换",
+      prompt: "子代理因配额耗尽暂停，请选择是否更换模型或重试。",
+      status: "escalated",
+      runId: "dwfrun_alpha",
+      options: [{ value: "retry", label: "原模型重试 / Retry" }],
+      createdAt: baseTime + 2_000,
+      updatedAt: baseTime + 2_000,
+    };
+    const resolvedItem: InteractionRequest = {
+      interactionId: "esc_done_1",
+      scope: "run:dwfrun_alpha",
+      sourceKind: "broker_escalation",
+      sessionId: "sess_worker_3",
+      actorName: "Beta-9",
+      title: "Escalation from Beta-9",
+      prompt: "子代理 **Beta-9** 因瞬时网络 EOF 暂停，请确认是否重试。",
+      context: "loadCodeAssist: EOF",
+      status: "answered",
+      responderId: "agent",
+      runId: "dwfrun_alpha",
+      options: [{ value: "retry", label: "原模型重试 / Retry" }],
+      decision: {
+        outcome: "selected",
+        value: "retry",
+        label: "原模型重试 / Retry",
+        reason: "切号后自动重试",
+      },
+      createdAt: baseTime - 30_000,
+      updatedAt: baseTime - 12_000,
+      resolvedAt: baseTime - 12_000,
+    };
+
+    // 1. Canonical actionable predicate excludes awaiting_agent holes and parent-handled pending escalations
+    expect(isInteractionActionableForHuman(awaitingHole)).toBe(false);
+    expect(isInteractionActionableForHuman(parentHandledEsc)).toBe(false);
+    expect(isInteractionActionableForHuman(escalatedHuman)).toBe(true);
+    expect(isInteractionActionableForHuman(resolvedItem)).toBe(false);
+
+    // 2. Store terminal dominance: stale non-terminal event with same timestamp cannot revive resolved interaction
+    usePlexusStore.setState({ interactions: [resolvedItem], interactionLiveSeqById: { esc_done_1: 50 } });
+    usePlexusStore.getState().applyBusEnvelope({
+      sequence: 51,
+      scope: "run:dwfrun_alpha",
+      type: "interaction.updated",
+      payload: {
+        interaction: { ...resolvedItem, status: "escalated", updatedAt: resolvedItem.updatedAt },
+      },
+      createdAt: resolvedItem.updatedAt,
+    });
+    expect(usePlexusStore.getState().interactions[0]?.status).toBe("answered");
+
+    // 3. NeedsYouView renders sent times, workflow/actor provenance, jump callbacks, and expandable resolved cards
+    const onOpenWorkflowRun = vi.fn();
+    const onOpenSession = vi.fn();
+    render(
+      <NeedsYouView
+        interactions={[awaitingHole, parentHandledEsc, escalatedHuman, resolvedItem]}
+        workflowNamesById={{ dwfrun_alpha: "临床队列分析工作流" }}
+        locale="zh-CN"
+        onOpenWorkflowRun={onOpenWorkflowRun}
+        onOpenSession={onOpenSession}
+      />,
+    );
+
+    // Header badge counts ONLY actionable items (1), not awaiting_agent or parent-handled items
+    expect(screen.getByTestId("workbench-view-header")).toHaveTextContent("1");
+    expect(screen.getAllByTestId("inbox-row-time").length).toBe(3);
+    expect(screen.getByTestId("inbox-detail-time")).toBeInTheDocument();
+    expect(screen.getAllByText(/临床队列分析工作流/).length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "打开工作流" }));
+    expect(onOpenWorkflowRun).toHaveBeenCalledWith("dwfrun_alpha");
+    fireEvent.click(screen.getByRole("button", { name: "查看会话" }));
+    expect(onOpenSession).toHaveBeenCalledWith("sess_worker_2");
+
+    // Expand Resolved History -> shows workflow/actor/responder, prompt preview, option label + reason, and duration (18s)
+    fireEvent.click(screen.getByText("已处理记录"));
+    const historyCard = screen.getByTestId("inbox-history-item-esc_done_1");
+    expect(historyCard).toHaveTextContent("临床队列分析工作流");
+    expect(historyCard).toHaveTextContent("Beta-9");
+    expect(historyCard).toHaveTextContent("主代理");
+    expect(historyCard).toHaveTextContent("原模型重试 / Retry — 切号后自动重试");
+    expect(historyCard).toHaveTextContent("18s");
+    expect(historyCard).toHaveTextContent("因瞬时网络 EOF 暂停");
+
+    // Clicking the resolved history card expands full technical context and jump links
+    expect(historyCard).not.toHaveTextContent("loadCodeAssist: EOF");
+    fireEvent.click(historyCard.querySelector("button.plexus-inbox-history-toggle")!);
+    expect(historyCard).toHaveTextContent("loadCodeAssist: EOF");
   });
 });

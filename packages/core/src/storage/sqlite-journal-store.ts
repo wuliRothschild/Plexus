@@ -680,8 +680,154 @@ export class SqliteJournalStore implements JournalStorePort {
   }
 
   /**
+   * Computes ownership transfers for sessions currently scoped to `runId` that are still
+   * referenced by any surviving workflow run (via direct `dwf_actor.session_id`, cached
+   * `node-settled` `sourceSessionId` events, or direct `resumed_from` unique actor names).
+   * Each referenced session is reassigned to the newest surviving referencing run while
+   * backfilling `dwf_actor.session_id` on every referencing run so deleting a superseded
+   * predecessor never destroys inherited actor transcripts.
+   */
+  findTransferredSessionsForRunDeletion(
+    runId: string,
+  ): Map<
+    string,
+    { targetRunId: string; refs: Array<{ runId: string; siteId: string; ordinal: number }> }
+  > {
+    const runScope = `run:${runId}`;
+    const ownedRows = this.db
+      .prepare(`SELECT session_id FROM plexus_sessions WHERE scope_id = ? OR scope_id = ?`)
+      .all(runId, runScope) as Array<{ session_id: string }>;
+    const result = new Map<
+      string,
+      { targetRunId: string; refs: Array<{ runId: string; siteId: string; ordinal: number }> }
+    >();
+    if (ownedRows.length === 0) return result;
+
+    const ownedSessions = new Set(ownedRows.map((r) => r.session_id));
+    const survivingRuns = this.db
+      .prepare(`SELECT run_id FROM dwf_run WHERE run_id != ? ORDER BY created_at DESC`)
+      .all(runId) as Array<{ run_id: string }>;
+    if (survivingRuns.length === 0) return result;
+
+    const runRank = new Map<string, number>();
+    survivingRuns.forEach((r, idx) => runRank.set(r.run_id, idx));
+
+    const refsBySession = new Map<
+      string,
+      Map<string, { runId: string; siteId: string; ordinal: number }>
+    >();
+    const addRef = (sessionId: string, ref: { runId: string; siteId: string; ordinal: number }) => {
+      if (!ownedSessions.has(sessionId) || !runRank.has(ref.runId)) return;
+      let bucket = refsBySession.get(sessionId);
+      if (!bucket) {
+        bucket = new Map();
+        refsBySession.set(sessionId, bucket);
+      }
+      bucket.set(`${ref.runId}:${ref.siteId}@${ref.ordinal}`, ref);
+    };
+
+    // 1. Direct `dwf_actor.session_id` references on surviving runs.
+    const directRows = this.db
+      .prepare(
+        `SELECT run_id, site_id, ordinal, session_id
+         FROM dwf_actor
+         WHERE run_id != ? AND session_id IS NOT NULL`,
+      )
+      .all(runId) as Array<{
+      run_id: string;
+      site_id: string;
+      ordinal: number;
+      session_id: string;
+    }>;
+    for (const row of directRows) {
+      addRef(row.session_id, { runId: row.run_id, siteId: row.site_id, ordinal: row.ordinal });
+    }
+
+    // 2. Cached `node-settled` events carrying `sourceSessionId` on surviving runs.
+    const cachedEventRows = this.db
+      .prepare(
+        `SELECT run_id, payload_json
+         FROM dwf_event
+         WHERE run_id != ? AND type = 'node-settled' AND payload_json LIKE '%sourceSessionId%'`,
+      )
+      .all(runId) as Array<{ run_id: string; payload_json: string }>;
+    for (const row of cachedEventRows) {
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (payload.cached !== true || typeof payload.sourceSessionId !== "string") continue;
+      if (!ownedSessions.has(payload.sourceSessionId)) continue;
+      const actor = payload.actor as { siteId?: unknown; ordinal?: unknown } | undefined;
+      if (typeof actor?.siteId === "string" && typeof actor.ordinal === "number") {
+        addRef(payload.sourceSessionId, {
+          runId: row.run_id,
+          siteId: actor.siteId,
+          ordinal: actor.ordinal,
+        });
+      }
+    }
+
+    // 3. Direct child runs (`resumed_from = runId`) matching unique-named actors on `runId`.
+    const childRuns = this.db
+      .prepare(`SELECT run_id FROM dwf_run WHERE resumed_from = ?`)
+      .all(runId) as Array<{ run_id: string }>;
+    if (childRuns.length > 0) {
+      const parentActors = this.db
+        .prepare(
+          `SELECT name, session_id
+           FROM dwf_actor
+           WHERE run_id = ? AND name IS NOT NULL AND name != ''`,
+        )
+        .all(runId) as Array<{ name: string; session_id: string | null }>;
+      const nameCounts = new Map<string, number>();
+      for (const a of parentActors) {
+        nameCounts.set(a.name, (nameCounts.get(a.name) ?? 0) + 1);
+      }
+      const uniqueSessionByName = new Map<string, string>();
+      for (const a of parentActors) {
+        if (nameCounts.get(a.name) === 1 && a.session_id && ownedSessions.has(a.session_id)) {
+          uniqueSessionByName.set(a.name, a.session_id);
+        }
+      }
+      if (uniqueSessionByName.size > 0) {
+        const childActorStmt = this.db.prepare(
+          `SELECT site_id, ordinal, name
+           FROM dwf_actor
+           WHERE run_id = ? AND name IS NOT NULL AND name != '' AND session_id IS NULL`,
+        );
+        for (const child of childRuns) {
+          const childActors = childActorStmt.all(child.run_id) as Array<{
+            site_id: string;
+            ordinal: number;
+            name: string;
+          }>;
+          for (const ca of childActors) {
+            const sid = uniqueSessionByName.get(ca.name);
+            if (sid) {
+              addRef(sid, { runId: child.run_id, siteId: ca.site_id, ordinal: ca.ordinal });
+            }
+          }
+        }
+      }
+    }
+
+    for (const [sessionId, refMap] of refsBySession) {
+      const refs = [...refMap.values()];
+      if (refs.length === 0) continue;
+      refs.sort((a, b) => (runRank.get(a.runId) ?? 999_999) - (runRank.get(b.runId) ?? 999_999));
+      result.set(sessionId, { targetRunId: refs[0]!.runId, refs });
+    }
+    return result;
+  }
+
+  /**
    * Atomically deletes a settled/stopped workflow run and all cascaded `dwf_*` and scoped records,
    * while keeping any surviving successor/ancestor runs self-contained:
+   * - Transfers ownership of inherited `plexus_sessions` (and their `plexus_session_events`) still
+   *   referenced by surviving runs and backfills `dwf_actor.session_id` before removing `runId`.
    * - Backfills missing `dwf_actor.resolved_model` onto surviving child runs before removing `runId`.
    * - Detaches dangling `resumed_from` and `superseded_by` references pointing to `runId`.
    */
@@ -692,13 +838,32 @@ export class SqliteJournalStore implements JournalStorePort {
         .get(runId) as { run_id: string } | undefined;
       if (!target) return false;
 
+      const transfers = this.findTransferredSessionsForRunDeletion(runId);
+      if (transfers.size > 0) {
+        const now = Date.now();
+        const reparentSessionStmt = this.db.prepare(
+          `UPDATE plexus_sessions SET scope_id = ?, updated_at = ? WHERE session_id = ?`,
+        );
+        const backfillActorSessionStmt = this.db.prepare(
+          `UPDATE dwf_actor
+           SET session_id = ?
+           WHERE run_id = ? AND site_id = ? AND ordinal = ? AND session_id IS NULL`,
+        );
+        for (const [sessionId, { targetRunId, refs }] of transfers) {
+          reparentSessionStmt.run(`run:${targetRunId}`, now, sessionId);
+          for (const ref of refs) {
+            backfillActorSessionStmt.run(sessionId, ref.runId, ref.siteId, ref.ordinal);
+          }
+        }
+      }
+
       const childRuns = this.db
         .prepare(`SELECT run_id FROM dwf_run WHERE resumed_from = ?`)
         .all(runId) as Array<{ run_id: string }>;
 
       if (childRuns.length > 0) {
         // Materialize unique named actors' resolvedModel along the surviving lineage onto child runs
-        // before deleting `runId`, without copying `session_id` (which belongs strictly to live sessions).
+        // before deleting `runId`. Inherited sessions were already transferred above.
         const resolvedModelByName = new Map<string, string>();
         let cursor: string | undefined = runId;
         const visited = new Set<string>();

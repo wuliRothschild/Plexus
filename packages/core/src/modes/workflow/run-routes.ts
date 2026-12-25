@@ -97,6 +97,15 @@ export function registerWorkflowRoutes(
         for (const existingAppr of service.listPendingApprovalsByScriptHash(prepared.scriptHash)) {
           if (existingAppr.cwd === body.cwd) {
             service.deletePendingApproval(existingAppr.approvalId);
+            daemon.bus.publish({
+              scope: "global",
+              type: "workflow.approval_resolved",
+              payload: {
+                approvalId: existingAppr.approvalId,
+                scriptHash: existingAppr.scriptHash,
+                outcome: "superseded",
+              },
+            });
           }
         }
         approvalId = `appr_${randomUUID()}`;

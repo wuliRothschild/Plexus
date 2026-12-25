@@ -74,6 +74,8 @@ export interface RaiseEscalationInput {
   actorId: string;
   actorName?: string;
   parentSessionId?: string;
+  runId?: string;
+  summaryLabel?: string;
   question: string;
   context?: string;
   options?: InteractionOption[];
@@ -576,6 +578,8 @@ export class MessageBroker {
           sessionId: input.actorId,
           ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
           ...(input.actorName ? { actorName: input.actorName } : {}),
+          ...(input.runId ? { runId: input.runId } : {}),
+          ...(input.summaryLabel ? { summaryLabel: input.summaryLabel } : {}),
           title: input.actorName ? `Escalation from ${input.actorName}` : "Worker escalation",
           prompt: input.question,
           ...(input.context !== undefined ? { context: input.context } : {}),

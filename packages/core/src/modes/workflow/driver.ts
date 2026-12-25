@@ -465,10 +465,12 @@ interface DriverSessionEntry {
   actorSystemPrompt: string;
   actorSkills?: string[];
   canonicalModel: string;
+  resolvedTarget: ModelTarget;
   runtimeSessionId: string;
   triedModels: Set<string>;
   recentMessages: HandoffMessage[];
   messageCount: number;
+  completedTurns: number;
   resumedNativeSession?: boolean;
 }
 
@@ -782,10 +784,12 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         actorSystemPrompt,
         actorSkills: resolvedSkills.map((s) => s.name),
         canonicalModel,
+        resolvedTarget: target,
         runtimeSessionId: spawned.sessionId,
         triedModels: new Set([canonicalModel]),
         recentMessages: [],
         messageCount: seededCount,
+        completedTurns: 0,
         resumedNativeSession,
       });
 
@@ -981,7 +985,9 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         this.opts.sessions.clearNativeSession(matchedSessionId);
         info.adapter = next.adapter;
         info.canonicalModel = next.canonicalModel;
+        info.resolvedTarget = next.target;
         info.resumedNativeSession = false;
+        info.completedTurns = 0;
         info.triedModels.add(next.canonicalModel);
       }
       if (sessionMeta) {
@@ -1068,7 +1074,9 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     info.adapter = req.adapter;
     info.runtimeSessionId = spawned.sessionId;
     info.canonicalModel = req.canonicalModel;
+    info.resolvedTarget = req.target;
     info.resumedNativeSession = false;
+    info.completedTurns = 0;
     info.triedModels.add(req.canonicalModel);
     this.opts.turnRollback?.registerAlias(spawned.sessionId, state.session.id);
 
@@ -1134,6 +1142,148 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     });
 
     state.abortController = new AbortController();
+  }
+
+  /**
+   * Tears down a crippled underlying runtime process (e.g., after cold-start `loadCodeAssist: EOF`
+   * left an empty model table in memory) and rebuilds a fresh runtime session before retrying.
+   * Preserves native history via `resumeSession` when the actor already has persisted turns;
+   * spawns a clean fresh session when no turns have completed yet.
+   */
+  private async rebuildActorRuntimeSession(
+    state: AskAttemptState,
+    info: DriverSessionEntry,
+    activeTurnIndex: number,
+    reason: string,
+  ): Promise<void> {
+    const prevMeta = this.opts.sessions.getWithMetadata(state.session.id);
+    if (info.adapter.runtime.terminateSession) {
+      await Promise.resolve(info.adapter.runtime.terminateSession(info.runtimeSessionId)).catch(
+        () => {},
+      );
+    }
+
+    const effectivePermission =
+      this.opts.permissionPolicy === "full-auto" ? "workspace-exec" : "workspace-write";
+    const hasPriorHistory = Boolean(
+      info.completedTurns > 0 || info.messageCount > 0 || info.resumedNativeSession,
+    );
+    const nativeSessionId = prevMeta?.session.nativeSessionId;
+    let rebuilt: SessionRecord;
+    let resumedNative = false;
+
+    if (hasPriorHistory && nativeSessionId && info.adapter.runtime.resumeSession) {
+      try {
+        const resumed = await info.adapter.runtime.resumeSession({
+          sessionId: state.session.id,
+          nativeSessionId,
+          cwd: this.opts.cwd,
+          modelTarget: info.resolvedTarget,
+          permission: effectivePermission,
+          ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
+          parentSessionId: this.opts.runId,
+          role: info.actorName,
+        });
+        rebuilt = {
+          ...resumed,
+          nativeSessionId: resumed.nativeSessionId ?? nativeSessionId,
+          createdAt: prevMeta?.session.createdAt ?? resumed.createdAt,
+        };
+        resumedNative = true;
+      } catch (resumeErr) {
+        if (info.completedTurns === 0 && info.messageCount === 0) {
+          this.opts.sessions.clearNativeSession(state.session.id);
+          rebuilt = await info.adapter.runtime.spawnSession({
+            sessionId: state.session.id,
+            cwd: this.opts.cwd,
+            modelTarget: info.resolvedTarget,
+            systemPrompt: info.actorSystemPrompt,
+            permission: effectivePermission,
+            ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
+            disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
+            parentSessionId: this.opts.runId,
+            role: info.actorName,
+          });
+        } else {
+          throw resumeErr;
+        }
+      }
+    } else {
+      this.opts.sessions.clearNativeSession(state.session.id);
+      rebuilt = await info.adapter.runtime.spawnSession({
+        sessionId: state.session.id,
+        cwd: this.opts.cwd,
+        modelTarget: info.resolvedTarget,
+        systemPrompt: info.actorSystemPrompt,
+        permission: effectivePermission,
+        ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
+        disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
+        parentSessionId: this.opts.runId,
+        role: info.actorName,
+      });
+    }
+
+    if (this.disposing || state.settled) {
+      if (info.adapter.runtime.terminateSession) {
+        await Promise.resolve(info.adapter.runtime.terminateSession(rebuilt.sessionId)).catch(
+          () => {},
+        );
+      }
+      return;
+    }
+
+    info.runtimeSessionId = rebuilt.sessionId;
+    info.resumedNativeSession = resumedNative;
+    this.opts.turnRollback?.registerAlias(rebuilt.sessionId, state.session.id);
+
+    const activeRecord: SessionRecord = {
+      ...rebuilt,
+      status: "running",
+      updatedAt: Date.now(),
+    };
+    this.opts.sessions.upsert(activeRecord, {
+      mode: "workflow",
+      scopeId: `run:${this.opts.runId}`,
+      metadata: {
+        ...(prevMeta?.metadata ?? {}),
+        actorSiteId: info.actor.siteId,
+        actorOrdinal: info.actor.ordinal,
+        plexusOwnedNativeSession:
+          !resumedNative || prevMeta?.metadata.plexusOwnedNativeSession === true,
+      },
+    });
+    this.opts.journal.upsertDriverSession({
+      runId: this.opts.runId,
+      siteId: info.actor.siteId,
+      ordinal: info.actor.ordinal,
+      sessionId: activeRecord.sessionId,
+      harnessId: info.adapter.runtime.harnessId,
+      resolvedModel: info.canonicalModel,
+      status: activeRecord.status,
+      updatedAt: Date.now(),
+    });
+    this.opts.transcripts?.append(
+      {
+        sessionId: state.session.id,
+        turnIndex: activeTurnIndex,
+        timestamp: Date.now(),
+        kind: "system_notice",
+        code: "session_rebuilt",
+        message: `Rebuilt underlying runtime session on ${info.canonicalModel} before retry (${reason}).`,
+        metadata: {
+          reason,
+          model: info.canonicalModel,
+          resumedNative,
+        },
+      },
+      { scopeId: `run:${this.opts.runId}` },
+    );
+    this.opts.bus.publish({
+      scope: `run:${this.opts.runId}`,
+      type: "session.updated",
+      senderId: state.session.id,
+      payload: { session: activeRecord },
+    });
   }
 
   async executeWorldRead(op: WorldReadOp, args: unknown[]): Promise<unknown> {
@@ -1698,6 +1848,26 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           }
           throw err;
         }
+        // If the adapter transparently rebuilt the underlying runtime process (e.g., cold-start
+        // empty model table recovery), keep persisted nativeSessionId synchronized.
+        const liveRuntimeRecord = await info.adapter.runtime
+          .getSessionStatus?.(info.runtimeSessionId)
+          .catch(() => undefined);
+        if (liveRuntimeRecord?.nativeSessionId) {
+          const persisted = this.opts.sessions.getWithMetadata(state.session.id);
+          if (persisted && persisted.session.nativeSessionId !== liveRuntimeRecord.nativeSessionId) {
+            const synced: SessionRecord = {
+              ...persisted.session,
+              nativeSessionId: liveRuntimeRecord.nativeSessionId,
+              updatedAt: Date.now(),
+            };
+            this.opts.sessions.upsert(synced, {
+              mode: persisted.mode,
+              scopeId: persisted.scopeId,
+              metadata: persisted.metadata,
+            });
+          }
+        }
       }
 
       if (state.pendingModelSwitch && !this.disposing && !state.settled) {
@@ -1837,6 +2007,8 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
             info.adapter = nextTarget.adapter;
             info.runtimeSessionId = spawnedReplacement.sessionId;
             info.canonicalModel = nextTarget.canonicalModel;
+            info.resolvedTarget = nextTarget.target;
+            info.completedTurns = 0;
             info.triedModels.add(nextTarget.canonicalModel);
             this.opts.turnRollback?.registerAlias(spawnedReplacement.sessionId, state.session.id);
             this.opts.sessions.upsert(spawnedReplacement, {
@@ -1908,6 +2080,8 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
             scope: `run:${this.opts.runId}`,
             actorId: refToString(info.actor),
             actorName: info.actorName,
+            runId: this.opts.runId,
+            ...(this.opts.runName ? { summaryLabel: this.opts.runName } : {}),
             question: `子代理「${actorLabel}」因提供方拦截/异常（${errKind}）已单独暂停，其余并行子代理不受影响正在继续执行。可直接点击「切换模型」立即更换模型重跑，或回复重试。`,
             context: outcome.error ?? errKind,
             options: [{ value: "retry", label: "原模型重试 / Retry" }],
@@ -1950,10 +2124,33 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
             return;
           }
 
+          const prevPaused = state.pausedOnProvider;
           state.activeEscalationQid = undefined;
           state.pausedOnProvider = undefined;
           this.emit({ type: "escalation-resolved", qid: raised.qid, answer });
           const trimmedAnswer = answer.trim();
+          const shouldRebuildProcess =
+            prevPaused !== undefined &&
+            (prevPaused.errKind === "transient" || prevPaused.errKind === "unavailable");
+          if (shouldRebuildProcess && !this.disposing && !state.settled) {
+            try {
+              await this.rebuildActorRuntimeSession(
+                state,
+                info,
+                activeTurnIndex,
+                prevPaused.errKind,
+              );
+            } catch (rebuildErr) {
+              const classified = classifyRuntimeError(rebuildErr);
+              pendingSwitchFailure = {
+                status: "failed",
+                text: "",
+                error: classified.message,
+                errorClass: classified.kind,
+                runtimeError: classified,
+              };
+            }
+          }
           if (trimmedAnswer && trimmedAnswer.toLowerCase() !== "retry") {
             nextPrompt = `Human response (${raised.qid}):\n${trimmedAnswer}\n\n${baseTaskPrompt}`;
           }
@@ -1980,6 +2177,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       }
 
       turns += 1;
+      info.completedTurns += 1;
       flushTurnOutcome(outcome, true);
       this.opts.turnRollback?.commitTurn(state.session.id);
       this.setSessionStatus(state.session.id, "idle");

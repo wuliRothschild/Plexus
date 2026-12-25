@@ -21,6 +21,10 @@ export const InteractionStatusSchema = z.enum([
 ]);
 export type InteractionStatus = z.infer<typeof InteractionStatusSchema>;
 
+export function isTerminalInteractionStatus(status: InteractionStatus): boolean {
+  return status === "answered" || status === "cancelled" || status === "expired";
+}
+
 export const InteractionOptionSchema = z
   .object({
     value: z.string().min(1).max(256),
@@ -70,3 +74,32 @@ export const InteractionRequestSchema = z
   })
   .strict();
 export type InteractionRequest = z.infer<typeof InteractionRequestSchema>;
+
+/**
+ * Single source of truth determining whether an interaction requires direct human action right now
+ * (and should therefore count toward the "Needs you" notification badge).
+ *
+ * Excludes:
+ * - Terminal states (`answered` / `cancelled` / `expired`).
+ * - `workflow_hole` entries still in `briefState === "awaiting_agent"` (lead agent has not yet
+ *   decided whether to auto-fill or push a human brief).
+ * - `acp_permission` / `broker_escalation` entries still in `status === "pending"` with a
+ *   `parentSessionId` (currently being handled autonomously by the lead/parent agent).
+ */
+export function isInteractionActionableForHuman(
+  item: Pick<InteractionRequest, "status" | "sourceKind" | "briefState" | "parentSessionId">,
+): boolean {
+  if (isTerminalInteractionStatus(item.status)) return false;
+  if (item.sourceKind === "workflow_hole" && item.briefState === "awaiting_agent") {
+    return false;
+  }
+  if (
+    item.status === "pending" &&
+    Boolean(item.parentSessionId) &&
+    item.briefState !== "ready" &&
+    (item.sourceKind === "acp_permission" || item.sourceKind === "broker_escalation")
+  ) {
+    return false;
+  }
+  return true;
+}

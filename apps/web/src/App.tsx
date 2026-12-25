@@ -1,16 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AdapterCapabilities,
-  AppearanceSettings,
-  BridgeRuntimeSettings,
-  GatewayTimeoutSettings,
-  HandoffPolicy,
-  HarnessProfile,
-  InteractionDecision,
-  InteractionRequest,
-  RuntimeModelCatalogEntry,
-  SkillCatalogItem,
-  SubagentRoutingPolicy,
+import {
+  isInteractionActionableForHuman,
+  type AdapterCapabilities,
+  type AppearanceSettings,
+  type BridgeRuntimeSettings,
+  type GatewayTimeoutSettings,
+  type HandoffPolicy,
+  type HarnessProfile,
+  type InteractionDecision,
+  type InteractionRequest,
+  type RuntimeModelCatalogEntry,
+  type SkillCatalogItem,
+  type SubagentRoutingPolicy,
 } from "@plexus/protocol";
 import {
   WORKFLOW_RUNS_LIMITS,
@@ -825,15 +826,19 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     void refreshModelCatalog(false);
   }, [token, actorSwitchModal, runtimeCatalog.length, refreshModelCatalog]);
 
-  // Refresh inbox queue cleanly whenever the user navigates to Needs You
-  useEffect(() => {
-    if (activeTab !== "inbox" || !token) return;
-    let active = true;
-    void Promise.all([
-      client.listInteractions().catch(() => null),
-      client.listPendingApprovals().catch(() => null),
-    ]).then(([intRes, apprRes]) => {
-      if (!active) return;
+  const lastInboxSyncRef = useRef<number>(0);
+  const prevConnectedRef = useRef<boolean>(false);
+
+  const reconcileInbox = useCallback(
+    async (force = false) => {
+      if (!token) return;
+      const now = Date.now();
+      if (!force && now - lastInboxSyncRef.current < 1_500) return;
+      lastInboxSyncRef.current = now;
+      const [intRes, apprRes] = await Promise.all([
+        client.listInteractions().catch(() => null),
+        client.listPendingApprovals().catch(() => null),
+      ]);
       const st = usePlexusStore.getState();
       if (intRes) {
         st.setInteractions(intRes.interactions ?? [], intRes.latestSequence);
@@ -845,11 +850,39 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
             .filter((x): x is PendingConfirmWorkflow => Boolean(x)),
         );
       }
-    });
-    return () => {
-      active = false;
+    },
+    [client, token],
+  );
+
+  // Refresh inbox queue cleanly whenever the user navigates to Needs You
+  useEffect(() => {
+    if (activeTab !== "inbox" || !token) return;
+    void reconcileInbox(true);
+  }, [activeTab, token, reconcileInbox]);
+
+  // Keep the Needs You badge authoritative across SSE reconnects and window wake/focus
+  // so main-agent auto-resolutions never leave a stale phantom notification badge.
+  useEffect(() => {
+    const wasConnected = prevConnectedRef.current;
+    prevConnectedRef.current = store.connected;
+    if (!wasConnected && store.connected && token) {
+      void reconcileInbox(true);
+    }
+  }, [store.connected, token, reconcileInbox]);
+
+  useEffect(() => {
+    if (!token) return;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      void reconcileInbox(false);
     };
-  }, [activeTab, token, client]);
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [token, reconcileInbox]);
 
   // Refresh template library whenever selected project scope changes
   useEffect(() => {
@@ -986,8 +1019,18 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     };
   }, [activeTab, activeGroupId, token, client]);
 
+  const workflowNamesById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [runId, meta] of Object.entries(store.workflowMeta)) {
+      if (meta?.name?.trim()) {
+        map[runId] = meta.name.trim();
+      }
+    }
+    return map;
+  }, [store.workflowMeta]);
+
   const pendingInboxCount =
-    store.interactions.filter((i) => i.status === "pending" || i.status === "escalated").length +
+    store.interactions.filter((i) => isInteractionActionableForHuman(i)).length +
     store.pendingApprovals.length;
 
   const navItems: Array<{ id: WorkbenchTabId; label: string; icon: React.ReactNode }> = [
@@ -1910,6 +1953,7 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                 <NeedsYouView
                   interactions={store.interactions}
                   pendingApprovals={store.pendingApprovals}
+                  workflowNamesById={workflowNamesById}
                   runtimeCatalog={runtimeCatalog}
                   availableModels={availableModels}
                   catalogLoading={catalogLoading}
@@ -1920,6 +1964,15 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                     void handleRespondInteraction(interactionId, decision)
                   }
                   onNudgeHole={(id, siteId) => handleNudgeHole(id, siteId)}
+                  onOpenWorkflowRun={(runId) => {
+                    setSelectedRunId(runId);
+                    store.setWorkflowSubView("canvas");
+                    navigateTab("workflow");
+                  }}
+                  onOpenSession={(sessionId) => {
+                    setSelectedSessionId(sessionId);
+                    navigateTab("sessions");
+                  }}
                   onApproveWorkflow={(approval, opts) => {
                     const id = approval.approvalId;
                     if (!id) return;

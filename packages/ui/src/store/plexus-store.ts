@@ -1,18 +1,19 @@
 import { create } from "zustand";
 import type { SessionTranscriptEntry } from "@plexus/protocol";
-import type {
-  AgentMessage,
-  BusEventEnvelope,
-  CardLease,
-  GroupMemberState,
-  GroupMessage,
-  GroupRoom,
-  InteractionRequest,
-  KanbanBoard,
-  KanbanCard,
-  ProviderProfile,
-  SessionRecord,
-  TeamRun,
+import {
+  isTerminalInteractionStatus,
+  type AgentMessage,
+  type BusEventEnvelope,
+  type CardLease,
+  type GroupMemberState,
+  type GroupMessage,
+  type GroupRoom,
+  type InteractionRequest,
+  type KanbanBoard,
+  type KanbanCard,
+  type ProviderProfile,
+  type SessionRecord,
+  type TeamRun,
 } from "@plexus/protocol";
 import {
   reduceWorkflowRunsState,
@@ -551,12 +552,15 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         incomingIds.add(incoming.interactionId);
         const existing = existingById.get(incoming.interactionId);
         const liveSeq = s.interactionLiveSeqById[incoming.interactionId];
-        // Never allow an older in-flight snapshot to clobber a newer live bus update.
+        const existingTerminal = existing ? isTerminalInteractionStatus(existing.status) : false;
+        const incomingTerminal = isTerminalInteractionStatus(incoming.status);
+        // Never allow an older in-flight snapshot to clobber a newer live bus update,
+        // and never regress an already-resolved interaction back to pending/escalated.
         if (
           existing &&
-          liveSeq !== undefined &&
-          liveSeq > snapshotSeq &&
-          existing.updatedAt >= incoming.updatedAt
+          !incomingTerminal &&
+          (existingTerminal ||
+            (liveSeq !== undefined && liveSeq > snapshotSeq && existing.updatedAt >= incoming.updatedAt))
         ) {
           merged.push(existing);
         } else {
@@ -1225,12 +1229,19 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           const prevSeq = baseSeqMap[item.interactionId] ?? 0;
           const idx = baseList.findIndex((x) => x.interactionId === item.interactionId);
           const existing = idx >= 0 ? baseList[idx] : undefined;
-          // Ignore stale out-of-order replays whose updatedAt & sequence lag the already applied state.
-          if (
+          const existingTerminal = existing ? isTerminalInteractionStatus(existing.status) : false;
+          const incomingTerminal = isTerminalInteractionStatus(item.status);
+          // Terminal transitions always dominate non-terminal entries; stale non-terminal
+          // replays can never revive an already-resolved interaction.
+          const shouldApply =
             !existing ||
-            envelope.sequence >= prevSeq ||
-            item.updatedAt >= existing.updatedAt
-          ) {
+            (incomingTerminal && !existingTerminal) ||
+            (!existingTerminal &&
+              (envelope.sequence >= prevSeq || item.updatedAt >= existing.updatedAt)) ||
+            (existingTerminal &&
+              incomingTerminal &&
+              (envelope.sequence >= prevSeq || item.updatedAt >= existing.updatedAt));
+          if (shouldApply) {
             updates.interactions =
               idx === -1
                 ? [item, ...baseList]

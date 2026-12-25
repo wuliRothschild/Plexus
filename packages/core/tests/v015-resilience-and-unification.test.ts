@@ -625,16 +625,18 @@ return out;
     );
     expect(delRes.status).toBe(200);
 
-    // Verify clean lineage detachment and resolvedModel backfill without hijacking session_id
+    // Verify clean lineage detachment, resolvedModel backfill, and inherited R1 session ownership transfer onto R2
     expect(daemon.journal.getRun(r1Handle.runId)).toBeUndefined();
     expect(daemon.journal.getRun(r2Handle.runId)?.resumedFrom).toBeUndefined();
     expect(daemon.journal.getRun(r0Handle.runId)?.supersededBy).toBeUndefined();
     const r2ActorsAfterDel = daemon.journal.listActors(r2Handle.runId, { withPersona: false });
     const r2ActorA = r2ActorsAfterDel.find((a) => a.name === "actorA");
     const r2ActorC = r2ActorsAfterDel.find((a) => a.name === "actorC");
+    // actorA's live session still belongs to surviving R0, whereas actorC's R1 session transferred to R2!
     expect(r2ActorA?.sessionId).toBeUndefined();
     expect(r2ActorA?.resolvedModel).toBe("codex:codex/gpt-5");
-    expect(r2ActorC?.sessionId).toBeUndefined();
+    expect(r2ActorC?.sessionId).toBeTruthy();
+    expect(daemon.sessions.get(r2ActorC!.sessionId!)?.scopeId).toBe(`run:${r2Handle.runId}`);
     expect(r2ActorC?.resolvedModel).toBe("codex:codex/gpt-5");
 
     // Resume R2 after R1 deletion: must return 202 (never 400 PredecessorNotFound) and replay A & C from cache!
@@ -1353,5 +1355,228 @@ return out;
       stopSource: "http:unknown",
       stopMeta: { userAgent: "MysteryClient/9.9" },
     });
+  }, 20_000);
+
+  it("rebuilds crippled runtime sessions on escalation retry, transfers inherited cached sessions on predecessor deletion, and cleans up ephemeral interactions & superseded approvals", async () => {
+    const home = makeTempHome();
+    const { daemon, workflows } = createIsolatedDaemon(home);
+
+    let spawnCountA = 0;
+    let terminateCountA = 0;
+    let alphaCalls = 0;
+    let betaCalls = 0;
+    let releaseSibling: (() => void) | undefined;
+    let siblingStarted!: () => void;
+    const siblingStartedPromise = new Promise<void>((r) => {
+      siblingStarted = r;
+    });
+
+    const adapter: HarnessAdapter = {
+      capabilities: async () => ({
+        harnessId: "antigravity",
+        displayName: "Mock Antigravity",
+        tiers: ["L1"],
+        nativeRuntimeAvailable: true,
+        nativeUiPushAvailable: false,
+        supportsNativeDeepLink: false,
+        ownedModelPrefixes: ["antigravity"],
+      }),
+      runtime: {
+        harnessId: "antigravity",
+        tier: "L1",
+        isAvailable: async () => true,
+        ownsModel: (t) => t.harnessId === "antigravity" || t.providerId === "antigravity",
+        spawnSession: async (input) => {
+          if (input.role === "WorkerA") spawnCountA += 1;
+          return {
+            sessionId: input.sessionId,
+            harnessId: "antigravity",
+            runtimeTier: "L1",
+            modelTarget: input.modelTarget,
+            cwd: input.cwd,
+            workspaceMode: "inherit",
+            nativeSessionId: `nat-${input.sessionId}-${spawnCountA}`,
+            status: "idle",
+            parentSessionId: input.parentSessionId,
+            role: input.role,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+        },
+        terminateSession: async (sid) => {
+          if (sid.includes("actor_1_1")) terminateCountA += 1;
+        },
+        sendTurn: async (input) => {
+          if (input.prompt.includes("TASK_A")) {
+            if (spawnCountA === 1) {
+              return {
+                status: "completed",
+                text: "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n",
+              };
+            }
+            return { status: "completed", text: '{"done":"A-rebuilt"}' };
+          }
+          if (input.prompt.includes("TASK_B")) {
+            siblingStarted();
+            await new Promise<void>((r) => {
+              releaseSibling = r;
+            });
+            return { status: "completed", text: '{"done":"B-ok"}' };
+          }
+          if (input.prompt.includes("ALPHA_WORK")) {
+            alphaCalls += 1;
+            return { status: "completed", text: `{"val":"alpha-${alphaCalls}"}` };
+          }
+          if (input.prompt.includes("BETA_WORK")) {
+            betaCalls += 1;
+            return { status: "completed", text: `{"val":"beta-${betaCalls}"}` };
+          }
+          return { status: "completed", text: '{"ok":true}' };
+        },
+      },
+    };
+    daemon.registerAdapter(adapter);
+    await daemon.start();
+
+    // 1. Escalation "retry" after transient executor error tears down crippled session and spawns a fresh session
+    const escalationRaised = new Promise<{ qid: string; runId?: string; summaryLabel?: string }>((resolveEsc) => {
+      const unsub = daemon.bus.subscribe((env) => {
+        if (env.type === "interaction.raised") {
+          const item = (env.payload as { interaction?: { interactionId?: string; sourceKind?: string; runId?: string; summaryLabel?: string } })?.interaction;
+          if (item?.sourceKind === "broker_escalation" && item.interactionId) {
+            unsub();
+            resolveEsc({ qid: item.interactionId, runId: item.runId, summaryLabel: item.summaryLabel });
+          }
+        }
+      });
+    });
+
+    const parallelScript = `
+      const a = agent("WorkerA", { model: model("antigravity/gemini-4-neon-xhigh") });
+      const b = agent("WorkerB", { model: model("antigravity/gemini-4-neon-xhigh") });
+      const [ra, rb] = await Promise.all([
+        a.ask<{ done: string }>("TASK_A"),
+        b.ask<{ done: string }>("TASK_B"),
+      ]);
+      return { ra: ra.done, rb: rb.done };
+    `;
+    const escRun = await workflows.launch({
+      cwd: home,
+      name: "Escalation Rebuild Workflow",
+      confirmed: true,
+      scriptText: parallelScript,
+    });
+    await siblingStartedPromise;
+    const escInfo = await escalationRaised;
+    expect(escInfo.runId).toBe(escRun.runId);
+    expect(escInfo.summaryLabel).toBe("Escalation Rebuild Workflow");
+
+    // Responding "retry" MUST terminate old WorkerA session and spawn a brand-new session before completing
+    daemon.interactions.respond(escInfo.qid, { outcome: "selected", value: "retry" }, "human");
+    const deadlineSpawn = Date.now() + 5_000;
+    while (spawnCountA < 2 && Date.now() < deadlineSpawn) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    releaseSibling?.();
+    const escSettled = await escRun.settled;
+    expect(escSettled.status).toBe("completed");
+    expect(terminateCountA).toBeGreaterThanOrEqual(1);
+    expect(spawnCountA).toBe(2);
+
+    // 2. Deleting superseded predecessor R0 transfers inherited Alpha session & transcript cleanly to surviving child R1
+    const r0Script = `
+      phase("Review");
+      const alpha = agent("Alpha", { model: model("antigravity/gemini-4-neon-xhigh") });
+      const beta = agent("Beta", { model: model("antigravity/gemini-4-neon-xhigh") });
+      const ra = await alpha.ask<{ val: string }>("ALPHA_WORK");
+      const rb = await beta.ask<{ val: string }>("BETA_WORK");
+      return { a: ra.val, b: rb.val };
+    `;
+    const r0 = await workflows.launch({
+      cwd: home,
+      name: "Lineage R0",
+      confirmed: true,
+      scriptText: r0Script,
+    });
+    expect((await r0.settled).status).toBe("completed");
+
+    const r0Actors = daemon.journal.listActors(r0.runId, { withPersona: false });
+    const r0AlphaSid = r0Actors.find((a) => a.name === "Alpha")?.sessionId;
+    const r0BetaSid = r0Actors.find((a) => a.name === "Beta")?.sessionId;
+    expect(r0AlphaSid).toBeTruthy();
+    expect(r0BetaSid).toBeTruthy();
+    const alphaEventsBefore = daemon.transcripts.list(r0AlphaSid!).length;
+    expect(alphaEventsBefore).toBeGreaterThan(0);
+
+    // Amend R0 -> R1 changing only Beta's prompt so Alpha hits imported cache (NULL dwf_actor.session_id) while Beta re-runs live
+    const r1Script = r0Script.replace("BETA_WORK", "BETA_WORK_V2");
+    const r1 = await workflows.amend(r0.runId, r1Script, {
+      name: "Lineage R1",
+    });
+    expect((await r1.settled).status).toBe("completed");
+    expect(alphaCalls).toBe(1); // Alpha hit imported cache!
+    expect(betaCalls).toBe(2); // Beta ran live!
+
+    // Delete superseded R0 -> Alpha's session MUST transfer to R1 (preserving transcript), while R0's unreferenced Beta session is purged
+    expect(await workflows.deleteRun(r0.runId)).toBe(true);
+
+    const transferredAlphaSession = daemon.sessions.get(r0AlphaSid!);
+    expect(transferredAlphaSession).toBeDefined();
+    expect(transferredAlphaSession?.scopeId).toBe(`run:${r1.runId}`);
+    expect(daemon.transcripts.list(r0AlphaSid!).length).toBe(alphaEventsBefore);
+    expect(daemon.sessions.get(r0BetaSid!)).toBeUndefined();
+
+    const r1ActorsAfterDelete = daemon.journal.listActors(r1.runId, { withPersona: false });
+    expect(r1ActorsAfterDelete.find((a) => a.name === "Alpha")?.sessionId).toBe(r0AlphaSid);
+
+    const r1Cold = workflows.projectColdRunState(r1.runId);
+    expect(r1Cold?.actors.find((a) => a.name === "Alpha")?.sessionId).toBe(r0AlphaSid);
+    expect(r1Cold?.actors.find((a) => a.name === "Beta")?.sessionId).toBeTruthy();
+
+    // 3. Duplicate POST /api/workflows/prepare broadcasts workflow.approval_resolved for superseded approval
+    const approvalEvents: Array<{ type: string; approvalId?: string; outcome?: string }> = [];
+    const unsubAppr = daemon.bus.subscribe((env) => {
+      if (env.type === "workflow.approval_pending" || env.type === "workflow.approval_resolved") {
+        const p = env.payload as { approval?: { approvalId?: string }; approvalId?: string; outcome?: string };
+        approvalEvents.push({
+          type: env.type,
+          approvalId: p.approvalId ?? p.approval?.approvalId,
+          outcome: p.outcome,
+        });
+      }
+    });
+    const prep1Res = await fetch(`${daemon.url}/api/workflows/prepare`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${daemon.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ cwd: home, name: "Dup Prep", scriptText: r0Script }),
+    });
+    const prep1 = (await prep1Res.json()) as { prepared: { ok: boolean }; approvalId?: string };
+    expect(prep1.prepared.ok).toBe(true);
+    expect(prep1.approvalId).toBeTruthy();
+
+    const prep2Res = await fetch(`${daemon.url}/api/workflows/prepare`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${daemon.bearerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ cwd: home, name: "Dup Prep", scriptText: r0Script }),
+    });
+    const prep2 = (await prep2Res.json()) as { prepared: { ok: boolean }; approvalId?: string };
+    expect(prep2.prepared.ok).toBe(true);
+    expect(prep2.approvalId).not.toBe(prep1.approvalId);
+    unsubAppr();
+
+    expect(
+      approvalEvents.some(
+        (e) =>
+          e.type === "workflow.approval_resolved" &&
+          e.approvalId === prep1.approvalId &&
+          e.outcome === "superseded",
+      ),
+    ).toBe(true);
   }, 20_000);
 });

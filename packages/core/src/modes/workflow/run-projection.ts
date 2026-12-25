@@ -11,6 +11,7 @@ export interface ProjectionEnvelopeContext {
   resumedFrom?: string;
   subagentModel?: string;
   getActorSessionId?: (siteId: string, ordinal: number) => string | undefined;
+  hasSession?: (sessionId: string) => boolean;
 }
 
 /**
@@ -46,11 +47,25 @@ export function toProgressEnvelope(
   }
 
   const actorField = (stored.event as { actor?: { siteId: string; ordinal: number } }).actor;
-  const actorSessionId =
+  const rawActorSessionId =
     actorField && stored.event.type !== "actor-created"
       ? (ctx?.getActorSessionId?.(actorField.siteId, actorField.ordinal) ??
         journal.getActor(runId, actorField.siteId, actorField.ordinal)?.sessionId)
       : undefined;
+  const actorSessionId =
+    rawActorSessionId && (!ctx?.hasSession || ctx.hasSession(rawActorSessionId))
+      ? rawActorSessionId
+      : undefined;
+
+  if (
+    stored.event.type === "node-settled" &&
+    payload.cached === true &&
+    typeof payload.sourceSessionId === "string" &&
+    ctx?.hasSession &&
+    !ctx.hasSession(payload.sourceSessionId)
+  ) {
+    delete payload.sourceSessionId;
+  }
 
   if (
     stored.event.type === "node-settled" &&
@@ -101,31 +116,91 @@ export function resolveEffectiveSubagentModel(
 }
 
 /**
- * Overlays updated `dwf_actor.resolved_model` and persisted `sessionId` values onto projected
- * actor entries so mid-run, offline switches, and resumed/imported runs stay complete.
+ * Builds the canonical `siteId@ordinal -> sessionId` lookup for a run from both `dwf_actor`
+ * and historical cached `node-settled.sourceSessionId` events, optionally filtering out
+ * session IDs that no longer exist in `plexus_sessions`.
+ */
+function buildValidatedActorSessionMap(
+  actors: ReadonlyArray<{ siteId: string; ordinal: number; sessionId?: string }>,
+  events: readonly StoredEvent[],
+  hasSession?: (sessionId: string) => boolean,
+): Map<string, string> {
+  const sessionMap = new Map<string, string>();
+  const isValid = (sid: string | undefined): sid is string =>
+    Boolean(sid && sid.trim() && (!hasSession || hasSession(sid.trim())));
+
+  for (const ev of events) {
+    if (ev.event.type !== "node-settled") continue;
+    const raw = ev.event as unknown as {
+      cached?: unknown;
+      sourceSessionId?: unknown;
+      actor?: { siteId?: unknown; ordinal?: unknown };
+    };
+    if (
+      raw.cached === true &&
+      typeof raw.sourceSessionId === "string" &&
+      typeof raw.actor?.siteId === "string" &&
+      typeof raw.actor.ordinal === "number" &&
+      isValid(raw.sourceSessionId)
+    ) {
+      sessionMap.set(`${raw.actor.siteId}@${raw.actor.ordinal}`, raw.sourceSessionId.trim());
+    }
+  }
+
+  // Persisted `dwf_actor.session_id` takes precedence (live run session or transferred inherited session).
+  for (const a of actors) {
+    if (isValid(a.sessionId)) {
+      sessionMap.set(`${a.siteId}@${a.ordinal}`, a.sessionId.trim());
+    }
+  }
+  return sessionMap;
+}
+
+/**
+ * Overlays updated `dwf_actor.resolved_model` and validated `sessionId` values onto projected
+ * actor entries so mid-run, offline switches, and resumed/imported runs stay complete without
+ * exposing dangling session links.
  */
 export function overlayActorResolvedModels(
   runState: WorkflowRunState,
   actors: ReadonlyArray<{ siteId: string; ordinal: number; resolvedModel?: string; sessionId?: string }>,
   nodes?: ReadonlyArray<{ siteId: string; ordinal: number; stats?: { turns?: number; toolCalls?: number } }>,
+  opts?: {
+    sessionMap?: ReadonlyMap<string, string>;
+    hasSession?: (sessionId: string) => boolean;
+  },
 ): WorkflowRunState {
   let nextState = runState;
-  if (actors.length > 0 && runState.actors.length > 0) {
+  const hasSession = opts?.hasSession;
+  if (runState.actors.length > 0) {
     const resolvedByCoord = new Map<string, { model?: string; sessionId?: string }>();
     for (const a of actors) {
+      const key = `${a.siteId}@${a.ordinal}`;
       const model = a.resolvedModel?.trim() || undefined;
-      const sessionId = a.sessionId?.trim() || undefined;
+      const rawSession = a.sessionId?.trim() || opts?.sessionMap?.get(key) || undefined;
+      const sessionId = rawSession && (!hasSession || hasSession(rawSession)) ? rawSession : undefined;
       if (model || sessionId) {
-        resolvedByCoord.set(`${a.siteId}@${a.ordinal}`, { model, sessionId });
+        resolvedByCoord.set(key, { model, sessionId });
       }
     }
-    if (resolvedByCoord.size > 0) {
+    if (opts?.sessionMap) {
+      for (const [key, sid] of opts.sessionMap) {
+        const existing = resolvedByCoord.get(key);
+        if (!existing?.sessionId && (!hasSession || hasSession(sid))) {
+          resolvedByCoord.set(key, { ...(existing ?? {}), sessionId: sid });
+        }
+      }
+    }
+    if (resolvedByCoord.size > 0 || hasSession) {
       let actorsChanged = false;
       const nextActors = runState.actors.map((actor) => {
         const patch = resolvedByCoord.get(`${actor.siteId}@${actor.ordinal}`);
-        if (!patch) return actor;
-        const nextModel = patch.model ?? actor.model;
-        const nextSession = actor.sessionId ?? patch.sessionId;
+        const nextModel = patch?.model ?? actor.model;
+        const currentValidSession =
+          actor.sessionId && (!hasSession || hasSession(actor.sessionId))
+            ? actor.sessionId
+            : undefined;
+        const nextSession = currentValidSession ?? patch?.sessionId;
         if (nextModel !== actor.model || nextSession !== actor.sessionId) {
           actorsChanged = true;
           return {
@@ -192,18 +267,14 @@ export function projectColdRunState(
     getRunSubagentModelOverride?: (id: string) => { present: boolean; subagentModel?: string };
   },
   defaultConcurrency = 4,
+  opts?: { hasSession?: (sessionId: string) => boolean },
 ): WorkflowRunState | undefined {
   const run = journal.getRun(runId);
   if (!run) return undefined;
   const subagentModel = resolveEffectiveSubagentModel(runId, journal);
   const events = journal.listEvents(runId, { types: "all", reportItems: "all" });
   const actors = journal.listActors(runId, { withPersona: false });
-  const sessionMap = new Map<string, string>();
-  for (const a of actors) {
-    if (a.sessionId) {
-      sessionMap.set(`${a.siteId}@${a.ordinal}`, a.sessionId);
-    }
-  }
+  const sessionMap = buildValidatedActorSessionMap(actors, events, opts?.hasSession);
 
   let state: WorkflowRunsState = { revision: 0, runs: [] };
   for (const ev of events) {
@@ -212,6 +283,7 @@ export function projectColdRunState(
       resumedFrom: run.resumedFrom,
       subagentModel,
       getActorSessionId: (siteId, ordinal) => sessionMap.get(`${siteId}@${ordinal}`),
+      ...(opts?.hasSession ? { hasSession: opts.hasSession } : {}),
     });
     const next = reduceWorkflowRunsState(state, env);
     if (next) state = next;
@@ -230,6 +302,10 @@ export function projectColdRunState(
     },
     actors,
     persistedNodes,
+    {
+      sessionMap,
+      ...(opts?.hasSession ? { hasSession: opts.hasSession } : {}),
+    },
   );
 }
 
@@ -244,6 +320,7 @@ export function seedLiveProjectionFromJournal(
     getRunSubagentModelOverride?: (id: string) => { present: boolean; subagentModel?: string };
   },
   defaultConcurrency = 4,
+  opts?: { hasSession?: (sessionId: string) => boolean },
 ): WorkflowRunsState {
   const run = journal.getRun(runId);
   if (!run) return currentState;
@@ -252,12 +329,7 @@ export function seedLiveProjectionFromJournal(
 
   const subagentModel = resolveEffectiveSubagentModel(runId, journal);
   const actors = journal.listActors(runId, { withPersona: false });
-  const sessionMap = new Map<string, string>();
-  for (const a of actors) {
-    if (a.sessionId) {
-      sessionMap.set(`${a.siteId}@${a.ordinal}`, a.sessionId);
-    }
-  }
+  const sessionMap = buildValidatedActorSessionMap(actors, events, opts?.hasSession);
 
   let nextState: WorkflowRunsState = {
     revision: currentState.revision,
@@ -270,6 +342,7 @@ export function seedLiveProjectionFromJournal(
       resumedFrom: run.resumedFrom,
       subagentModel,
       getActorSessionId: (siteId, ordinal) => sessionMap.get(`${siteId}@${ordinal}`),
+      ...(opts?.hasSession ? { hasSession: opts.hasSession } : {}),
     });
     const reduced = reduceWorkflowRunsState(nextState, env);
     if (reduced) nextState = reduced;
@@ -278,7 +351,12 @@ export function seedLiveProjectionFromJournal(
   return {
     ...nextState,
     runs: nextState.runs.map((r) =>
-      r.runId === runId ? overlayActorResolvedModels(r, actors, persistedNodes) : r,
+      r.runId === runId
+        ? overlayActorResolvedModels(r, actors, persistedNodes, {
+            sessionMap,
+            ...(opts?.hasSession ? { hasSession: opts.hasSession } : {}),
+          })
+        : r,
     ),
   };
 }

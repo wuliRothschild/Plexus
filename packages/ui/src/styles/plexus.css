@@ -1889,6 +1889,22 @@ body,
   color: var(--plexus-text);
 }
 
+.wf-pill-cached-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  border: 1px dashed var(--plexus-border);
+  background: transparent;
+  color: var(--plexus-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: default;
+  user-select: none;
+}
+
 .wf-pill-tail {
   display: grid;
   width: 14px;
@@ -3684,6 +3700,19 @@ button:focus-visible {
   background: var(--plexus-active);
 }
 
+.plexus-inbox-row[data-actionable="false"] {
+  opacity: 0.78;
+}
+
+.plexus-inbox-row-time {
+  font-family: var(--plexus-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--plexus-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .plexus-inbox-row-title {
   font-size: 12.5px;
   font-weight: 500;
@@ -3697,10 +3726,226 @@ button:focus-visible {
   height: 18px;
 }
 
+.plexus-inbox-row-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  height: 16px;
+  line-height: 16px;
+  font-size: 11px;
+  color: var(--plexus-muted);
+}
+
+.plexus-inbox-row-age {
+  font-family: var(--plexus-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
 .plexus-inbox-detail {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.plexus-inbox-detail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.plexus-inbox-meta-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.plexus-inbox-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  border: 1px solid var(--plexus-border);
+  background: var(--plexus-recess);
+  color: var(--plexus-text-2);
+  font-family: var(--plexus-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.plexus-inbox-jump-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  gap: 5px;
+}
+
+.plexus-inbox-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.plexus-inbox-history-card {
+  border-radius: var(--plexus-r-md);
+  border: 1px solid var(--plexus-border);
+  background: var(--plexus-card);
+  overflow: hidden;
+  transition: border-color var(--plexus-t-fast) var(--plexus-ease);
+}
+
+.plexus-inbox-history-card:hover {
+  border-color: var(--plexus-border-strong);
+}
+
+.plexus-inbox-history-card[data-expanded="true"] {
+  border-color: var(--plexus-border-strong);
+}
+
+.plexus-inbox-history-toggle {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 0;
+  background: transparent;
+  color: var(--plexus-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.plexus-inbox-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.plexus-inbox-history-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.plexus-inbox-history-chevron {
+  flex-shrink: 0;
+  color: var(--plexus-muted);
+}
+
+.plexus-inbox-history-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--plexus-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.plexus-inbox-history-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--plexus-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--plexus-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.plexus-inbox-history-meta {
+  font-size: 11px;
+  color: var(--plexus-muted);
+  padding-left: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plexus-inbox-history-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding-left: 18px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.plexus-inbox-history-k {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--plexus-muted);
+  font-weight: 500;
+}
+
+.plexus-inbox-history-v {
+  color: var(--plexus-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  min-width: 0;
+}
+
+.plexus-inbox-history-answer {
+  color: var(--plexus-text);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.plexus-inbox-status-answered {
+  color: var(--plexus-green);
+}
+
+.plexus-inbox-status-cancelled,
+.plexus-inbox-status-expired {
+  color: var(--plexus-muted);
+}
+
+.plexus-inbox-history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px 29px;
+  border-top: 1px solid var(--plexus-border);
+  background: var(--plexus-recess);
+}
+
+.plexus-inbox-history-prompt {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--plexus-text);
+}
+
+.plexus-inbox-history-prompt > :first-child {
+  margin-top: 0;
+}
+
+.plexus-inbox-history-prompt > :last-child {
+  margin-bottom: 0;
 }
 
 .plexus-inbox-brief-frame {

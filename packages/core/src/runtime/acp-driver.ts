@@ -75,6 +75,8 @@ export interface McpInjectionResult {
   cleanup?: () => void;
 }
 
+export const DEFAULT_COLD_START_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_000];
+
 export interface AcpDriverOptions {
   profile: HarnessProfile;
   providers?: ProviderRegistryStore;
@@ -94,7 +96,91 @@ export interface AcpDriverOptions {
   ) => Promise<RuntimePermissionDecision>;
   onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
   onSessionClosed?: (sessionId: string) => void;
+  /** Backoff schedule (ms) for tearing down and rebuilding a cold-start crippled ACP child process. */
+  coldStartRetryDelaysMs?: readonly number[];
   env?: NodeJS.ProcessEnv;
+}
+
+function isAntigravityFamilyProfile(profile: HarnessProfile): boolean {
+  const idLower = profile.id.toLowerCase();
+  const cmdLower = basename(profile.command.trim()).toLowerCase();
+  return (
+    idLower === "antigravity" ||
+    idLower.startsWith("antigravity-") ||
+    cmdLower === "agy" ||
+    cmdLower === "agy.exe" ||
+    cmdLower === "agy.cmd"
+  );
+}
+
+function isExecutorInitFailureBanner(text: string): boolean {
+  return /\bfailed\s+to\s+construct\s+executor\b/i.test(text);
+}
+
+function hasEmptyAcpModelTable(
+  profile: HarnessProfile,
+  sessionRes:
+    | (Partial<NewSessionResponse> & {
+        models?: { availableModels?: Array<{ modelId?: string }> };
+      })
+    | undefined,
+  extractedModels: readonly RuntimeCatalogModel[],
+  stderrTail: readonly string[],
+): boolean {
+  const configOptions = sessionRes?.configOptions;
+  if (Array.isArray(configOptions)) {
+    const modelOption = configOptions.find(
+      (opt) => (opt.category === "model" || opt.id === "model") && opt.type === "select",
+    );
+    if (modelOption && modelOption.type === "select") {
+      const flatOptions = modelOption.options.flatMap((entry) =>
+        "options" in entry ? entry.options : [entry],
+      );
+      if (flatOptions.length === 0) {
+        return true;
+      }
+    } else if (isAntigravityFamilyProfile(profile)) {
+      // Antigravity ACP always publishes a `model` select option when FetchAvailableModels succeeds.
+      // When configOptions is returned without `model`, the process holds an empty model registry.
+      return true;
+    }
+  }
+
+  if (
+    Array.isArray(sessionRes?.models?.availableModels) &&
+    sessionRes.models.availableModels.length === 0
+  ) {
+    return true;
+  }
+
+  if (
+    isAntigravityFamilyProfile(profile) &&
+    extractedModels.length === 0 &&
+    /\b(?:loadCodeAssist|FetchAvailableModels|failed\s+to\s+fetch\s+available\s+models)\b/i.test(
+      stderrTail.join("\n"),
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+async function sleepWithAbortSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
+  if (ms <= 0) return true;
+  return await new Promise<boolean>((resolveSleep) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolveSleep(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolveSleep(true);
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 interface ActiveAcpSession {
@@ -110,6 +196,11 @@ interface ActiveAcpSession {
   systemPrompt?: string;
   systemPromptInjectedNatively?: boolean;
   firstTurnSent: boolean;
+  wasResumed: boolean;
+  completedTurns: number;
+  spawnInput?: SpawnSessionInput;
+  resumeInput?: ResumeSessionInput;
+  suppressClosedHook?: boolean;
   suppressSessionUpdates?: boolean;
   modelResyncAttempted?: boolean;
   gatewayToken?: string;
@@ -710,6 +801,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   private readonly onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
   private readonly onSessionClosed?: AcpDriverOptions["onSessionClosed"];
+  private readonly coldStartRetryDelaysMs: readonly number[];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly sessions = new Map<string, ActiveAcpSession>();
   private readonly closingSessions = new Map<string, Promise<void>>();
@@ -727,6 +819,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     this.onPermissionRequest = options.onPermissionRequest;
     this.onBeforeFileWrite = options.onBeforeFileWrite;
     this.onSessionClosed = options.onSessionClosed;
+    this.coldStartRetryDelaysMs =
+      options.coldStartRetryDelaysMs ?? DEFAULT_COLD_START_RETRY_DELAYS_MS;
     this.baseEnv = options.env ?? process.env;
 
     this.runtime = {
@@ -1105,6 +1199,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       ...(input.nativeUnrestricted ? { nativeUnrestricted: true } : {}),
       systemPrompt: input.systemPrompt,
       firstTurnSent: false,
+      wasResumed: false,
+      completedTurns: 0,
       gatewayToken,
       ...(runtimePatchCleanup ? { runtimePatchCleanup } : {}),
       stderrTail: [],
@@ -1140,7 +1236,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         }
         state.mcpCleanup = undefined;
       }
-      if (this.onSessionClosed) {
+      if (this.onSessionClosed && !state.suppressClosedHook) {
         try {
           this.onSessionClosed(state.record.sessionId);
         } catch {
@@ -1200,83 +1296,106 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       return existing.record;
     }
 
-    const state = await this.openChildConnection({
-      sessionId: input.sessionId,
-      cwd: input.cwd,
-      modelTarget: input.modelTarget,
-      permission:
-        input.permission ??
-        ((input.permissionPolicy ?? this.profile.permissionPolicy) === "full-auto"
-          ? "workspace-exec"
-          : "workspace-write"),
-      permissionPolicy: input.permissionPolicy ?? this.profile.permissionPolicy,
-      systemPrompt: input.systemPrompt,
-      parentSessionId: input.parentSessionId,
-      role: input.role,
-      envOverrides: input.envOverrides,
-    });
+    const maxRetries = this.coldStartRetryDelaysMs.length;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const state = await this.openChildConnection({
+        sessionId: input.sessionId,
+        cwd: input.cwd,
+        modelTarget: input.modelTarget,
+        permission:
+          input.permission ??
+          ((input.permissionPolicy ?? this.profile.permissionPolicy) === "full-auto"
+            ? "workspace-exec"
+            : "workspace-write"),
+        permissionPolicy: input.permissionPolicy ?? this.profile.permissionPolicy,
+        systemPrompt: input.systemPrompt,
+        parentSessionId: input.parentSessionId,
+        role: input.role,
+        envOverrides: input.envOverrides,
+      });
+      state.spawnInput = input;
+      state.wasResumed = false;
+      state.completedTurns = 0;
 
-    try {
-      const mcpResolved =
-        this.profile.injectPlexusMcp !== false && this.getMcpServers
-          ? await this.getMcpServers({
-              sessionId: input.sessionId,
-              cwd: state.cwdRoot,
-              parentSessionId: input.parentSessionId,
-              role: input.role,
-              agentCapabilities: state.agentCapabilities,
-            })
-          : [];
-      const mcpServers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
-      if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
-        state.mcpCleanup = mcpResolved.cleanup;
+      try {
+        const mcpResolved =
+          this.profile.injectPlexusMcp !== false && this.getMcpServers
+            ? await this.getMcpServers({
+                sessionId: input.sessionId,
+                cwd: state.cwdRoot,
+                parentSessionId: input.parentSessionId,
+                role: input.role,
+                agentCapabilities: state.agentCapabilities,
+              })
+            : [];
+        const mcpServers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
+        if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
+          state.mcpCleanup = mcpResolved.cleanup;
+        }
+
+        const appendPrompt = state.systemPrompt?.trim();
+        const supportsNativeAppend = supportsAntigravitySystemPromptAppend(state.agentCapabilities);
+        const sessionMeta =
+          appendPrompt && supportsNativeAppend
+            ? { antigravity: { systemPrompt: { append: appendPrompt } } }
+            : undefined;
+        if (sessionMeta) {
+          state.systemPromptInjectedNatively = true;
+        }
+
+        const sessionRes = (await state.connection.agent.request(methods.agent.session.new, {
+          cwd: state.cwdRoot,
+          mcpServers,
+          ...(sessionMeta ? { _meta: sessionMeta } : {}),
+        })) as NewSessionResponse & {
+          models?: { availableModels?: Array<{ modelId?: string }> };
+        };
+
+        if (!sessionRes.sessionId) {
+          throw new Error(`ACP harness "${this.profile.id}" session/new returned no sessionId`);
+        }
+
+        state.nativeSessionId = sessionRes.sessionId;
+        state.record = {
+          ...state.record,
+          nativeSessionId: sessionRes.sessionId,
+          updatedAt: Date.now(),
+        };
+
+        const extractedModels = extractAcpSessionModels(this.profile.id, sessionRes);
+        if (extractedModels.length > 0) {
+          this.cachedNativeModels = extractedModels;
+        }
+
+        if (hasEmptyAcpModelTable(this.profile, sessionRes, extractedModels, state.stderrTail)) {
+          state.suppressClosedHook = true;
+          await this.terminateChildProcess(state);
+          if (attempt < maxRetries) {
+            await sleepWithAbortSignal(this.coldStartRetryDelaysMs[attempt] ?? 1_500);
+            continue;
+          }
+          throw new Error(
+            `ACP harness "${this.profile.id}" cold-start initialized with empty model table (loadCodeAssist: EOF) after ${attempt + 1} attempts`,
+          );
+        }
+
+        const latestConfigOptions = await this.applySessionModelIfSupported(
+          state,
+          sessionRes,
+          input.modelTarget,
+        );
+        await this.applySessionModeIfSupported(state, sessionRes, latestConfigOptions);
+        this.sessions.set(input.sessionId, state);
+        return state.record;
+      } catch (err) {
+        await this.terminateChildProcess(state);
+        throw err;
       }
-
-      const appendPrompt = state.systemPrompt?.trim();
-      const supportsNativeAppend = supportsAntigravitySystemPromptAppend(state.agentCapabilities);
-      const sessionMeta =
-        appendPrompt && supportsNativeAppend
-          ? { antigravity: { systemPrompt: { append: appendPrompt } } }
-          : undefined;
-      if (sessionMeta) {
-        state.systemPromptInjectedNatively = true;
-      }
-
-      const sessionRes = (await state.connection.agent.request(methods.agent.session.new, {
-        cwd: state.cwdRoot,
-        mcpServers,
-        ...(sessionMeta ? { _meta: sessionMeta } : {}),
-      })) as NewSessionResponse & {
-        models?: { availableModels?: Array<{ modelId?: string }> };
-      };
-
-      if (!sessionRes.sessionId) {
-        throw new Error(`ACP harness "${this.profile.id}" session/new returned no sessionId`);
-      }
-
-      state.nativeSessionId = sessionRes.sessionId;
-      state.record = {
-        ...state.record,
-        nativeSessionId: sessionRes.sessionId,
-        updatedAt: Date.now(),
-      };
-
-      const extractedModels = extractAcpSessionModels(this.profile.id, sessionRes);
-      if (extractedModels.length > 0) {
-        this.cachedNativeModels = extractedModels;
-      }
-      const latestConfigOptions = await this.applySessionModelIfSupported(
-        state,
-        sessionRes,
-        input.modelTarget,
-      );
-      await this.applySessionModeIfSupported(state, sessionRes, latestConfigOptions);
-      this.sessions.set(input.sessionId, state);
-      return state.record;
-    } catch (err) {
-      await this.terminateChildProcess(state);
-      throw err;
     }
+
+    throw new Error(
+      `ACP harness "${this.profile.id}" failed to initialize model table (loadCodeAssist: EOF)`,
+    );
   }
 
   private async resumeSessionImpl(input: ResumeSessionInput): Promise<SessionRecord> {
@@ -1296,134 +1415,159 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       modelId: "default",
     };
 
-    const state = await this.openChildConnection({
-      sessionId: input.sessionId,
-      cwd: input.cwd,
-      modelTarget: target,
-      permission:
-        input.permission ??
-        ((input.permissionPolicy ?? this.profile.permissionPolicy) === "full-auto"
-          ? "workspace-exec"
-          : "workspace-write"),
-      permissionPolicy: input.permissionPolicy ?? this.profile.permissionPolicy,
-      parentSessionId: input.parentSessionId,
-      role: input.role,
-      envOverrides: input.envOverrides,
-      nativeUnrestricted: input.nativeUnrestricted,
-    });
+    const maxRetries = this.coldStartRetryDelaysMs.length;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const state = await this.openChildConnection({
+        sessionId: input.sessionId,
+        cwd: input.cwd,
+        modelTarget: target,
+        permission:
+          input.permission ??
+          ((input.permissionPolicy ?? this.profile.permissionPolicy) === "full-auto"
+            ? "workspace-exec"
+            : "workspace-write"),
+        permissionPolicy: input.permissionPolicy ?? this.profile.permissionPolicy,
+        parentSessionId: input.parentSessionId,
+        role: input.role,
+        envOverrides: input.envOverrides,
+        nativeUnrestricted: input.nativeUnrestricted,
+      });
+      state.resumeInput = input;
+      state.wasResumed = true;
+      state.completedTurns = 0;
 
-    try {
-      const canResume = supportsAcpSessionResume(state.agentCapabilities);
-      const canLoad = supportsAcpSessionLoad(state.agentCapabilities);
-      if (!canResume && !canLoad) {
-        throw new Error(
-          `ACP harness "${this.profile.id}" advertises neither session/resume nor session/load capability`,
-        );
-      }
-      const mcpResolved =
-        this.profile.injectPlexusMcp !== false && this.getMcpServers
-          ? await this.getMcpServers({
-              sessionId: input.sessionId,
-              cwd: state.cwdRoot,
-              parentSessionId: input.parentSessionId,
-              role: input.role,
-              agentCapabilities: state.agentCapabilities,
-            })
-          : [];
-      const mcpServers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
-      if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
-        state.mcpCleanup = mcpResolved.cleanup;
-      }
-
-      let resumeRes:
-        | (Partial<NewSessionResponse> & {
-            models?: { availableModels?: Array<{ modelId?: string }> };
-          })
-        | undefined;
-      const loadSessionSafely = async () => {
-        // Guard against historical session/update chunk replays streamed during session/load.
-        state.suppressSessionUpdates = true;
-        try {
-          return (await state.connection.agent.request(methods.agent.session.load, {
-            sessionId: input.nativeSessionId,
-            cwd: state.cwdRoot,
-            mcpServers,
-          })) as typeof resumeRes;
-        } finally {
-          state.suppressSessionUpdates = false;
+      try {
+        const canResume = supportsAcpSessionResume(state.agentCapabilities);
+        const canLoad = supportsAcpSessionLoad(state.agentCapabilities);
+        if (!canResume && !canLoad) {
+          throw new Error(
+            `ACP harness "${this.profile.id}" advertises neither session/resume nor session/load capability`,
+          );
         }
-      };
+        const mcpResolved =
+          this.profile.injectPlexusMcp !== false && this.getMcpServers
+            ? await this.getMcpServers({
+                sessionId: input.sessionId,
+                cwd: state.cwdRoot,
+                parentSessionId: input.parentSessionId,
+                role: input.role,
+                agentCapabilities: state.agentCapabilities,
+              })
+            : [];
+        const mcpServers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
+        if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
+          state.mcpCleanup = mcpResolved.cleanup;
+        }
 
-      if (canResume) {
-        try {
-          resumeRes = (await state.connection.agent.request(methods.agent.session.resume, {
-            sessionId: input.nativeSessionId,
-            cwd: state.cwdRoot,
-            mcpServers,
-          })) as typeof resumeRes;
-        } catch (resumeErr) {
-          if (!canLoad) throw resumeErr;
+        let resumeRes:
+          | (Partial<NewSessionResponse> & {
+              models?: { availableModels?: Array<{ modelId?: string }> };
+            })
+          | undefined;
+        const loadSessionSafely = async () => {
+          // Guard against historical session/update chunk replays streamed during session/load.
+          state.suppressSessionUpdates = true;
+          try {
+            return (await state.connection.agent.request(methods.agent.session.load, {
+              sessionId: input.nativeSessionId,
+              cwd: state.cwdRoot,
+              mcpServers,
+            })) as typeof resumeRes;
+          } finally {
+            state.suppressSessionUpdates = false;
+          }
+        };
+
+        if (canResume) {
+          try {
+            resumeRes = (await state.connection.agent.request(methods.agent.session.resume, {
+              sessionId: input.nativeSessionId,
+              cwd: state.cwdRoot,
+              mcpServers,
+            })) as typeof resumeRes;
+          } catch (resumeErr) {
+            if (!canLoad) throw resumeErr;
+            resumeRes = await loadSessionSafely();
+          }
+        } else {
           resumeRes = await loadSessionSafely();
         }
-      } else {
-        resumeRes = await loadSessionSafely();
-      }
 
-      state.nativeSessionId = input.nativeSessionId;
-      state.firstTurnSent = true;
-      state.record = {
-        ...state.record,
-        nativeSessionId: input.nativeSessionId,
-        ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
-        ...(input.role ? { role: input.role } : {}),
-        updatedAt: Date.now(),
-      };
+        state.nativeSessionId = input.nativeSessionId;
+        state.firstTurnSent = true;
+        state.record = {
+          ...state.record,
+          nativeSessionId: input.nativeSessionId,
+          ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+          ...(input.role ? { role: input.role } : {}),
+          updatedAt: Date.now(),
+        };
 
-      const hasModelMetadata = Boolean(
-        (resumeRes?.configOptions && resumeRes.configOptions.length > 0) ||
-        (resumeRes?.models?.availableModels && resumeRes.models.availableModels.length > 0),
-      );
-      const syntheticSessionRes: NewSessionResponse & {
-        models?: { availableModels?: Array<{ modelId?: string }> };
-      } = {
-        sessionId: input.nativeSessionId,
-        ...(resumeRes?.configOptions ? { configOptions: resumeRes.configOptions } : {}),
-        ...(resumeRes?.modes ? { modes: resumeRes.modes } : {}),
-        ...(resumeRes?.models ? { models: resumeRes.models } : {}),
-      };
-      const extractedModels = extractAcpSessionModels(this.profile.id, syntheticSessionRes);
-      if (extractedModels.length > 0) {
-        this.cachedNativeModels = extractedModels;
-      }
-      let latestConfigOptions: NewSessionResponse["configOptions"] | undefined =
-        resumeRes?.configOptions ?? undefined;
-      if (input.modelTarget) {
-        if (hasModelMetadata) {
-          latestConfigOptions = await this.applySessionModelIfSupported(
-            state,
-            syntheticSessionRes,
-            target,
+        const hasModelMetadata = Boolean(
+          (resumeRes?.configOptions && resumeRes.configOptions.length > 0) ||
+          (resumeRes?.models?.availableModels && resumeRes.models.availableModels.length > 0),
+        );
+        const syntheticSessionRes: NewSessionResponse & {
+          models?: { availableModels?: Array<{ modelId?: string }> };
+        } = {
+          sessionId: input.nativeSessionId,
+          ...(resumeRes?.configOptions ? { configOptions: resumeRes.configOptions } : {}),
+          ...(resumeRes?.modes ? { modes: resumeRes.modes } : {}),
+          ...(resumeRes?.models ? { models: resumeRes.models } : {}),
+        };
+        const extractedModels = extractAcpSessionModels(this.profile.id, syntheticSessionRes);
+        if (extractedModels.length > 0) {
+          this.cachedNativeModels = extractedModels;
+        }
+
+        if (
+          hasEmptyAcpModelTable(this.profile, syntheticSessionRes, extractedModels, state.stderrTail)
+        ) {
+          state.suppressClosedHook = true;
+          await this.terminateChildProcess(state);
+          if (attempt < maxRetries) {
+            await sleepWithAbortSignal(this.coldStartRetryDelaysMs[attempt] ?? 1_500);
+            continue;
+          }
+          throw new Error(
+            `ACP harness "${this.profile.id}" resume initialized with empty model table (loadCodeAssist: EOF) after ${attempt + 1} attempts`,
           );
-        } else if (target.modelId && target.modelId.toLowerCase() !== "default") {
-          const resynced = await this.resyncSessionModelDirect(state, target, 500);
-          if (resynced) {
-            latestConfigOptions = resynced;
+        }
+
+        let latestConfigOptions: NewSessionResponse["configOptions"] | undefined =
+          resumeRes?.configOptions ?? undefined;
+        if (input.modelTarget) {
+          if (hasModelMetadata) {
+            latestConfigOptions = await this.applySessionModelIfSupported(
+              state,
+              syntheticSessionRes,
+              target,
+            );
+          } else if (target.modelId && target.modelId.toLowerCase() !== "default") {
+            const resynced = await this.resyncSessionModelDirect(state, target, 500);
+            if (resynced) {
+              latestConfigOptions = resynced;
+            }
           }
         }
-      }
-      if (
-        !state.nativeUnrestricted &&
-        (latestConfigOptions?.length ?? syntheticSessionRes.configOptions?.length ?? 0) > 0
-      ) {
-        await this.applySessionModeIfSupported(state, syntheticSessionRes, latestConfigOptions);
-      }
+        if (
+          !state.nativeUnrestricted &&
+          (latestConfigOptions?.length ?? syntheticSessionRes.configOptions?.length ?? 0) > 0
+        ) {
+          await this.applySessionModeIfSupported(state, syntheticSessionRes, latestConfigOptions);
+        }
 
-      this.sessions.set(input.sessionId, state);
-      return state.record;
-    } catch (err) {
-      await this.terminateChildProcess(state);
-      throw err;
+        this.sessions.set(input.sessionId, state);
+        return state.record;
+      } catch (err) {
+        await this.terminateChildProcess(state);
+        throw err;
+      }
     }
+
+    throw new Error(
+      `ACP harness "${this.profile.id}" resume failed to initialize model table (loadCodeAssist: EOF)`,
+    );
   }
 
   private async applySessionModeIfSupported(
@@ -1967,8 +2111,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     input: SendTurnInput,
     onEvent?: (event: RuntimeEvent) => void,
   ): Promise<TurnOutcome> {
-    const state = this.sessions.get(input.sessionId);
-    if (!state) {
+    const initialState = this.sessions.get(input.sessionId);
+    if (!initialState) {
       const errInfo = classifyRuntimeError(`Unknown ACP session "${input.sessionId}"`);
       return {
         status: "failed",
@@ -1978,7 +2122,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         runtimeError: errInfo,
       };
     }
-    if (state.closed) {
+    if (initialState.closed) {
       const errInfo = classifyRuntimeError(`ACP session "${input.sessionId}" is closed`);
       return {
         status: "failed",
@@ -1989,9 +2133,11 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       };
     }
 
+    let activeState = initialState;
+
     if (input.signal?.aborted) {
       const errInfo = classifyRuntimeError("Turn aborted before dispatch", true);
-      state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+      activeState.record = { ...activeState.record, status: "cancelled", updatedAt: Date.now() };
       return {
         status: "cancelled",
         text: "",
@@ -2001,7 +2147,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       };
     }
 
-    state.record = { ...state.record, status: "running", updatedAt: Date.now() };
+    activeState.record = { ...activeState.record, status: "running", updatedAt: Date.now() };
     const turnState: NonNullable<ActiveAcpSession["activeTurn"]> = {
       text: "",
       lastReasoning: "",
@@ -2017,7 +2163,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       hasStructuredUsage: false,
       gatewayRequestCount: 0,
     };
-    state.activeTurn = turnState;
+    activeState.activeTurn = turnState;
 
     const unsubscribeGatewayTelemetry =
       this.gateway?.subscribeSessionTelemetry(input.sessionId, {
@@ -2051,30 +2197,53 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
     let promptDispatched = false;
     const onAbort = () => {
-      if (!promptDispatched || state.closed || !state.nativeSessionId) return;
-      void state.connection.agent
-        .notify(methods.agent.session.cancel, { sessionId: state.nativeSessionId })
+      if (!promptDispatched || activeState.closed || !activeState.nativeSessionId) return;
+      void activeState.connection.agent
+        .notify(methods.agent.session.cancel, { sessionId: activeState.nativeSessionId })
         .catch(() => {});
     };
     input.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const promptParts: string[] = [];
-      if (!state.firstTurnSent && !state.systemPromptInjectedNatively && state.systemPrompt?.trim()) {
-        promptParts.push(state.systemPrompt.trim());
-      }
-      promptParts.push(input.prompt);
-      if (input.outputSchema && !input.prompt.includes(TYPED_ASK_SCHEMA_EPILOGUE_MARKER)) {
-        promptParts.push(buildTypedAskSchemaEpilogue(input.outputSchema as Record<string, unknown>));
-      }
-      state.firstTurnSent = true;
+      const buildPromptBlocks = (
+        curState: ActiveAcpSession,
+      ): Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }> => {
+        const promptParts: string[] = [];
+        if (
+          !curState.firstTurnSent &&
+          !curState.systemPromptInjectedNatively &&
+          curState.systemPrompt?.trim()
+        ) {
+          promptParts.push(curState.systemPrompt.trim());
+        }
+        promptParts.push(input.prompt);
+        if (input.outputSchema && !input.prompt.includes(TYPED_ASK_SCHEMA_EPILOGUE_MARKER)) {
+          promptParts.push(
+            buildTypedAskSchemaEpilogue(input.outputSchema as Record<string, unknown>),
+          );
+        }
+        const built: Array<
+          { type: "text"; text: string } | { type: "image"; mimeType: string; data: string }
+        > = [{ type: "text", text: buildTurnPromptWithFiles(promptParts, input.files) }];
+        for (const img of input.images ?? []) {
+          built.push({ type: "image", mimeType: img.mimeType, data: img.base64Data });
+        }
+        return built;
+      };
 
-      const blocks: Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }> = [
-        { type: "text", text: buildTurnPromptWithFiles(promptParts, input.files) },
-      ];
-      for (const img of input.images ?? []) {
-        blocks.push({ type: "image", mimeType: img.mimeType, data: img.base64Data });
-      }
+      const resetTurnBuffer = () => {
+        turnState.text = "";
+        turnState.lastReasoning = "";
+        turnState.lastReasoningMessageId = undefined;
+        turnState.lastReasoningResetPending = false;
+        turnState.toolCallCount = 0;
+        turnState.lastMessageId = undefined;
+        turnState.toolNames.clear();
+        turnState.toolStartedAt.clear();
+      };
+
+      let blocks = buildPromptBlocks(activeState);
+      activeState.firstTurnSent = true;
 
       promptDispatched = true;
       type PromptRpcResponse = {
@@ -2097,8 +2266,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       };
 
       const dispatchPrompt = async (): Promise<PromptRpcResponse> =>
-        (await state.connection.agent.request(methods.agent.session.prompt, {
-          sessionId: state.nativeSessionId,
+        (await activeState.connection.agent.request(methods.agent.session.prompt, {
+          sessionId: activeState.nativeSessionId,
           prompt: blocks,
         })) as PromptRpcResponse;
 
@@ -2113,38 +2282,29 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         return detectProviderErrorBannerInText(text);
       };
 
-      let rawText = state.activeTurn.text || (typeof res.text === "string" ? res.text : "");
-      let toolCallCount = state.activeTurn.toolCallCount;
+      let rawText = turnState.text || (typeof res.text === "string" ? res.text : "");
+      let toolCallCount = turnState.toolCallCount;
       let bannerErr =
         res.stopReason !== "cancelled" && !input.signal?.aborted
           ? detectBannerOutcome(rawText, toolCallCount)
           : undefined;
 
-      // Single bounded in-place model re-sync retry when a resumed ACP session fails
-      // executor construction due to a stale native model key (e.g., Antigravity's
-      // `MODEL_PLACEHOLDER_*` mismatch after account switch or reload).
+      // Fast path: single bounded in-place model re-sync when a healthy process holds a
+      // stale native model key (e.g., Antigravity's `MODEL_PLACEHOLDER_*` after account switch).
       if (
         bannerErr &&
         toolCallCount === 0 &&
-        !state.modelResyncAttempted &&
-        /\bfailed\s+to\s+construct\s+executor\b/i.test(rawText) &&
-        /\b(?:unknown\s+model\s+key|plan\s+model\s+not\s+specified|model\s+not\s+found)\b/i.test(
-          rawText,
-        ) &&
-        state.record.modelTarget.modelId.toLowerCase() !== "default"
+        !activeState.modelResyncAttempted &&
+        isExecutorInitFailureBanner(rawText) &&
+        activeState.record.modelTarget.modelId.toLowerCase() !== "default"
       ) {
-        state.modelResyncAttempted = true;
-        await this.resyncSessionModelDirect(state, state.record.modelTarget, 2_500);
+        activeState.modelResyncAttempted = true;
+        await this.resyncSessionModelDirect(activeState, activeState.record.modelTarget, 2_500);
         if (!input.signal?.aborted) {
-          state.activeTurn.text = "";
-          state.activeTurn.lastReasoning = "";
-          state.activeTurn.lastReasoningMessageId = undefined;
-          state.activeTurn.lastReasoningResetPending = false;
-          state.activeTurn.toolCallCount = 0;
-          state.activeTurn.lastMessageId = undefined;
+          resetTurnBuffer();
           res = await dispatchPrompt();
-          rawText = state.activeTurn.text || (typeof res.text === "string" ? res.text : "");
-          toolCallCount = state.activeTurn.toolCallCount;
+          rawText = turnState.text || (typeof res.text === "string" ? res.text : "");
+          toolCallCount = turnState.toolCallCount;
           bannerErr =
             res.stopReason !== "cancelled" && !input.signal?.aborted
               ? detectBannerOutcome(rawText, toolCallCount)
@@ -2152,14 +2312,122 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         }
       }
 
-      const lastReasoning = state.activeTurn.lastReasoning.trim() || undefined;
+      // Root recovery path: when an ACP child process itself initialized with an empty model
+      // registry (e.g. Antigravity `loadCodeAssist: EOF` -> `plan model not specified` /
+      // `unknown model key`), in-place re-sync cannot populate models inside that broken process.
+      // Tear down the crippled child process, wait with backoff, rebuild a fresh process, and retry.
+      if (
+        bannerErr &&
+        toolCallCount === 0 &&
+        isExecutorInitFailureBanner(rawText) &&
+        !input.signal?.aborted
+      ) {
+        for (
+          let rebuildAttempt = 0;
+          rebuildAttempt < this.coldStartRetryDelaysMs.length &&
+          bannerErr &&
+          toolCallCount === 0 &&
+          isExecutorInitFailureBanner(rawText) &&
+          !input.signal?.aborted;
+          rebuildAttempt += 1
+        ) {
+          const delayMs = this.coldStartRetryDelaysMs[rebuildAttempt] ?? 1_500;
+          turnState.onEvent?.({
+            kind: "status",
+            data: {
+              phase: "rebuilding_session",
+              attempt: rebuildAttempt + 1,
+              maxAttempts: this.coldStartRetryDelaysMs.length,
+              reason: "executor_init_failed",
+            },
+          });
+          const waited = await sleepWithAbortSignal(delayMs, input.signal);
+          if (!waited || input.signal?.aborted) break;
+
+          const prevSpawnInput = activeState.spawnInput;
+          const prevResumeInput = activeState.resumeInput;
+          const prevWasResumed = activeState.wasResumed;
+          const prevCompletedTurns = activeState.completedTurns;
+          const prevNativeSessionId = activeState.nativeSessionId;
+          const prevCwd = activeState.cwdRoot;
+          const prevModelTarget = activeState.record.modelTarget;
+          const prevPermission = activeState.permission;
+          const prevPermissionPolicy = activeState.permissionPolicy;
+          const prevParentSessionId = activeState.record.parentSessionId;
+          const prevRole = activeState.record.role;
+          const prevNativeUnrestricted = activeState.nativeUnrestricted;
+
+          activeState.activeTurn = undefined;
+          activeState.suppressClosedHook = true;
+          await this.terminateSession(input.sessionId);
+
+          let rebuiltRecord: SessionRecord | undefined;
+          try {
+            if ((prevWasResumed || prevCompletedTurns > 0) && prevNativeSessionId) {
+              const resumeReq: ResumeSessionInput = prevResumeInput ?? {
+                sessionId: input.sessionId,
+                nativeSessionId: prevNativeSessionId,
+                cwd: prevCwd,
+                modelTarget: prevModelTarget,
+                permission: prevPermission,
+                permissionPolicy: prevPermissionPolicy,
+                ...(prevParentSessionId ? { parentSessionId: prevParentSessionId } : {}),
+                ...(prevRole ? { role: prevRole } : {}),
+                ...(prevNativeUnrestricted ? { nativeUnrestricted: true } : {}),
+              };
+              try {
+                rebuiltRecord = await this.resumeSessionImpl(resumeReq);
+              } catch (resumeErr) {
+                if (prevCompletedTurns === 0 && prevSpawnInput) {
+                  rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput);
+                } else {
+                  throw resumeErr;
+                }
+              }
+            } else if (prevSpawnInput) {
+              rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput);
+            }
+          } catch {
+            // Re-try on next backoff step if remaining; otherwise surface the original banner error.
+            if (rebuildAttempt + 1 < this.coldStartRetryDelaysMs.length) {
+              continue;
+            }
+            break;
+          }
+
+          if (!rebuiltRecord) break;
+          const rebuiltState = this.sessions.get(input.sessionId);
+          if (!rebuiltState || rebuiltState.closed) break;
+
+          rebuiltState.completedTurns = prevCompletedTurns;
+          rebuiltState.spawnInput = rebuiltState.spawnInput ?? prevSpawnInput;
+          rebuiltState.resumeInput = rebuiltState.resumeInput ?? prevResumeInput;
+          rebuiltState.record = { ...rebuiltState.record, status: "running", updatedAt: Date.now() };
+          rebuiltState.activeTurn = turnState;
+          activeState = rebuiltState;
+
+          if (input.signal?.aborted) break;
+          resetTurnBuffer();
+          blocks = buildPromptBlocks(activeState);
+          activeState.firstTurnSent = true;
+          res = await dispatchPrompt();
+          rawText = turnState.text || (typeof res.text === "string" ? res.text : "");
+          toolCallCount = turnState.toolCallCount;
+          bannerErr =
+            res.stopReason !== "cancelled" && !input.signal?.aborted
+              ? detectBannerOutcome(rawText, toolCallCount)
+              : undefined;
+        }
+      }
+
+      const lastReasoning = turnState.lastReasoning.trim() || undefined;
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : undefined;
       const usageMeta = res.usage ?? res._meta?.usage;
-      const usageOutcome = finalizeAcpTurnUsage(state.activeTurn, usageMeta, !bannerErr);
+      const usageOutcome = finalizeAcpTurnUsage(turnState, usageMeta, !bannerErr);
 
       if (res.stopReason === "cancelled" || input.signal?.aborted) {
         const errInfo = classifyRuntimeError("ACP turn cancelled", true);
-        state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+        activeState.record = { ...activeState.record, status: "cancelled", updatedAt: Date.now() };
         return {
           status: "cancelled",
           text: rawText,
@@ -2173,7 +2441,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       }
 
       if (bannerErr) {
-        state.record = { ...state.record, status: "failed", updatedAt: Date.now() };
+        activeState.record = { ...activeState.record, status: "failed", updatedAt: Date.now() };
         return {
           status: "failed",
           text: "",
@@ -2188,7 +2456,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       }
 
       const structuredResult = input.outputSchema ? extractStructuredJson(rawText) : undefined;
-      state.record = { ...state.record, status: "completed", updatedAt: Date.now() };
+      activeState.completedTurns += 1;
+      activeState.record = { ...activeState.record, status: "completed", updatedAt: Date.now() };
       return {
         status: "completed",
         text: rawText,
@@ -2201,17 +2470,17 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     } catch (err) {
       const cancelled = Boolean(input.signal?.aborted);
       const errInfo = classifyRuntimeError(err, cancelled);
-      const partialUsage = finalizeAcpTurnUsage(state.activeTurn, undefined, false);
-      const lastReasoning = state.activeTurn?.lastReasoning.trim() || undefined;
-      const toolCallCount = state.activeTurn?.toolCallCount ?? 0;
-      state.record = {
-        ...state.record,
+      const partialUsage = finalizeAcpTurnUsage(turnState, undefined, false);
+      const lastReasoning = turnState.lastReasoning.trim() || undefined;
+      const toolCallCount = turnState.toolCallCount;
+      activeState.record = {
+        ...activeState.record,
         status: cancelled ? "cancelled" : "failed",
         updatedAt: Date.now(),
       };
       return {
         status: cancelled ? "cancelled" : "failed",
-        text: state.activeTurn?.text ?? "",
+        text: turnState.text,
         ...(lastReasoning ? { lastReasoning } : {}),
         ...(toolCallCount > 0 ? { toolCallCount } : {}),
         error: errInfo.message,
@@ -2222,7 +2491,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     } finally {
       unsubscribeGatewayTelemetry();
       input.signal?.removeEventListener("abort", onAbort);
-      state.activeTurn = undefined;
+      activeState.activeTurn = undefined;
     }
   }
 
@@ -2258,7 +2527,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       }
       state.mcpCleanup = undefined;
     }
-    if (this.onSessionClosed) {
+    if (this.onSessionClosed && !state.suppressClosedHook) {
       try {
         this.onSessionClosed(state.record.sessionId);
       } catch {

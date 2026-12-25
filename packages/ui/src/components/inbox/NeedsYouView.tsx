@@ -1,12 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, Bell, Check, GripVertical, Inbox, ShieldAlert, X } from "lucide-react";
-import type {
-  InteractionDecision,
-  InteractionOption,
-  InteractionRequest,
-  RuntimeModelCatalogEntry,
+import {
+  AlertCircle,
+  Bell,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  ExternalLink,
+  GripVertical,
+  Inbox,
+  ShieldAlert,
+  Terminal,
+  Workflow,
+  X,
+} from "lucide-react";
+import {
+  isInteractionActionableForHuman,
+  isTerminalInteractionStatus,
+  type InteractionDecision,
+  type InteractionOption,
+  type InteractionRequest,
+  type RuntimeModelCatalogEntry,
 } from "@plexus/protocol";
-import { getMessages, type Locale } from "../../i18n/messages.js";
+import { getMessages, type Locale, type PlexusMessages } from "../../i18n/messages.js";
 import type { PendingConfirmWorkflow } from "../../store/plexus-store.js";
 import { CollapsiblePanel } from "../layout/CollapsiblePanel.js";
 import { ResizableViewport } from "../layout/ResizableViewport.js";
@@ -18,6 +34,7 @@ import { WorkflowApprovalCard } from "../workflow/WorkflowConfirmModal.js";
 export interface NeedsYouViewProps {
   interactions: InteractionRequest[];
   pendingApprovals?: PendingConfirmWorkflow[];
+  workflowNamesById?: Record<string, string>;
   runtimeCatalog?: RuntimeModelCatalogEntry[];
   availableModels?: string[];
   catalogLoading?: boolean;
@@ -26,6 +43,8 @@ export interface NeedsYouViewProps {
   locale?: Locale;
   onRespond?: (interactionId: string, decision: InteractionDecision) => void;
   onNudgeHole?: (runId: string, holeSiteId: string) => Promise<void> | void;
+  onOpenWorkflowRun?: (runId: string) => void;
+  onOpenSession?: (sessionId: string) => void;
   onApproveWorkflow?: (
     approval: PendingConfirmWorkflow,
     opts: { subagentModel?: string; maxConcurrency: number },
@@ -38,12 +57,14 @@ type CombinedPendingEntry =
       kind: "approval";
       key: string;
       createdAt: number;
+      actionable: true;
       approval: PendingConfirmWorkflow;
     }
   | {
       kind: "interaction";
       key: string;
       createdAt: number;
+      actionable: boolean;
       interaction: InteractionRequest;
     };
 
@@ -57,6 +78,148 @@ function approvalItemKey(approval: PendingConfirmWorkflow, index: number): strin
   return `approval:${approval.approvalId ?? `${approval.scriptHash}:${approval.cwd}:${index}`}`;
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function formatFullDateTime(ts: number | undefined): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function formatClockTime(ts: number | undefined, nowMs: number): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts);
+  const now = new Date(nowMs);
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function formatRelativeAge(
+  ts: number | undefined,
+  nowMs: number,
+  msg: PlexusMessages["inbox"],
+): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return msg.justNow;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return msg.minutesAgo.replace("{n}", String(diffMin));
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return msg.hoursAgo.replace("{n}", String(diffHr));
+  const diffDay = Math.floor(diffHr / 24);
+  return msg.daysAgo.replace("{n}", String(diffDay));
+}
+
+function formatDurationShort(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 1) return "<1s";
+  if (totalSec < 60) return `${totalSec}s`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min < 60) return sec > 0 ? `${min}m ${sec}s` : `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
+}
+
+function resolveRunId(item: InteractionRequest): string | undefined {
+  if (item.runId?.trim()) return item.runId.trim();
+  if (item.scope.startsWith("run:")) {
+    const sliced = item.scope.slice("run:".length).trim();
+    return sliced || undefined;
+  }
+  return undefined;
+}
+
+function resolveWorkflowName(
+  item: InteractionRequest,
+  workflowNamesById?: Record<string, string>,
+): string | undefined {
+  const explicit = item.summaryLabel?.trim();
+  if (explicit) return explicit;
+  const runId = resolveRunId(item);
+  if (!runId) return undefined;
+  return workflowNamesById?.[runId]?.trim() || undefined;
+}
+
+function isOpenableSessionId(item: InteractionRequest): boolean {
+  const sid = item.sessionId?.trim();
+  if (!sid) return false;
+  const runId = resolveRunId(item);
+  if (runId && sid === runId) return false;
+  // Exclude internal workflow actor site coordinates (e.g. `actor#21@5` / `hole#abc/actor#3@1`).
+  if (/(?:^|\/)actor#\d+@\d+$/.test(sid)) return false;
+  return true;
+}
+
+function resolveResponderLabel(
+  item: InteractionRequest,
+  msg: PlexusMessages["inbox"],
+): string | undefined {
+  const raw = item.responderId?.trim();
+  if (!raw) {
+    return item.status === "cancelled" || item.status === "expired"
+      ? msg.responderSystem
+      : undefined;
+  }
+  const lower = raw.toLowerCase();
+  if (lower === "human" || lower === "user" || lower === "ui") return msg.responderYou;
+  if (lower === "system" || lower === "daemon") return msg.responderSystem;
+  if (
+    lower === "agent" ||
+    lower.startsWith("agent:") ||
+    lower.startsWith("mcp:") ||
+    lower.startsWith("host:") ||
+    (item.parentSessionId && raw === item.parentSessionId)
+  ) {
+    return msg.responderAgent;
+  }
+  return raw;
+}
+
+function resolveDecisionSummary(
+  item: InteractionRequest,
+  msg: PlexusMessages["inbox"],
+): string {
+  const d = item.decision;
+  if (!d) return msg.statusLabels[item.status];
+  const matchedLabel =
+    d.label?.trim() ||
+    item.options?.find(
+      (opt) =>
+        (d.optionId && opt.optionId === d.optionId) || (d.value && opt.value === d.value),
+    )?.label;
+  if (d.outcome === "selected") {
+    const primary = matchedLabel || d.value?.trim();
+    const note = d.reason?.trim() || (d.text?.trim() && d.text.trim() !== d.value?.trim() ? d.text.trim() : undefined);
+    const joined = [primary, note].filter(Boolean).join(" — ");
+    return joined || msg.statusLabels[item.status];
+  }
+  if (d.outcome === "answered") {
+    return d.text?.trim() || d.reason?.trim() || matchedLabel || d.value?.trim() || msg.statusLabels.answered;
+  }
+  return d.reason?.trim() || d.text?.trim() || msg.statusLabels.cancelled;
+}
+
+function buildPromptPreview(prompt: string, maxLen = 150): string {
+  const cleaned = prompt
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#>*_`~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
 /**
  * Unified 5-in-1 human triage queue (`workflow_approval`, `acp_permission`, `workflow_ask`,
  * `broker_escalation`, `teamwork_gate`) allowing non-blocking shelved approvals and keyboard triage.
@@ -64,6 +227,7 @@ function approvalItemKey(approval: PendingConfirmWorkflow, index: number): strin
 export function NeedsYouView({
   interactions,
   pendingApprovals = [],
+  workflowNamesById,
   runtimeCatalog,
   availableModels = [],
   catalogLoading = false,
@@ -72,6 +236,8 @@ export function NeedsYouView({
   locale = "zh-CN",
   onRespond,
   onNudgeHole,
+  onOpenWorkflowRun,
+  onOpenSession,
   onApproveWorkflow,
   onRejectWorkflow,
 }: NeedsYouViewProps) {
@@ -79,34 +245,61 @@ export function NeedsYouView({
   const msg = allMsg.inbox;
   const wfMsg = allMsg.workflow;
   const [nudgedById, setNudgedById] = useState<Record<string, boolean>>({});
+  const [expandedResolvedById, setExpandedResolvedById] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const { combinedPending, resolvedItems } = useMemo(() => {
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const { combinedPending, actionableCount, resolvedItems } = useMemo(() => {
     const approvalEntries: CombinedPendingEntry[] = [...pendingApprovals]
       .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
       .map((approval, idx) => ({
         kind: "approval",
         key: approvalItemKey(approval, idx),
         createdAt: approval.createdAt ?? 0,
+        actionable: true,
         approval,
       }));
 
-    const interactionEntries: CombinedPendingEntry[] = [];
+    const actionableInteractions: CombinedPendingEntry[] = [];
+    const backgroundInteractions: CombinedPendingEntry[] = [];
     const resolved: InteractionRequest[] = [];
     for (const item of interactions) {
-      if (item.status === "pending" || item.status === "escalated") {
-        interactionEntries.push({
+      if (!isTerminalInteractionStatus(item.status)) {
+        const actionable = isInteractionActionableForHuman(item);
+        const entry: CombinedPendingEntry = {
           kind: "interaction",
           key: `interaction:${item.interactionId}`,
           createdAt: item.createdAt ?? 0,
+          actionable,
           interaction: item,
-        });
+        };
+        if (actionable) {
+          actionableInteractions.push(entry);
+        } else {
+          backgroundInteractions.push(entry);
+        }
       } else {
         resolved.push(item);
       }
     }
 
+    resolved.sort(
+      (a, b) =>
+        (b.resolvedAt ?? b.updatedAt ?? b.createdAt) -
+        (a.resolvedAt ?? a.updatedAt ?? a.createdAt),
+    );
+
     return {
-      combinedPending: [...approvalEntries, ...interactionEntries],
+      combinedPending: [
+        ...approvalEntries,
+        ...actionableInteractions,
+        ...backgroundInteractions,
+      ],
+      actionableCount: approvalEntries.length + actionableInteractions.length,
       resolvedItems: resolved,
     };
   }, [interactions, pendingApprovals]);
@@ -245,7 +438,7 @@ export function NeedsYouView({
       <WorkbenchViewHeader
         icon={<Inbox size={15} />}
         title={msg.title}
-        badge={orderedPending.length}
+        badge={actionableCount}
         actions={
           <span
             className="plexus-row-gap plexus-mono-muted"
@@ -278,10 +471,64 @@ export function NeedsYouView({
             className="plexus-inbox-queue-frame"
           >
             <div className="plexus-inbox-list" role="listbox" aria-label={msg.queueLabel}>
-            {orderedPending.map((entry) => {
-              const isActive = activeEntry?.key === entry.key;
-              if (entry.kind === "approval") {
-                const a = entry.approval;
+              {orderedPending.map((entry) => {
+                const isActive = activeEntry?.key === entry.key;
+                if (entry.kind === "approval") {
+                  const a = entry.approval;
+                  const sentClock = formatClockTime(a.createdAt, nowMs);
+                  const sentAge = formatRelativeAge(a.createdAt, nowMs, msg);
+                  return (
+                    <button
+                      key={entry.key}
+                      type="button"
+                      role="option"
+                      aria-selected={isActive}
+                      className="plexus-inbox-row plexus-sortable-item"
+                      data-active={isActive ? "true" : "false"}
+                      {...queueSortable.getItemProps(entry.key)}
+                      onClick={() => {
+                        setSelectedKey(entry.key);
+                        setValidationError(undefined);
+                      }}
+                    >
+                      <div className="plexus-row-between" style={{ width: "100%", gap: 6 }}>
+                        <span className="plexus-row-nowrap" style={{ gap: 4 }}>
+                          <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                          <span className="plexus-badge" style={{ color: "var(--plexus-accent)" }}>
+                            {msg.kindLabels.workflow_approval}
+                          </span>
+                        </span>
+                        {sentClock ? (
+                          <span
+                            className="plexus-inbox-row-time"
+                            data-testid="inbox-row-time"
+                            title={formatFullDateTime(a.createdAt)}
+                          >
+                            {sentClock}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="plexus-inbox-row-title">
+                        {a.name ?? wfMsg.defaultTitle}
+                      </div>
+                      <div className="plexus-inbox-row-meta">
+                        <span className="plexus-row-title-ellipsis">
+                          {a.phaseNames.length} {wfMsg.stagesUnit}
+                        </span>
+                        {sentAge ? <span className="plexus-inbox-row-age">{sentAge}</span> : null}
+                      </div>
+                    </button>
+                  );
+                }
+
+                const item = entry.interaction;
+                const wfName = resolveWorkflowName(item, workflowNamesById);
+                const sourceMeta = [wfName, item.actorName].filter(Boolean).join(" · ") || item.sessionId.slice(0, 12);
+                const sentClock = formatClockTime(item.createdAt, nowMs);
+                const sentAge = formatRelativeAge(item.createdAt, nowMs, msg);
+                const isHoleAwaiting =
+                  item.sourceKind === "workflow_hole" && item.briefState === "awaiting_agent";
+                const isAgentHandling = !entry.actionable && !isHoleAwaiting;
                 return (
                   <button
                     key={entry.key}
@@ -290,6 +537,7 @@ export function NeedsYouView({
                     aria-selected={isActive}
                     className="plexus-inbox-row plexus-sortable-item"
                     data-active={isActive ? "true" : "false"}
+                    data-actionable={entry.actionable ? "true" : "false"}
                     {...queueSortable.getItemProps(entry.key)}
                     onClick={() => {
                       setSelectedKey(entry.key);
@@ -299,62 +547,56 @@ export function NeedsYouView({
                     <div className="plexus-row-between" style={{ width: "100%", gap: 6 }}>
                       <span className="plexus-row-nowrap" style={{ gap: 4 }}>
                         <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
-                        <span className="plexus-badge" style={{ color: "var(--plexus-accent)" }}>
-                          {msg.kindLabels.workflow_approval}
+                        <span className="plexus-badge">{msg.kindLabels[item.sourceKind]}</span>
+                        {isHoleAwaiting ? (
+                          <span className="plexus-mono-muted" style={{ fontSize: 10.5 }}>
+                            {msg.awaitingAgentBriefBadge}
+                          </span>
+                        ) : isAgentHandling ? (
+                          <span className="plexus-mono-muted" style={{ fontSize: 10.5 }}>
+                            {msg.agentHandlingBadge}
+                          </span>
+                        ) : null}
+                      </span>
+                      {sentClock ? (
+                        <span
+                          className="plexus-inbox-row-time"
+                          data-testid="inbox-row-time"
+                          title={formatFullDateTime(item.createdAt)}
+                        >
+                          {sentClock}
                         </span>
-                      </span>
-                      <span className="plexus-mono-muted" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
-                        {a.phaseNames.length} {wfMsg.stagesUnit}
-                      </span>
+                      ) : null}
                     </div>
-                    <div className="plexus-inbox-row-title">
-                      {a.name ?? wfMsg.defaultTitle}
+                    <div className="plexus-inbox-row-title">{item.title}</div>
+                    <div className="plexus-inbox-row-meta">
+                      <span className="plexus-row-title-ellipsis">{sourceMeta}</span>
+                      {sentAge ? <span className="plexus-inbox-row-age">{sentAge}</span> : null}
                     </div>
                   </button>
                 );
-              }
-
-              const item = entry.interaction;
-              return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  role="option"
-                  aria-selected={isActive}
-                  className="plexus-inbox-row plexus-sortable-item"
-                  data-active={isActive ? "true" : "false"}
-                  {...queueSortable.getItemProps(entry.key)}
-                  onClick={() => {
-                    setSelectedKey(entry.key);
-                    setValidationError(undefined);
-                  }}
-                >
-                  <div className="plexus-row-between" style={{ width: "100%", gap: 6 }}>
-                    <span className="plexus-row-nowrap" style={{ gap: 4 }}>
-                      <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
-                      <span className="plexus-badge">{msg.kindLabels[item.sourceKind]}</span>
-                      {item.sourceKind === "workflow_hole" && item.briefState === "awaiting_agent" ? (
-                        <span className="plexus-mono-muted" style={{ fontSize: 10.5 }}>
-                          {msg.awaitingAgentBriefBadge}
-                        </span>
-                      ) : null}
-                    </span>
-                    <span
-                      className="plexus-mono-muted plexus-row-title-ellipsis"
-                      style={{ textAlign: "right" }}
-                    >
-                      {item.summaryLabel ?? item.actorName ?? item.sessionId.slice(0, 12)}
-                    </span>
-                  </div>
-                  <div className="plexus-inbox-row-title">{item.title}</div>
-                </button>
-              );
-            })}
+              })}
             </div>
           </ResizableViewport>
 
           {activeEntry?.kind === "approval" ? (
             <section className="plexus-panel plexus-inbox-detail">
+              {activeEntry.approval.createdAt ? (
+                <div
+                  className="plexus-inbox-detail-meta"
+                  data-testid="inbox-detail-time"
+                  title={formatFullDateTime(activeEntry.approval.createdAt)}
+                >
+                  <span className="plexus-inbox-meta-chip">
+                    <Clock size={11} aria-hidden="true" />
+                    <span>
+                      {msg.sentAtLabel} {formatClockTime(activeEntry.approval.createdAt, nowMs)}
+                      {" · "}
+                      {formatRelativeAge(activeEntry.approval.createdAt, nowMs, msg)}
+                    </span>
+                  </span>
+                </div>
+              ) : null}
               <WorkflowApprovalCard
                 key={activeEntry.key}
                 name={activeEntry.approval.name}
@@ -382,32 +624,80 @@ export function NeedsYouView({
               const activeItem = activeEntry.interaction;
               const isHoleBrief = activeItem.sourceKind === "workflow_hole";
               const isAwaitingBrief = isHoleBrief && activeItem.briefState === "awaiting_agent";
+              const isAgentHandling = !activeEntry.actionable && !isAwaitingBrief;
               const statusBadgeText = isHoleBrief
                 ? activeItem.briefState === "ready"
                   ? msg.briefReadyBadge
                   : msg.awaitingAgentBriefBadge
-                : msg.statusLabels[activeItem.status];
+                : isAgentHandling
+                  ? msg.agentHandlingBadge
+                  : msg.statusLabels[activeItem.status];
+              const wfRunId = resolveRunId(activeItem);
+              const wfName = resolveWorkflowName(activeItem, workflowNamesById);
+              const canOpenSession = Boolean(onOpenSession && isOpenableSessionId(activeItem));
+              const canOpenWorkflow = Boolean(onOpenWorkflowRun && wfRunId);
+              const sentClock = formatClockTime(activeItem.createdAt, nowMs);
+              const sentAge = formatRelativeAge(activeItem.createdAt, nowMs, msg);
               const metaParts = [
                 msg.kindLabels[activeItem.sourceKind],
-                ...(activeItem.summaryLabel ? [activeItem.summaryLabel] : []),
+                ...(wfName ? [wfName] : []),
                 ...(activeItem.actorName
                   ? [activeItem.actorName]
-                  : !activeItem.summaryLabel
+                  : !wfName
                     ? [activeItem.sessionId]
                     : []),
               ];
               return (
                 <section className="plexus-panel plexus-inbox-detail">
                   <div className="plexus-row-between" style={{ gap: 8 }}>
-                    <div className="plexus-row-gap" style={{ gap: 8 }}>
-                      <ShieldAlert size={14} style={{ color: "var(--plexus-warning)" }} />
-                      <strong>{activeItem.title}</strong>
+                    <div className="plexus-row-gap" style={{ gap: 8, minWidth: 0 }}>
+                      <ShieldAlert size={14} style={{ color: "var(--plexus-warning)", flexShrink: 0 }} />
+                      <strong className="plexus-row-title-ellipsis">{activeItem.title}</strong>
                     </div>
-                    <span className="plexus-badge">{statusBadgeText}</span>
+                    <span className="plexus-badge" style={{ flexShrink: 0 }}>{statusBadgeText}</span>
                   </div>
 
-                  <div className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
-                    {metaParts.join(" · ")}
+                  <div className="plexus-inbox-detail-meta">
+                    <div className="plexus-inbox-meta-left">
+                      <span className="plexus-mono-muted">{metaParts.join(" · ")}</span>
+                      {sentClock ? (
+                        <span
+                          className="plexus-inbox-meta-chip"
+                          data-testid="inbox-detail-time"
+                          title={formatFullDateTime(activeItem.createdAt)}
+                        >
+                          <Clock size={11} aria-hidden="true" />
+                          <span>
+                            {msg.sentAtLabel} {sentClock}
+                            {sentAge ? ` · ${sentAge}` : ""}
+                          </span>
+                        </span>
+                      ) : null}
+                    </div>
+                    {canOpenWorkflow || canOpenSession ? (
+                      <div className="plexus-row-gap" style={{ gap: 6, flexShrink: 0 }}>
+                        {canOpenWorkflow && wfRunId ? (
+                          <button
+                            type="button"
+                            className="plexus-btn plexus-inbox-jump-btn"
+                            onClick={() => onOpenWorkflowRun?.(wfRunId)}
+                          >
+                            <Workflow size={11} />
+                            <span>{msg.openWorkflowBtn}</span>
+                          </button>
+                        ) : null}
+                        {canOpenSession ? (
+                          <button
+                            type="button"
+                            className="plexus-btn plexus-inbox-jump-btn"
+                            onClick={() => onOpenSession?.(activeItem.sessionId)}
+                          >
+                            <Terminal size={11} />
+                            <span>{msg.openSessionBtn}</span>
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
 
                   <ResizableViewport
@@ -449,6 +739,10 @@ export function NeedsYouView({
                           ) : null}
                         </div>
                       ) : null}
+                    </div>
+                  ) : isAgentHandling ? (
+                    <div className="plexus-mono-muted" style={{ fontSize: 12 }}>
+                      {msg.agentHandlingHint}
                     </div>
                   ) : null}
 
@@ -581,18 +875,156 @@ export function NeedsYouView({
           badge={resolvedItems.length}
           defaultOpen={false}
         >
-          <div className="plexus-confirm-section" style={{ gap: 6 }}>
-            {resolvedItems.slice(0, 12).map((item) => (
-              <div key={item.interactionId} className="plexus-row-between">
-                <span className="plexus-row-gap" style={{ gap: 8 }}>
-                  <span className="plexus-badge">{msg.statusLabels[item.status]}</span>
-                  <span>{item.title}</span>
-                </span>
-                <span className="plexus-mono-muted">
-                  {item.decision?.text ?? item.decision?.value ?? item.decision?.outcome ?? ""}
-                </span>
-              </div>
-            ))}
+          <div className="plexus-inbox-history-list">
+            {resolvedItems.slice(0, 50).map((item) => {
+              const expanded = Boolean(expandedResolvedById[item.interactionId]);
+              const wfRunId = resolveRunId(item);
+              const wfName = resolveWorkflowName(item, workflowNamesById);
+              const responder = resolveResponderLabel(item, msg);
+              const decisionSummary = resolveDecisionSummary(item, msg);
+              const promptPreview = buildPromptPreview(item.prompt);
+              const sentTs = item.createdAt;
+              const doneTs = item.resolvedAt ?? item.updatedAt;
+              const sentClock = formatClockTime(sentTs, nowMs);
+              const doneClock = doneTs && doneTs !== sentTs ? formatClockTime(doneTs, nowMs) : "";
+              const duration =
+                sentTs && doneTs && doneTs >= sentTs ? formatDurationShort(doneTs - sentTs) : "";
+              const timeSummary = [
+                sentClock && doneClock
+                  ? `${sentClock} → ${doneClock}`
+                  : sentClock || doneClock,
+                duration,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              const timeTooltip = [
+                sentTs ? `${msg.sentAtLabel}: ${formatFullDateTime(sentTs)}` : "",
+                doneTs ? `${msg.resolvedAtLabel}: ${formatFullDateTime(doneTs)}` : "",
+              ]
+                .filter(Boolean)
+                .join(" / ");
+              const metaChunks = [
+                ...(wfName ? [`${msg.sourceWorkflowLabel}: ${wfName}`] : []),
+                ...(item.actorName ? [`${msg.sourceActorLabel}: ${item.actorName}`] : []),
+                ...(responder ? [`${msg.responderLabel}: ${responder}`] : []),
+              ];
+              const canOpenWorkflow = Boolean(onOpenWorkflowRun && wfRunId);
+              const canOpenSession = Boolean(onOpenSession && isOpenableSessionId(item));
+
+              return (
+                <div
+                  key={item.interactionId}
+                  className="plexus-inbox-history-card"
+                  data-expanded={expanded ? "true" : "false"}
+                  data-status={item.status}
+                  data-testid={`inbox-history-item-${item.interactionId}`}
+                >
+                  <button
+                    type="button"
+                    className="plexus-inbox-history-toggle"
+                    aria-expanded={expanded}
+                    onClick={() =>
+                      setExpandedResolvedById((prev) => ({
+                        ...prev,
+                        [item.interactionId]: !prev[item.interactionId],
+                      }))
+                    }
+                  >
+                    <div className="plexus-inbox-history-head">
+                      <span className="plexus-inbox-history-title-wrap">
+                        {expanded ? (
+                          <ChevronDown size={12} className="plexus-inbox-history-chevron" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight size={12} className="plexus-inbox-history-chevron" aria-hidden="true" />
+                        )}
+                        <span
+                          className={`plexus-badge plexus-inbox-status-badge plexus-inbox-status-${item.status}`}
+                        >
+                          {msg.statusLabels[item.status]}
+                        </span>
+                        <span className="plexus-badge">{msg.kindLabels[item.sourceKind]}</span>
+                        <span className="plexus-inbox-history-title">{item.title}</span>
+                      </span>
+                      {timeSummary ? (
+                        <span
+                          className="plexus-inbox-history-time"
+                          data-testid="inbox-history-time"
+                          title={timeTooltip}
+                        >
+                          <Clock size={10} aria-hidden="true" />
+                          <span>{timeSummary}</span>
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {metaChunks.length > 0 ? (
+                      <div className="plexus-inbox-history-meta">{metaChunks.join(" · ")}</div>
+                    ) : null}
+
+                    {promptPreview ? (
+                      <div className="plexus-inbox-history-line">
+                        <span className="plexus-inbox-history-k">{msg.promptLabel}</span>
+                        <span className="plexus-inbox-history-v">{promptPreview}</span>
+                      </div>
+                    ) : null}
+
+                    <div className="plexus-inbox-history-line">
+                      <span className="plexus-inbox-history-k">{msg.decisionLabel}</span>
+                      <span className="plexus-inbox-history-answer">{decisionSummary}</span>
+                    </div>
+                  </button>
+
+                  {expanded ? (
+                    <div className="plexus-inbox-history-body">
+                      <div className="plexus-inbox-history-prompt">
+                        <MarkdownBlocks
+                          markdown={item.prompt}
+                          copyLabel={wfMsg.script.copyBtn}
+                          copiedLabel={wfMsg.script.copiedBtn}
+                        />
+                      </div>
+
+                      {item.context ? (
+                        <pre className="plexus-code-block" style={{ margin: 0, maxHeight: 180, overflow: "auto" }}>
+                          {item.context}
+                        </pre>
+                      ) : null}
+
+                      <div className="plexus-row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                        <span className="plexus-mono-muted" style={{ fontSize: 11 }}>
+                          {timeTooltip}
+                          {wfRunId ? ` · ${wfRunId}` : ""}
+                        </span>
+                        {canOpenWorkflow || canOpenSession ? (
+                          <div className="plexus-row-gap" style={{ gap: 6 }}>
+                            {canOpenWorkflow && wfRunId ? (
+                              <button
+                                type="button"
+                                className="plexus-btn plexus-inbox-jump-btn"
+                                onClick={() => onOpenWorkflowRun?.(wfRunId)}
+                              >
+                                <ExternalLink size={11} />
+                                <span>{msg.openWorkflowBtn}</span>
+                              </button>
+                            ) : null}
+                            {canOpenSession ? (
+                              <button
+                                type="button"
+                                className="plexus-btn plexus-inbox-jump-btn"
+                                onClick={() => onOpenSession?.(item.sessionId)}
+                              >
+                                <Terminal size={11} />
+                                <span>{msg.openSessionBtn}</span>
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         </CollapsiblePanel>
       ) : null}
