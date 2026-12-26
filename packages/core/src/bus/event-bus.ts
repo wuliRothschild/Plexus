@@ -1,5 +1,11 @@
 import type { SQLInputValue } from "node:sqlite";
-import type { BusEventEnvelope } from "@plexus/protocol";
+import {
+  DEFAULT_DB_BUS_EVENT_MAX_AGE_DAYS,
+  DEFAULT_DB_BUS_EVENT_MAX_ROWS,
+  DEFAULT_DB_MAX_BUS_PAYLOAD_BYTES,
+  type BusEventEnvelope,
+  type DatabaseRetentionSettings,
+} from "@plexus/protocol";
 import type { PlexusDatabase } from "../storage/database.js";
 
 export interface PublishBusEventInput {
@@ -38,6 +44,39 @@ function parseScopeType(scope: string): { scopeType: string; scopeId: string } {
   return { scopeType: scope.slice(0, idx), scopeId: scope };
 }
 
+function capPersistedBusPayloadJson(payload: Record<string, unknown>, maxBytes: number): string {
+  const raw = JSON.stringify(payload);
+  if (maxBytes <= 0 || Buffer.byteLength(raw, "utf8") <= maxBytes) return raw;
+  const maxFieldChars = Math.max(256, Math.floor(maxBytes / 4));
+  const shrink = (value: unknown, depth: number): unknown => {
+    if (typeof value === "string") {
+      if (value.length <= maxFieldChars) return value;
+      return `${value.slice(0, maxFieldChars)}... [truncated ${value.length - maxFieldChars} chars]`;
+    }
+    if (depth >= 4 || value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+      return value.slice(0, 32).map((item) => shrink(item, depth + 1));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = shrink(v, depth + 1);
+    }
+    return out;
+  };
+  const shrunk = JSON.stringify({
+    ...(shrink(payload, 0) as Record<string, unknown>),
+    _payloadTruncated: true,
+    _originalBytes: Buffer.byteLength(raw, "utf8"),
+  });
+  if (Buffer.byteLength(shrunk, "utf8") <= maxBytes) return shrunk;
+  const previewLen = Math.max(128, Math.floor(maxBytes / 2));
+  return JSON.stringify({
+    _payloadTruncated: true,
+    _originalBytes: Buffer.byteLength(raw, "utf8"),
+    preview: raw.slice(0, previewLen),
+  });
+}
+
 /**
  * Durable SQLite-backed monotonic event bus with cursor `afterSeq` replay
  * and synchronous live fan-out for HTTP SSE, WebSocket, and daemon subscribers.
@@ -45,12 +84,17 @@ function parseScopeType(scope: string): { scopeType: string; scopeId: string } {
 export class EventBus {
   private readonly subscribers = new Set<Subscriber>();
 
-  constructor(private readonly db: PlexusDatabase) {}
+  constructor(
+    private readonly db: PlexusDatabase,
+    private readonly getRetention?: () => DatabaseRetentionSettings | undefined,
+  ) {}
 
   publish(input: PublishBusEventInput): BusEventEnvelope {
     const { scopeType } = parseScopeType(input.scope);
     const createdAt = Date.now();
-    const payloadJson = JSON.stringify(input.payload);
+    const maxPayloadBytes =
+      this.getRetention?.()?.maxBusPayloadBytes ?? DEFAULT_DB_MAX_BUS_PAYLOAD_BYTES;
+    const payloadJson = capPersistedBusPayloadJson(input.payload, maxPayloadBytes);
     const targetIdsJson = input.targetIds ? JSON.stringify(input.targetIds) : null;
 
     const envelope = this.db.transaction<BusEventEnvelope>(() => {
@@ -136,6 +180,45 @@ export class EventBus {
       payload: JSON.parse(row.payload_json) as Record<string, unknown>,
       createdAt: Number(row.created_at),
     }));
+  }
+
+  /**
+   * Prunes expired or excess rows from `plexus_bus_events` according to retention policy.
+   */
+  pruneExpired(opts?: { maxRows?: number; maxAgeDays?: number; now?: number }): number {
+    const cfg = this.getRetention?.();
+    const maxRows = opts?.maxRows ?? cfg?.busEventMaxRows ?? DEFAULT_DB_BUS_EVENT_MAX_ROWS;
+    const maxAgeDays =
+      opts?.maxAgeDays ?? cfg?.busEventMaxAgeDays ?? DEFAULT_DB_BUS_EVENT_MAX_AGE_DAYS;
+    const now = opts?.now ?? Date.now();
+    let deleted = 0;
+
+    this.db.transaction(() => {
+      if (maxAgeDays > 0) {
+        const cutoff = now - maxAgeDays * 86_400_000;
+        const res = this.db.run(`DELETE FROM plexus_bus_events WHERE created_at < ?`, cutoff);
+        deleted += Number(res.changes ?? 0);
+      }
+      if (maxRows > 0) {
+        const countRow = this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM plexus_bus_events`)
+          .get() as { cnt?: number } | undefined;
+        const total = Number(countRow?.cnt ?? 0);
+        if (total > maxRows) {
+          const excess = total - maxRows;
+          const res = this.db.run(
+            `DELETE FROM plexus_bus_events
+             WHERE sequence IN (
+               SELECT sequence FROM plexus_bus_events ORDER BY sequence ASC LIMIT ?
+             )`,
+            excess,
+          );
+          deleted += Number(res.changes ?? 0);
+        }
+      }
+    });
+
+    return deleted;
   }
 
   /**

@@ -19,10 +19,140 @@ export const RuntimeErrorSchema = z
     retryable: z.boolean(),
     retryAfterMs: z.number().int().positive().optional(),
     code: z.string().max(128).optional(),
+    errorType: z.string().max(128).optional(),
+    cleanMessage: z.string().max(4_096).optional(),
     cause: z.string().max(2_048).optional(),
   })
   .strict();
 export type RuntimeError = z.infer<typeof RuntimeErrorSchema>;
+
+export interface StructuredUpstreamError {
+  readonly httpStatus?: number;
+  readonly errorCode?: string;
+  readonly errorType?: string;
+  readonly cleanMessage: string;
+  readonly isHardQuota: boolean;
+}
+
+const HARD_QUOTA_TYPE_OR_CODE_RE =
+  /^(?:exceeded_current_quota_error|insufficient_quota|quota_exceeded|quota_reached|quota_exhausted|usage_limit_reached|usage_limit_exceeded|billing_hard_limit_reached|billing_not_active|credit_balance_too_low|plan_limit_reached|account_deactivated)$/i;
+
+const HARD_QUOTA_MESSAGE_RE =
+  /\b(?:exceeded_current_quota_error|insufficient_quota|exceeded\s+your\s+current\s+quota|individual\s+quota\s+(?:reached|exceeded|exhausted)|quota\s+(?:reached|exceeded|exhausted)|usage\s+limit(?:\s+reached|\s+exceeded)?|billing\s+(?:hard\s+limit|not\s+active)|credit\s+balance\s+is\s+too\s+low|out\s+of\s+credits?|balance\s+is\s+insufficient|plan\s+limit\s+reached|upgrade\s+your\s+subscription)\b/i;
+
+function extractJsonObjectSubstring(text: string): string | undefined {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end <= start) return undefined;
+  return text.slice(start, end + 1);
+}
+
+function tryParseJsonRecord(text: string): Record<string, unknown> | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  const candidate = trimmed.startsWith("{") ? trimmed : extractJsonObjectSubstring(trimmed);
+  if (!candidate) return undefined;
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Recursively unwraps single- or multi-layer escaped upstream JSON error payloads
+ * (such as `Internal error: turn failed: 429 {"error":"{\"error\":{\"message\":\"...\",\"type\":\"exceeded_current_quota_error\"}}"}`)
+ * into normalized error fields and accurately distinguishes non-retryable hard quota/billing
+ * exhaustion from transient RPM/TPM rate limiting.
+ */
+export function parseStructuredUpstreamError(
+  raw: string,
+  explicitHttpStatus?: number,
+): StructuredUpstreamError {
+  const trimmed = raw.trim() || "Unknown runtime error";
+  let httpStatus = explicitHttpStatus;
+  if (httpStatus === undefined) {
+    const statusMatch = /(?:^|[\s:(\[])([45]\d\d)(?:\b|[\s:)\]])/.exec(trimmed);
+    if (statusMatch?.[1]) {
+      const n = Number(statusMatch[1]);
+      if (Number.isInteger(n) && n >= 400 && n <= 599) httpStatus = n;
+    }
+  }
+
+  let errorType: string | undefined;
+  let errorCode: string | undefined;
+  let cleanMessage: string | undefined;
+  let current: unknown = tryParseJsonRecord(trimmed);
+
+  for (let depth = 0; depth < 6 && current !== undefined; depth += 1) {
+    if (typeof current === "string") {
+      const nested = tryParseJsonRecord(current);
+      if (nested) {
+        current = nested;
+        continue;
+      }
+      if (!cleanMessage && current.trim()) cleanMessage = current.trim();
+      break;
+    }
+    if (typeof current !== "object" || current === null || Array.isArray(current)) break;
+    const rec = current as Record<string, unknown>;
+    if (typeof rec.type === "string" && rec.type.trim()) errorType = rec.type.trim();
+    else if (typeof rec.error_type === "string" && rec.error_type.trim()) {
+      errorType = rec.error_type.trim();
+    }
+    if (typeof rec.code === "string" && rec.code.trim()) errorCode = rec.code.trim();
+    else if (typeof rec.code === "number" && Number.isFinite(rec.code)) {
+      errorCode = String(rec.code);
+    } else if (typeof rec.status === "string" && rec.status.trim() && !errorCode) {
+      errorCode = rec.status.trim();
+    }
+
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      const nestedMsg = tryParseJsonRecord(rec.message);
+      if (nestedMsg) {
+        current = nestedMsg;
+        continue;
+      }
+      cleanMessage = rec.message.trim();
+    } else if (typeof rec.detail === "string" && rec.detail.trim()) {
+      cleanMessage = rec.detail.trim();
+    }
+
+    if (rec.error !== undefined && rec.error !== null) {
+      if (typeof rec.error === "string") {
+        const nested = tryParseJsonRecord(rec.error);
+        if (nested) {
+          current = nested;
+          continue;
+        }
+        if (!cleanMessage && rec.error.trim()) cleanMessage = rec.error.trim();
+      } else if (typeof rec.error === "object" && !Array.isArray(rec.error)) {
+        current = rec.error;
+        continue;
+      }
+    }
+    break;
+  }
+
+  const finalCleanMessage = (cleanMessage || trimmed).trim();
+  const isHardQuota =
+    httpStatus === 402 ||
+    Boolean(errorType && HARD_QUOTA_TYPE_OR_CODE_RE.test(errorType)) ||
+    Boolean(errorCode && HARD_QUOTA_TYPE_OR_CODE_RE.test(errorCode)) ||
+    HARD_QUOTA_MESSAGE_RE.test(finalCleanMessage) ||
+    HARD_QUOTA_MESSAGE_RE.test(trimmed);
+
+  return {
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorType ? { errorType } : {}),
+    cleanMessage: finalCleanMessage,
+    isHardQuota,
+  };
+}
 
 export type Result<T, E = RuntimeError> =
   | { readonly ok: true; readonly value: T }
@@ -124,13 +254,22 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
   const errObj = raw instanceof Error ? raw : undefined;
   const recordObj =
     typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : undefined;
-  const code =
+  const explicitCode =
     typeof recordObj?.code === "string" || typeof recordObj?.code === "number"
       ? String(recordObj.code)
       : undefined;
   const rawMessage = errObj?.message ?? (typeof recordObj?.message === "string" ? recordObj.message : String(raw ?? "Unknown runtime error"));
   const message = rawMessage.trim() || "Unknown runtime error";
-  const lower = message.toLowerCase();
+  const parsed = parseStructuredUpstreamError(message);
+  const code = explicitCode ?? parsed.errorCode;
+  const structuredMeta = {
+    ...(code ? { code } : {}),
+    ...(parsed.errorType ? { errorType: parsed.errorType } : {}),
+    ...(parsed.cleanMessage && parsed.cleanMessage !== message
+      ? { cleanMessage: parsed.cleanMessage }
+      : {}),
+  };
+  const lower = `${message}\n${parsed.cleanMessage}\n${parsed.errorType ?? ""}\n${parsed.errorCode ?? ""}`.toLowerCase();
 
   if (
     aborted ||
@@ -140,10 +279,11 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("canceled") ||
     errObj?.name === "AbortError"
   ) {
-    return { kind: "cancelled", message, retryable: false, ...(code ? { code } : {}) };
+    return { kind: "cancelled", message, retryable: false, ...structuredMeta };
   }
 
   if (
+    parsed.isHardQuota ||
     lower.includes("429") ||
     lower.includes("rate_limit") ||
     lower.includes("rate limit") ||
@@ -158,13 +298,13 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("exhausted") ||
     lower.includes("capacity")
   ) {
-    const retryAfterMs = extractRetryAfterMs(message);
+    const retryAfterMs = extractRetryAfterMs(parsed.cleanMessage) ?? extractRetryAfterMs(message);
     return {
       kind: "usage_limit",
-      message,
-      retryable: true,
+      message: parsed.cleanMessage || message,
+      retryable: !parsed.isHardQuota,
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      ...(code ? { code } : {}),
+      ...structuredMeta,
     };
   }
 
@@ -181,7 +321,7 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("please sign in") ||
     code === "-32000"
   ) {
-    return { kind: "auth", message, retryable: false, ...(code ? { code } : {}) };
+    return { kind: "auth", message: parsed.cleanMessage || message, retryable: false, ...structuredMeta };
   }
 
   if (
@@ -204,7 +344,7 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("output_blocked") ||
     lower.includes("input_blocked")
   ) {
-    return { kind: "content_blocked", message, retryable: false, ...(code ? { code } : {}) };
+    return { kind: "content_blocked", message: parsed.cleanMessage || message, retryable: false, ...structuredMeta };
   }
 
   if (
@@ -212,7 +352,7 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("model not found") ||
     lower.includes("model_unavailable")
   ) {
-    return { kind: "unavailable", message, retryable: false, ...(code ? { code } : {}) };
+    return { kind: "unavailable", message: parsed.cleanMessage || message, retryable: false, ...structuredMeta };
   }
 
   if (
@@ -264,13 +404,13 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     code === "ECONNABORTED" ||
     code === "EPIPE"
   ) {
-    const retryAfterMs = extractRetryAfterMs(message);
+    const retryAfterMs = extractRetryAfterMs(parsed.cleanMessage) ?? extractRetryAfterMs(message);
     return {
       kind: "transient",
-      message,
+      message: parsed.cleanMessage || message,
       retryable: true,
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      ...(code ? { code } : {}),
+      ...structuredMeta,
     };
   }
 
@@ -281,7 +421,7 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("invalid params") ||
     code === "-32602"
   ) {
-    return { kind: "invalid_request", message, retryable: false, ...(code ? { code } : {}) };
+    return { kind: "invalid_request", message: parsed.cleanMessage || message, retryable: false, ...structuredMeta };
   }
 
   if (
@@ -294,10 +434,10 @@ export function classifyRuntimeError(raw: unknown, aborted = false): RuntimeErro
     lower.includes("model not found") ||
     lower.includes("no registered runtime adapter")
   ) {
-    return { kind: "unavailable", message, retryable: false, ...(code ? { code } : {}) };
+    return { kind: "unavailable", message: parsed.cleanMessage || message, retryable: false, ...structuredMeta };
   }
 
-  return { kind: "fatal", message, retryable: false, ...(code ? { code } : {}) };
+  return { kind: "fatal", message: parsed.cleanMessage || message, retryable: false, ...structuredMeta };
 }
 
 /**

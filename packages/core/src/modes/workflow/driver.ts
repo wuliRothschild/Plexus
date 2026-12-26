@@ -43,6 +43,7 @@ import type { MessageBroker } from "../../bus/message-broker.js";
 import type { ProviderRegistryStore } from "../../config/providers.js";
 import type { SessionRegistryStore } from "../../daemon/session-store.js";
 import type { SessionTranscriptStore } from "../../daemon/session-transcript-store.js";
+import type { ModelGateway } from "../../gateway/model-gateway.js";
 import type { ResourcePoolRegistry } from "../../kernel/semaphore.js";
 import type { SessionLaneRegistry } from "../../kernel/session-lane.js";
 import type { OutboxStore } from "../../storage/outbox.js";
@@ -87,6 +88,7 @@ export interface WorkflowDriverOptions {
   transcripts?: SessionTranscriptStore;
   turnRollback?: TurnRollbackManager;
   providers: ProviderRegistryStore;
+  gateway?: ModelGateway;
   adapters: readonly HarnessAdapter[];
   pools?: ResourcePoolRegistry;
   lanes?: SessionLaneRegistry;
@@ -1916,6 +1918,12 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       }
 
       if (outcome.status === "failed") {
+        this.opts.gateway?.recordHealthFailure(
+          info.resolvedTarget.providerId || info.adapter.runtime.harnessId,
+          info.resolvedTarget.modelId || "default",
+          outcome.error ?? "Adapter turn failed",
+          { harnessId: info.adapter.runtime.harnessId },
+        );
         flushTurnOutcome(outcome, false);
         this.setSessionStatus(state.session.id, "failed");
         this.opts.transcripts?.append(
@@ -2178,6 +2186,12 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
 
       turns += 1;
       info.completedTurns += 1;
+      this.opts.gateway?.recordHealthSuccess(
+        info.resolvedTarget.providerId || info.adapter.runtime.harnessId,
+        info.resolvedTarget.modelId || "default",
+        Math.max(0, Date.now() - turnStartedAt),
+        { harnessId: info.adapter.runtime.harnessId },
+      );
       flushTurnOutcome(outcome, true);
       this.opts.turnRollback?.commitTurn(state.session.id);
       this.setSessionStatus(state.session.id, "idle");

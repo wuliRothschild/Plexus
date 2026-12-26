@@ -392,11 +392,18 @@ export function syncIsolatedHarnessOverlay(opts: {
         // dstPath does not exist yet.
       }
       if (needsCopy) {
+        const tmpPath = `${dstPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
         try {
-          copyFileSync(srcPath, dstPath);
-          utimesSync(dstPath, srcStat.atime, srcStat.mtime);
+          copyFileSync(srcPath, tmpPath);
+          utimesSync(tmpPath, srcStat.atime, srcStat.mtime);
+          renameSync(tmpPath, dstPath);
         } catch {
-          // Skip transient locked files cleanly.
+          try {
+            if (existsSync(tmpPath)) unlinkSync(tmpPath);
+          } catch {
+            // Ignore temp cleanup failure.
+          }
+          // Skip transient locked/concurrently replaced files cleanly.
         }
       }
     }

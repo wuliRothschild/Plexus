@@ -5,7 +5,6 @@ import {
   buildContextHandoff,
   detectProviderErrorBannerInText,
   parseModelRef,
-  renderContextHandoffPrompt,
   SessionBranchRequestSchema,
   SessionCreateRequestSchema,
   SessionDuplicateRequestSchema,
@@ -21,6 +20,7 @@ import {
 } from "@plexus/protocol";
 import { listAvailableSkills } from "../modes/workflow/skills-resolver.js";
 import {
+  buildSessionTranscriptHandoffPrompt,
   cleanupPlexusOwnedNativeSessionArtifacts,
   ModelSwitchValidationError,
 } from "../runtime/model-switch-service.js";
@@ -58,64 +58,14 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     copiedEntries: readonly SessionTranscriptEntry[],
     targetModel: ModelTarget,
     reason: HandoffReason,
-  ): string | undefined => {
-    const recentMessages: HandoffMessage[] = [];
-    const changedFiles = new Set<string>();
-    for (const entry of copiedEntries) {
-      if (entry.kind === "user_message" && entry.text.trim()) {
-        recentMessages.push({ role: "user", text: entry.text.trim() });
-      } else if (entry.kind === "text" && entry.text.trim()) {
-        recentMessages.push({ role: "assistant", text: entry.text.trim() });
-      } else if (entry.kind === "reasoning" && entry.text.trim()) {
-        recentMessages.push({
-          role: "assistant",
-          text: `[Reasoning]\n${entry.text.trim().slice(0, 1200)}`,
-        });
-      } else if (entry.kind === "tool_call") {
-        if (entry.target && /write|edit|patch|create|save|delete|remove/i.test(entry.toolName)) {
-          changedFiles.add(entry.target);
-        }
-        const detail = entry.target || entry.title || "";
-        recentMessages.push({
-          role: "assistant",
-          text: detail ? `[Tool Call: ${entry.toolName}] ${detail}` : `[Tool Call: ${entry.toolName}]`,
-        });
-      } else if (entry.kind === "tool_result") {
-        const snippet = (entry.output ?? entry.error ?? "").trim();
-        if (snippet) {
-          recentMessages.push({
-            role: "assistant",
-            text: `[Tool Result: ${entry.toolName ?? "tool"} (${entry.status})]\n${snippet.slice(0, 800)}`,
-          });
-        }
-      }
-    }
-    if (recentMessages.length === 0) return undefined;
-    const firstUser = recentMessages.find((m) => m.role === "user")?.text ?? "Continue session";
-    const policy = daemon.settings.get().handoff;
-    const handoff = buildContextHandoff({
-      fromSessionId: sourceSession.sessionId,
-      fromHarnessId: sourceSession.harnessId,
-      fromModel: `${sourceSession.modelTarget.providerId}/${sourceSession.modelTarget.modelId}`,
-      toModel: `${targetModel.providerId}/${targetModel.modelId}`,
+  ): string | undefined =>
+    buildSessionTranscriptHandoffPrompt({
+      sourceSession,
+      entries: copiedEntries,
+      targetModel,
       reason,
-      goal: firstUser.slice(0, 600),
-      summary: `Inherited ${recentMessages.length} message(s) from "${sourceSession.role || sourceSession.sessionId}". Continue seamlessly from this exact point.`,
-      recentMessages,
-      changedFiles: [...changedFiles],
-      ...(policy.mode === "fixed" && policy.maxTokens ? { maxTokens: policy.maxTokens } : {}),
-      ...(policy.mode === "ratio" && targetModel.contextWindow
-        ? {
-            targetContextWindow: targetModel.contextWindow,
-            ...(targetModel.maxOutputTokens
-              ? { targetMaxOutputTokens: targetModel.maxOutputTokens }
-              : {}),
-            budgetRatio: policy.ratio,
-          }
-        : {}),
+      policy: daemon.settings.get().handoff,
     });
-    return renderContextHandoffPrompt(handoff);
-  };
 
   const createStandaloneSession = async (rawBody: unknown): Promise<SessionRecord> => {
     const parsed = SessionCreateRequestSchema.parse(rawBody);
@@ -334,33 +284,48 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       metaRow.metadata.pendingHandoffContext.trim()
         ? metaRow.metadata.pendingHandoffContext.trim()
         : undefined;
+    const handoffFallbackOnly = metaRow.metadata.handoffFallbackOnly === true;
     const pendingSystemPrompt =
       typeof metaRow.metadata.systemPrompt === "string" && metaRow.metadata.systemPrompt.trim()
         ? metaRow.metadata.systemPrompt.trim()
         : undefined;
-    if (pendingHandoffContext && !isRetryTurn) {
-      wirePrompt = `${pendingHandoffContext}\n\n---\n${wirePrompt}`;
-    }
 
     // Ensure runtime session exists in adapter memory before dispatching turn.
+    let shouldInjectHandoff = Boolean(pendingHandoffContext && !handoffFallbackOnly && !isRetryTurn);
     const liveStatus = await adapter.runtime.getSessionStatus(sessionId);
     if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
+      let resumedRecord: SessionRecord | undefined;
       if (session.nativeSessionId && adapter.runtime.resumeSession) {
         const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
-        const resumed = await adapter.runtime.resumeSession({
-          sessionId,
-          nativeSessionId: session.nativeSessionId,
-          cwd: session.cwd,
-          modelTarget: session.modelTarget,
-          ...(!isNativeUnrestricted
-            ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
-            : { nativeUnrestricted: true }),
-          parentSessionId: session.parentSessionId,
-          role: session.role,
-        });
+        try {
+          resumedRecord = await adapter.runtime.resumeSession({
+            sessionId,
+            nativeSessionId: session.nativeSessionId,
+            cwd: session.cwd,
+            modelTarget: session.modelTarget,
+            ...(!isNativeUnrestricted
+              ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
+              : { nativeUnrestricted: true }),
+            parentSessionId: session.parentSessionId,
+            role: session.role,
+          });
+        } catch (resumeErr) {
+          // If same-harness native resume fails (e.g. expired native thread or incompatible model),
+          // seamlessly fall back to a fresh native session seeded with `pendingHandoffContext`.
+          if (!pendingHandoffContext) {
+            throw resumeErr;
+          }
+          resumedRecord = undefined;
+          shouldInjectHandoff = !isRetryTurn;
+        }
+      }
+      if (resumedRecord) {
         const nextMeta = { ...metaRow.metadata };
-        if (pendingHandoffContext) delete nextMeta.pendingHandoffContext;
-        daemon.sessions.upsert(resumed, {
+        if (pendingHandoffContext) {
+          delete nextMeta.pendingHandoffContext;
+          delete nextMeta.handoffFallbackOnly;
+        }
+        daemon.sessions.upsert(resumedRecord, {
           mode: metaRow.mode,
           scopeId: metaRow.scopeId,
           metadata: {
@@ -378,8 +343,14 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           parentSessionId: session.parentSessionId,
           role: session.role,
         });
+        if (pendingHandoffContext && !isRetryTurn) {
+          shouldInjectHandoff = true;
+        }
         const nextMeta = { ...metaRow.metadata };
-        if (pendingHandoffContext) delete nextMeta.pendingHandoffContext;
+        if (pendingHandoffContext) {
+          delete nextMeta.pendingHandoffContext;
+          delete nextMeta.handoffFallbackOnly;
+        }
         daemon.sessions.upsert(spawned, {
           mode: metaRow.mode,
           scopeId: metaRow.scopeId,
@@ -392,11 +363,16 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     } else if (pendingHandoffContext) {
       const nextMeta = { ...metaRow.metadata };
       delete nextMeta.pendingHandoffContext;
+      delete nextMeta.handoffFallbackOnly;
       daemon.sessions.upsert(session, {
         mode: metaRow.mode,
         scopeId: metaRow.scopeId,
         metadata: nextMeta,
       });
+    }
+
+    if (shouldInjectHandoff && pendingHandoffContext) {
+      wirePrompt = `${pendingHandoffContext}\n\n---\n${wirePrompt}`;
     }
 
     const abortController = new AbortController();
@@ -1299,11 +1275,13 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       // Cancel and remove bridge task rows if this session belongs to a bridged subagent.
       await daemon.bridge.deleteTaskBySession(sessionId).catch(() => {});
 
-      // Strictly only delete isolated native session artifacts owned by Plexus; NEVER touch user native sessions.
-      if (metaRow.metadata.plexusOwnedNativeSession === true && metaRow.session.nativeSessionId) {
+      // Strictly only delete isolated native session artifacts & runtime patches owned by Plexus;
+      // NEVER touch user native sessions.
+      if (metaRow.metadata.plexusOwnedNativeSession === true) {
         cleanupPlexusOwnedNativeSessionArtifacts({
           harnessId: metaRow.session.harnessId,
           nativeSessionId: metaRow.session.nativeSessionId,
+          sessionId,
           plexusOwnedNativeSession: true,
           harnessStateDir: daemon.paths.harnessStateDir,
         });

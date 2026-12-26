@@ -358,8 +358,24 @@ describe("@plexus/protocol contracts", () => {
       "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h55m12s.\n",
     );
     expect(agyQuota?.kind).toBe("usage_limit");
-    expect(agyQuota?.retryable).toBe(true);
+    // Hard quota exhaustion fails fast (`retryable: false`); transient RPM/TPM 429 stays `retryable: true`.
+    expect(agyQuota?.retryable).toBe(false);
     expect(agyQuota?.retryAfterMs).toBe(((3 * 60 + 55) * 60 + 12) * 1_000);
+
+    const transientRateLimit = detectProviderErrorBannerInText(
+      "⚠ Rate limit exceeded: too many requests per minute. Retry-After: 5s",
+    );
+    expect(transientRateLimit?.kind).toBe("usage_limit");
+    expect(transientRateLimit?.retryable).toBe(true);
+    expect(transientRateLimit?.retryAfterMs).toBe(5_000);
+
+    const doubleEscapedQuota = classifyRuntimeError(
+      'Internal error: turn failed: 429 {"error":"{\\"error\\":{\\"message\\":\\"5-hour usage limit reached\\",\\"type\\":\\"exceeded_current_quota_error\\",\\"code\\":\\"exceeded_current_quota_error\\"}}"}',
+    );
+    expect(doubleEscapedQuota.kind).toBe("usage_limit");
+    expect(doubleEscapedQuota.retryable).toBe(false);
+    expect(doubleEscapedQuota.errorType).toBe("exceeded_current_quota_error");
+    expect(doubleEscapedQuota.message).toBe("5-hour usage limit reached");
 
     const censorshipBanner = detectProviderErrorBannerInText(
       '{"error":{"message":"The content you provided or machine outputted is blocked.","type":"censorship_blocked"}}',

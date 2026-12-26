@@ -1,6 +1,15 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+
+export interface DatabaseReclaimResult {
+  readonly dbSizeBeforeBytes: number;
+  readonly dbSizeAfterBytes: number;
+  readonly walSizeBeforeBytes: number;
+  readonly walSizeAfterBytes: number;
+  readonly walFramesCheckpointed: number;
+  readonly vacuumed: boolean;
+}
 
 export interface PlexusDatabaseOptions {
   /** Path to SQLite file or `:memory:` for ephemeral test databases. */
@@ -438,6 +447,18 @@ export class PlexusDatabase {
   }
 
   private configurePragmas(): void {
+    // Enable incremental auto_vacuum on fresh file databases so periodic GC can shrink disk pages
+    // without blocking writers for a full VACUUM.
+    if (this.dbPath !== ":memory:") {
+      try {
+        const row = this.db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined;
+        if (Number(row?.page_count ?? 0) === 0) {
+          this.db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+        }
+      } catch {
+        // Ignore on read-only or pre-initialized databases.
+      }
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -593,6 +614,77 @@ export class PlexusDatabase {
       }
       throw error;
     }
+  }
+
+  /** Returns current on-disk SQLite main file and WAL sidecar byte sizes (0 for `:memory:`). */
+  getFileSizes(): { dbBytes: number; walBytes: number } {
+    if (this.dbPath === ":memory:") return { dbBytes: 0, walBytes: 0 };
+    const safeSize = (p: string): number => {
+      try {
+        return existsSync(p) ? statSync(p).size : 0;
+      } catch {
+        return 0;
+      }
+    };
+    return {
+      dbBytes: safeSize(this.dbPath),
+      walBytes: safeSize(`${this.dbPath}-wal`),
+    };
+  }
+
+  /**
+   * Flushes WAL frames (`PRAGMA wal_checkpoint(TRUNCATE)`) and reclaims free pages via
+   * `PRAGMA incremental_vacuum` (or optional full `VACUUM`), reporting exact before/after byte sizes.
+   */
+  checkpointAndReclaim(opts?: { vacuum?: boolean; incrementalPages?: number }): DatabaseReclaimResult {
+    const before = this.getFileSizes();
+    let walFramesCheckpointed = 0;
+    let vacuumed = false;
+
+    if (this.dbPath !== ":memory:") {
+      try {
+        const ckpt = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
+          | { checkpointed?: number; log?: number }
+          | undefined;
+        walFramesCheckpointed = Number(ckpt?.checkpointed ?? ckpt?.log ?? 0);
+      } catch {
+        // Ignore transient checkpoint busy error cleanly.
+      }
+
+      if (opts?.vacuum) {
+        try {
+          this.db.exec("VACUUM");
+          this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          vacuumed = true;
+        } catch {
+          // Skip full VACUUM if another statement holds an active transaction.
+        }
+      } else {
+        try {
+          const av = this.db.prepare("PRAGMA auto_vacuum").get() as
+            | { auto_vacuum?: number }
+            | undefined;
+          if (Number(av?.auto_vacuum ?? 0) === 2) {
+            const pages = Math.max(64, Math.floor(opts?.incrementalPages ?? 4_096));
+            this.db.exec(`PRAGMA incremental_vacuum(${pages})`);
+            this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+            vacuumed = true;
+          }
+        } catch {
+          // Ignore incremental vacuum error cleanly.
+        }
+      }
+    }
+
+    const after = this.getFileSizes();
+    return {
+      dbSizeBeforeBytes: before.dbBytes,
+      dbSizeAfterBytes: after.dbBytes,
+      walSizeBeforeBytes: before.walBytes,
+      walSizeAfterBytes: after.walBytes,
+      walFramesCheckpointed,
+      vacuumed,
+    };
   }
 
   /** Returns active SQLite journal mode (typically `"wal"` for file DBs, `"memory"` for `:memory:`). */

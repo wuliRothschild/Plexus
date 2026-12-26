@@ -422,6 +422,9 @@ export const BridgeAskRequestSchema = z
   .strict();
 export type BridgeAskRequest = z.infer<typeof BridgeAskRequestSchema>;
 
+/** Maximum single MCP long-poll wait window (ms), safely below typical 180s host MCP timeouts. */
+export const MAX_MCP_WAIT_MS = 120_000;
+
 export const BridgeWaitRequestSchema = z
   .object({
     caller: z.string().min(1).max(256).optional(),
@@ -430,6 +433,10 @@ export const BridgeWaitRequestSchema = z
     waitAll: z.boolean().optional(),
     includeResults: z.boolean().optional(),
     consumeInbox: z.boolean().optional(),
+    /** When true (default for MCP callers), return status="pending" with live task telemetry on window expiry. */
+    pendingOnTimeout: z.boolean().optional(),
+    /** Original caller-requested timeout before MCP capping (for diagnostic reporting). */
+    requestedTimeoutMs: z.number().int().nonnegative().max(1_800_000).optional(),
   })
   .strict();
 export type BridgeWaitRequest = z.infer<typeof BridgeWaitRequestSchema>;

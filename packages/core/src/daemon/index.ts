@@ -1,5 +1,10 @@
 export { computeDaemonBuildHash } from "./build-fingerprint.js";
 export {
+  DaemonDiagnosticLogger,
+  type DaemonDiagnosticLoggerOptions,
+  type DiagnosticLevel,
+} from "./diagnostic-log.js";
+export {
   DaemonAlreadyRunningError,
   acquireDaemonLock,
   ensureDaemonToken,

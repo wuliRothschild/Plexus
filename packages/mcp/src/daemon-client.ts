@@ -1,8 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, truncateSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { requestDaemonHttp } from "./http-transport.js";
 
 export interface DaemonEndpoint {
   url: string;
@@ -44,14 +45,19 @@ export function discoverDaemonEndpoint(env: NodeJS.ProcessEnv = process.env): Da
 
 async function probeDaemonHealth(
   endpoint: DaemonEndpoint,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ ok: boolean; buildHash?: string }> {
   try {
-    const res = await fetch(`${endpoint.url}/api/health`, {
-      headers: { Authorization: `Bearer ${endpoint.token}` },
-      signal: AbortSignal.timeout(1500),
+    const res = await requestDaemonHttp({
+      url: endpoint.url,
+      token: endpoint.token,
+      method: "GET",
+      path: "/api/health",
+      timeoutMs: 1_500,
+      env,
     });
-    if (!res.ok) return { ok: false };
-    const data = (await res.json()) as { buildHash?: string };
+    if (res.status < 200 || res.status >= 300) return { ok: false };
+    const data = JSON.parse(res.text || "{}") as { buildHash?: string };
     return { ok: true, buildHash: data.buildHash };
   } catch {
     return { ok: false };
@@ -95,16 +101,20 @@ export async function ensureDaemonEndpoint(
   const cliEntry = resolveCliEntry(env);
   const existing = readEndpointIfPresent(env);
   if (existing) {
-    const health = await probeDaemonHealth(existing);
+    const health = await probeDaemonHealth(existing, env);
     if (health.ok) {
       if (!explicitOverride && health.buildHash) {
         const localHash = readLocalBuildHash(cliEntry);
         if (localHash && localHash !== health.buildHash) {
           try {
-            const shutdownRes = await fetch(`${existing.url}/api/shutdown?ifIdle=1`, {
+            const shutdownRes = await requestDaemonHttp({
+              url: existing.url,
+              token: existing.token,
               method: "POST",
-              headers: { Authorization: `Bearer ${existing.token}` },
-              signal: AbortSignal.timeout(3_000),
+              path: "/api/shutdown?ifIdle=1",
+              timeoutMs: 3_000,
+              headers: { "X-Plexus-Caller": "mcp-auto-upgrade" },
+              env,
             });
             if (shutdownRes.status === 409) {
               process.stderr.write(
@@ -112,10 +122,10 @@ export async function ensureDaemonEndpoint(
               );
               return existing;
             }
-            if (shutdownRes.ok) {
+            if (shutdownRes.status >= 200 && shutdownRes.status < 300) {
               const exitDeadline = Date.now() + 4_000;
               while (Date.now() < exitDeadline) {
-                const stillUp = await probeDaemonHealth(existing);
+                const stillUp = await probeDaemonHealth(existing, env);
                 if (!stillUp.ok && !readEndpointIfPresent(env)) break;
                 await new Promise((r) => setTimeout(r, 80));
               }
@@ -134,26 +144,49 @@ export async function ensureDaemonEndpoint(
     }
   }
 
+  let stderrFd: number | undefined;
+  try {
+    const logsDir = join(resolvePlexusHomeDir(env), "logs");
+    mkdirSync(logsDir, { recursive: true });
+    const stderrPath = join(logsDir, "daemon-stderr.log");
+    if (existsSync(stderrPath) && statSync(stderrPath).size > 1_048_576) {
+      truncateSync(stderrPath, 0);
+    }
+    stderrFd = openSync(stderrPath, "a");
+  } catch {
+    stderrFd = undefined;
+  }
+
+  const stdioConfig: ["ignore", "ignore", number | "ignore"] =
+    stderrFd !== undefined ? ["ignore", "ignore", stderrFd] : ["ignore", "ignore", "ignore"];
+
   const child = cliEntry
     ? spawn(process.execPath, [cliEntry, "daemon", "start"], {
         detached: true,
-        stdio: "ignore",
+        stdio: stdioConfig,
         env: { ...env },
         windowsHide: true,
       })
     : spawn("plexus", ["daemon", "start"], {
         detached: true,
-        stdio: "ignore",
+        stdio: stdioConfig,
         env: { ...env },
         windowsHide: true,
         shell: process.platform === "win32",
       });
+  if (stderrFd !== undefined) {
+    try {
+      closeSync(stderrFd);
+    } catch {
+      // Ignore parent FD close errors.
+    }
+  }
   child.unref();
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const candidate = readEndpointIfPresent(env);
-    if (candidate && (await probeDaemonHealth(candidate)).ok) {
+    if (candidate && (await probeDaemonHealth(candidate, env)).ok) {
       return candidate;
     }
     await new Promise((r) => setTimeout(r, 120));

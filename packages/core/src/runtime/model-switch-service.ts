@@ -9,7 +9,17 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import type { HarnessAdapter, ModelTarget, SessionRecord } from "@plexus/protocol";
+import {
+  buildContextHandoff,
+  renderContextHandoffPrompt,
+  type HandoffMessage,
+  type HandoffPolicy,
+  type HandoffReason,
+  type HarnessAdapter,
+  type ModelTarget,
+  type SessionRecord,
+  type SessionTranscriptEntry,
+} from "@plexus/protocol";
 import type { EventBus } from "../bus/event-bus.js";
 import type { InteractionStore } from "../bus/interactions.js";
 import type { ProviderRegistryStore } from "../config/providers.js";
@@ -23,6 +33,146 @@ import type { SqliteJournalStore } from "../storage/sqlite-journal-store.js";
 import type { RollbackTurnResult, TurnRollbackManager } from "../workspace/turn-rollback.js";
 
 const STRICT_NATIVE_ID_RE = /^[a-zA-Z0-9_-]{8,128}$/;
+
+function sanitizePathSegmentForCleanup(raw: string): string {
+  return raw.trim().replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function matchesNativeSessionArtifactFile(fileName: string, nativeId: string): boolean {
+  if (
+    fileName === nativeId ||
+    fileName === `${nativeId}.json` ||
+    fileName === `${nativeId}.jsonl` ||
+    fileName === `${nativeId}.jsonl.zstd`
+  ) {
+    return true;
+  }
+  // Match Codex / harness prefixed rollout files such as `rollout-2026-12-27T01-02-03-<nativeId>.jsonl`
+  // or `session-<nativeId>.json`, enforcing strict non-alphanumeric boundary around nativeId.
+  if (!/\.(?:jsonl(?:\.zstd)?|json)$/i.test(fileName)) return false;
+  const idx = fileName.indexOf(nativeId);
+  if (idx === -1) return false;
+  const before = idx > 0 ? fileName[idx - 1]! : "";
+  const after = fileName[idx + nativeId.length] ?? "";
+  const validBefore = before === "" || !/[a-zA-Z0-9]/.test(before);
+  const validAfter = after === "" || !/[a-zA-Z0-9]/.test(after);
+  return validBefore && validAfter;
+}
+
+/**
+ * Removes Plexus-generated DSH/harness `runtime-patches/<safeSessionId>-*.yml` files
+ * strictly confined inside `harness-state/<harnessId>/runtime-patches`.
+ */
+export function cleanupPlexusRuntimePatchFiles(opts: {
+  harnessId: string;
+  sessionId?: string;
+  harnessStateDir?: string;
+}): string[] {
+  const removed: string[] = [];
+  if (!opts.harnessStateDir?.trim() || !opts.sessionId?.trim()) return removed;
+  const safeSessionId = sanitizePathSegmentForCleanup(opts.sessionId);
+  if (!safeSessionId || safeSessionId.length < 4) return removed;
+
+  const stateRoot = resolve(opts.harnessStateDir);
+  const safeHarnessId = sanitizePathSegmentForCleanup(opts.harnessId) || "default";
+  const patchDirs = new Set<string>([join(stateRoot, safeHarnessId, "runtime-patches")]);
+  if (opts.harnessId.trim().toLowerCase() === "dsh") {
+    patchDirs.add(join(stateRoot, "dsh", "runtime-patches"));
+  }
+
+  const prefix = `${safeSessionId}-`;
+  for (const dir of patchDirs) {
+    if (!existsSync(dir)) continue;
+    let entries: Array<{ name: string; isFile: () => boolean }>;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (!entry.name.startsWith(prefix) || !/\.ya?ml$/i.test(entry.name)) continue;
+      const fullPath = join(dir, entry.name);
+      if (!isConfinedPath(dir, fullPath)) continue;
+      try {
+        unlinkSync(fullPath);
+        removed.push(fullPath);
+      } catch {
+        // Ignore already removed runtime patch file cleanly.
+      }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Synthesizes a compact context handoff prompt from persisted session transcript entries.
+ * Shared single source of truth across session branching, duplication, and model/runtime switching.
+ */
+export function buildSessionTranscriptHandoffPrompt(opts: {
+  sourceSession: SessionRecord;
+  entries: readonly SessionTranscriptEntry[];
+  targetModel: ModelTarget;
+  reason: HandoffReason;
+  policy?: HandoffPolicy;
+}): string | undefined {
+  const recentMessages: HandoffMessage[] = [];
+  const changedFiles = new Set<string>();
+  for (const entry of opts.entries) {
+    if (entry.kind === "user_message" && entry.text.trim()) {
+      recentMessages.push({ role: "user", text: entry.text.trim() });
+    } else if (entry.kind === "text" && entry.text.trim()) {
+      recentMessages.push({ role: "assistant", text: entry.text.trim() });
+    } else if (entry.kind === "reasoning" && entry.text.trim()) {
+      recentMessages.push({
+        role: "assistant",
+        text: `[Reasoning]\n${entry.text.trim().slice(0, 1200)}`,
+      });
+    } else if (entry.kind === "tool_call") {
+      if (entry.target && /write|edit|patch|create|save|delete|remove/i.test(entry.toolName)) {
+        changedFiles.add(entry.target);
+      }
+      const detail = entry.target || entry.title || "";
+      recentMessages.push({
+        role: "assistant",
+        text: detail ? `[Tool Call: ${entry.toolName}] ${detail}` : `[Tool Call: ${entry.toolName}]`,
+      });
+    } else if (entry.kind === "tool_result") {
+      const snippet = (entry.output ?? entry.error ?? "").trim();
+      if (snippet) {
+        recentMessages.push({
+          role: "assistant",
+          text: `[Tool Result: ${entry.toolName ?? "tool"} (${entry.status})]\n${snippet.slice(0, 800)}`,
+        });
+      }
+    }
+  }
+  if (recentMessages.length === 0) return undefined;
+  const firstUser = recentMessages.find((m) => m.role === "user")?.text ?? "Continue session";
+  const policy = opts.policy;
+  const handoff = buildContextHandoff({
+    fromSessionId: opts.sourceSession.sessionId,
+    fromHarnessId: opts.sourceSession.harnessId,
+    fromModel: `${opts.sourceSession.modelTarget.providerId}/${opts.sourceSession.modelTarget.modelId}`,
+    toModel: `${opts.targetModel.providerId}/${opts.targetModel.modelId}`,
+    reason: opts.reason,
+    goal: firstUser.slice(0, 600),
+    summary: `Inherited ${recentMessages.length} message(s) from "${opts.sourceSession.role || opts.sourceSession.sessionId}". Continue seamlessly from this exact point.`,
+    recentMessages,
+    changedFiles: [...changedFiles],
+    ...(policy?.mode === "fixed" && policy.maxTokens ? { maxTokens: policy.maxTokens } : {}),
+    ...(policy?.mode === "ratio" && opts.targetModel.contextWindow
+      ? {
+          targetContextWindow: opts.targetModel.contextWindow,
+          ...(opts.targetModel.maxOutputTokens
+            ? { targetMaxOutputTokens: opts.targetModel.maxOutputTokens }
+            : {}),
+          budgetRatio: policy.ratio,
+        }
+      : {}),
+  });
+  return renderContextHandoffPrompt(handoff);
+}
 
 function isConfinedPath(rootDir: string, candidatePath: string): boolean {
   const root = resolve(rootDir);
@@ -88,12 +238,25 @@ function pruneProjCacheArtifacts(storagesDir: string, nativeId: string): void {
 export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
   harnessId: string;
   nativeSessionId?: string;
+  sessionId?: string;
   plexusOwnedNativeSession?: boolean;
   harnessStateDir?: string;
   userHomeDir?: string;
 }): string[] {
   const removed: string[] = [];
   if (opts.plexusOwnedNativeSession !== true) return removed;
+
+  // Always prune session-scoped runtime-patches/*.yml even if nativeSessionId was never assigned.
+  if (opts.sessionId?.trim() && opts.harnessStateDir?.trim()) {
+    removed.push(
+      ...cleanupPlexusRuntimePatchFiles({
+        harnessId: opts.harnessId,
+        sessionId: opts.sessionId,
+        harnessStateDir: opts.harnessStateDir,
+      }),
+    );
+  }
+
   const nativeId = opts.nativeSessionId?.trim();
   if (!nativeId || !STRICT_NATIVE_ID_RE.test(nativeId)) return removed;
 
@@ -108,6 +271,7 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
     const stateRoot = resolve(opts.harnessStateDir);
     candidateRoots.push(
       join(stateRoot, safeHarnessId, "sessions"),
+      join(stateRoot, safeHarnessId, "archived_sessions"),
       join(stateRoot, safeHarnessId, "projects"),
       join(stateRoot, safeHarnessId, "gemini", "antigravity-plexus", "brain"),
       join(stateRoot, safeHarnessId),
@@ -118,12 +282,6 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
     join(userHome, ".dsh", "sessions"),
   );
 
-  const expectedFileNames = new Set([
-    nativeId,
-    `${nativeId}.json`,
-    `${nativeId}.jsonl`,
-    `${nativeId}.jsonl.zstd`,
-  ]);
   const visitedRoots = new Set<string>();
 
   for (const rootDir of candidateRoots) {
@@ -152,7 +310,7 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
           }
           continue;
         }
-        if (entry.isFile() && expectedFileNames.has(entry.name)) {
+        if (entry.isFile() && matchesNativeSessionArtifactFile(entry.name, nativeId)) {
           try {
             if (statSync(fullPath).isFile()) {
               unlinkSync(fullPath);
@@ -161,7 +319,7 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
           } catch {
             // Ignore already removed file cleanly.
           }
-        } else if (entry.isDirectory() && current.depth < 3) {
+        } else if (entry.isDirectory() && current.depth < 5) {
           queue.push({ dir: fullPath, depth: current.depth + 1 });
         }
       }
@@ -191,6 +349,7 @@ export interface ModelSwitchServiceDeps {
   interactions: InteractionStore;
   bus: EventBus;
   harnessStateDir?: string;
+  getHandoffPolicy?: () => HandoffPolicy;
 }
 
 export interface SwitchSessionModelInput {
@@ -205,6 +364,8 @@ export interface SwitchSessionModelResult {
   previousModel: string;
   canonicalModel: string;
   wasRunning: boolean;
+  preservedNativeSession: boolean;
+  handoffPrepared: boolean;
   rollback: RollbackTurnResult;
   removedNativeFiles: string[];
   prunedTranscriptRows: number;
@@ -340,15 +501,50 @@ export class ModelSwitchService {
       }
     }
 
-    // Layer 3: Safely remove Plexus-owned native session files & clear native_session_id in SQLite.
-    const removedNativeFiles = cleanupPlexusOwnedNativeSessionArtifacts({
-      harnessId: prevSession.harnessId,
-      nativeSessionId: prevSession.nativeSessionId,
-      plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
-      harnessStateDir: this.deps.harnessStateDir,
-      userHomeDir: input.userHomeDir,
+    // Prepare transcript handoff prompt from completed entries before mutating native state so
+    // both cross-harness switches and same-harness resume fallbacks preserve conversation context.
+    const completedTranscriptEntries = this.deps.transcripts.list(prevSession.sessionId);
+    const pendingHandoffContext = buildSessionTranscriptHandoffPrompt({
+      sourceSession: prevSession,
+      entries: completedTranscriptEntries,
+      targetModel: resolved.target,
+      reason: "manual",
+      policy: this.deps.getHandoffPolicy?.(),
     });
-    this.deps.sessions.clearNativeSession(prevSession.sessionId);
+
+    // Layer 3: Preserve native session continuity on clean same-harness model switches (e.g.
+    // dsh(kimi) -> dsh(deepseek)) whenever the harness supports resumeSession; otherwise remove
+    // strictly Plexus-owned native artifacts and carry context forward via pendingHandoffContext.
+    const touchedTotal = rollback.restoredFiles.length + rollback.deletedFiles.length;
+    const preservedNativeSession =
+      resolved.adapter.runtime.harnessId === prevSession.harnessId &&
+      Boolean(prevSession.nativeSessionId) &&
+      typeof resolved.adapter.runtime.resumeSession === "function" &&
+      !wasRunning &&
+      touchedTotal === 0 &&
+      !rollback.gitResetApplied;
+
+    let removedNativeFiles: string[] = [];
+    if (preservedNativeSession) {
+      // Only remove stale session runtime-patches; keep the native conversation file intact.
+      if (metaRow.metadata.plexusOwnedNativeSession === true && this.deps.harnessStateDir) {
+        removedNativeFiles = cleanupPlexusRuntimePatchFiles({
+          harnessId: prevSession.harnessId,
+          sessionId: prevSession.sessionId,
+          harnessStateDir: this.deps.harnessStateDir,
+        });
+      }
+    } else {
+      removedNativeFiles = cleanupPlexusOwnedNativeSessionArtifacts({
+        harnessId: prevSession.harnessId,
+        nativeSessionId: prevSession.nativeSessionId,
+        sessionId: prevSession.sessionId,
+        plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
+        harnessStateDir: this.deps.harnessStateDir,
+        userHomeDir: input.userHomeDir,
+      });
+      this.deps.sessions.clearNativeSession(prevSession.sessionId);
+    }
 
     // Layer 4: Persist new harness/model, record system_notice, emit session.updated.
     const now = Date.now();
@@ -357,24 +553,38 @@ export class ModelSwitchService {
       harnessId: resolved.adapter.runtime.harnessId,
       runtimeTier: resolved.adapter.runtime.tier,
       modelTarget: resolved.target,
-      nativeSessionId: undefined,
+      nativeSessionId: preservedNativeSession ? prevSession.nativeSessionId : undefined,
       status: "idle",
       updatedAt: now,
     };
+    const nextMeta: Record<string, unknown> = {
+      ...metaRow.metadata,
+      plexusOwnedNativeSession: preservedNativeSession
+        ? metaRow.metadata.plexusOwnedNativeSession === true
+        : false,
+      switchedFromModel: previousModel,
+    };
+    if (pendingHandoffContext) {
+      nextMeta.pendingHandoffContext = pendingHandoffContext;
+      nextMeta.handoffFallbackOnly = preservedNativeSession;
+    } else {
+      delete nextMeta.pendingHandoffContext;
+      delete nextMeta.handoffFallbackOnly;
+    }
     this.deps.sessions.upsert(updatedSession, {
       mode: metaRow.mode,
       scopeId: metaRow.scopeId,
-      metadata: {
-        ...metaRow.metadata,
-        plexusOwnedNativeSession: false,
-        switchedFromModel: previousModel,
-      },
+      metadata: nextMeta,
     });
 
-    const touchedTotal = rollback.restoredFiles.length + rollback.deletedFiles.length;
     const rollbackNote =
       touchedTotal > 0 || rollback.gitResetApplied
         ? ` (rolled back ${touchedTotal} touched file${touchedTotal === 1 ? "" : "s"})`
+        : "";
+    const contextNote = preservedNativeSession
+      ? " (native session context preserved)"
+      : pendingHandoffContext
+        ? " (conversation handoff prepared)"
         : "";
     this.deps.transcripts.append(
       {
@@ -382,10 +592,12 @@ export class ModelSwitchService {
         timestamp: now,
         kind: "system_notice",
         code: "model_switched",
-        message: `Switched model/runtime: ${previousModel} -> ${resolved.canonicalModel}${rollbackNote}`,
+        message: `Switched model/runtime: ${previousModel} -> ${resolved.canonicalModel}${rollbackNote}${contextNote}`,
         metadata: {
           fromModel: previousModel,
           toModel: resolved.canonicalModel,
+          preservedNativeSession,
+          handoffPrepared: Boolean(pendingHandoffContext),
           restoredFiles: rollback.restoredFiles.length,
           deletedFiles: rollback.deletedFiles.length,
           removedNativeFiles: removedNativeFiles.length,
@@ -407,6 +619,8 @@ export class ModelSwitchService {
       previousModel,
       canonicalModel: resolved.canonicalModel,
       wasRunning,
+      preservedNativeSession,
+      handoffPrepared: Boolean(pendingHandoffContext),
       rollback,
       removedNativeFiles,
       prunedTranscriptRows,

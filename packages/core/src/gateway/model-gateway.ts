@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   deepMergePlainObjects,
   parseModelRef,
+  parseStructuredUpstreamError,
   resolveProviderModelConfig,
   resolveReasoningRequestParams,
   type GatewayTimeoutSettings,
@@ -18,6 +19,7 @@ import {
 } from "./upstream-http.js";
 
 export interface GatewayModelHealthEntry {
+  harnessId?: string;
   providerId: string;
   modelId: string;
   status: "healthy" | "degraded" | "unhealthy";
@@ -29,6 +31,8 @@ export interface GatewayModelHealthEntry {
   lastSuccessAt?: number;
   lastErrorAt?: number;
   lastError?: string;
+  errorType?: string;
+  cooldownUntil?: number;
 }
 
 export interface GatewayTokenMeta {
@@ -906,6 +910,7 @@ export class ModelGateway {
   private readonly modelHealth = new Map<
     string,
     {
+      harnessId?: string;
       providerId: string;
       modelId: string;
       successCount: number;
@@ -916,6 +921,8 @@ export class ModelGateway {
       lastSuccessAt?: number;
       lastErrorAt?: number;
       lastError?: string;
+      errorType?: string;
+      cooldownUntil?: number;
     }
   >();
 
@@ -943,11 +950,22 @@ export class ModelGateway {
     this.retryBaseDelayMs = Math.max(0, Math.round(options.retryBaseDelayMs ?? 750));
   }
 
-  private recordHealthSuccess(providerId: string, modelId: string, latencyMs: number): void {
-    const key = `${providerId}/${modelId}`;
+  recordHealthSuccess(
+    providerId: string,
+    modelId: string,
+    latencyMs: number,
+    opts?: { harnessId?: string },
+  ): void {
+    const cleanProv = providerId.trim() || "default";
+    const cleanModel = modelId.trim() || "default";
+    const cleanHarness = opts?.harnessId?.trim() || undefined;
+    const key = cleanHarness
+      ? `${cleanHarness}:${cleanProv}/${cleanModel}`
+      : `${cleanProv}/${cleanModel}`;
     const prev = this.modelHealth.get(key) ?? {
-      providerId,
-      modelId,
+      ...(cleanHarness ? { harnessId: cleanHarness } : {}),
+      providerId: cleanProv,
+      modelId: cleanModel,
       successCount: 0,
       errorCount: 0,
       consecutiveErrors: 0,
@@ -959,37 +977,69 @@ export class ModelGateway {
     prev.totalLatencyMs += safeLatency;
     prev.lastLatencyMs = safeLatency;
     prev.lastSuccessAt = Date.now();
+    prev.cooldownUntil = undefined;
+    prev.errorType = undefined;
     this.modelHealth.set(key, prev);
   }
 
-  private recordHealthFailure(providerId: string, modelId: string, errorMessage: string): void {
-    const key = `${providerId}/${modelId}`;
+  recordHealthFailure(
+    providerId: string,
+    modelId: string,
+    errorMessage: string,
+    opts?: {
+      harnessId?: string;
+      status?: number;
+      cooldownMs?: number;
+      errorType?: string;
+    },
+  ): void {
+    const cleanProv = providerId.trim() || "default";
+    const cleanModel = modelId.trim() || "default";
+    const cleanHarness = opts?.harnessId?.trim() || undefined;
+    const key = cleanHarness
+      ? `${cleanHarness}:${cleanProv}/${cleanModel}`
+      : `${cleanProv}/${cleanModel}`;
+    const parsed = parseStructuredUpstreamError(errorMessage, opts?.status);
     const prev = this.modelHealth.get(key) ?? {
-      providerId,
-      modelId,
+      ...(cleanHarness ? { harnessId: cleanHarness } : {}),
+      providerId: cleanProv,
+      modelId: cleanModel,
       successCount: 0,
       errorCount: 0,
       consecutiveErrors: 0,
       totalLatencyMs: 0,
     };
+    const now = Date.now();
     prev.errorCount += 1;
     prev.consecutiveErrors += 1;
-    prev.lastErrorAt = Date.now();
-    prev.lastError = errorMessage.slice(0, 280);
+    prev.lastErrorAt = now;
+    prev.lastError = parsed.cleanMessage.slice(0, 280);
+    const resolvedErrorType = opts?.errorType ?? parsed.errorType;
+    if (resolvedErrorType) {
+      prev.errorType = resolvedErrorType;
+    }
+    const effectiveCooldownMs =
+      opts?.cooldownMs ?? (parsed.isHardQuota ? 300_000 : opts?.status === 429 ? 30_000 : 0);
+    if (effectiveCooldownMs > 0) {
+      prev.cooldownUntil = Math.max(prev.cooldownUntil ?? 0, now + effectiveCooldownMs);
+    }
     this.modelHealth.set(key, prev);
   }
 
-  /** Returns rolling runtime health & latency telemetry across observed provider/model pairs. */
+  /** Returns rolling runtime health & latency telemetry across observed provider/model pairs (Gateway + external Harnesses). */
   getHealthSnapshot(): GatewayModelHealthEntry[] {
+    const now = Date.now();
     const out: GatewayModelHealthEntry[] = [];
     for (const entry of this.modelHealth.values()) {
+      const inCooldown = entry.cooldownUntil !== undefined && entry.cooldownUntil > now;
       const status: GatewayModelHealthEntry["status"] =
-        entry.consecutiveErrors >= 3
+        entry.consecutiveErrors >= 3 || inCooldown
           ? "unhealthy"
           : entry.consecutiveErrors > 0
             ? "degraded"
             : "healthy";
       out.push({
+        ...(entry.harnessId ? { harnessId: entry.harnessId } : {}),
         providerId: entry.providerId,
         modelId: entry.modelId,
         status,
@@ -1003,9 +1053,60 @@ export class ModelGateway {
         ...(entry.lastSuccessAt !== undefined ? { lastSuccessAt: entry.lastSuccessAt } : {}),
         ...(entry.lastErrorAt !== undefined ? { lastErrorAt: entry.lastErrorAt } : {}),
         ...(entry.lastError ? { lastError: entry.lastError } : {}),
+        ...(entry.errorType ? { errorType: entry.errorType } : {}),
+        ...(inCooldown && entry.cooldownUntil !== undefined
+          ? { cooldownUntil: entry.cooldownUntil }
+          : {}),
       });
     }
     return out;
+  }
+
+  private sendNormalizedUpstreamError(
+    res: ServerResponse,
+    upstreamStatus: number,
+    rawBody: string,
+    upstreamKey?: string,
+  ): {
+    effectiveStatus: number;
+    isHardQuota: boolean;
+    cleanMessage: string;
+    errorType?: string;
+    errorCode?: string;
+  } {
+    const redacted = redactSecret(rawBody, upstreamKey);
+    const parsed = parseStructuredUpstreamError(redacted, upstreamStatus);
+    // Map non-retryable hard quota 429s to HTTP 402 so downstream harness SDKs (pi-ai/OpenAI/Anthropic)
+    // fail fast in <1s instead of burning minutes on futile exponential 429 backoff.
+    const effectiveStatus = parsed.isHardQuota && upstreamStatus === 429 ? 402 : upstreamStatus;
+    const retryable =
+      !parsed.isHardQuota &&
+      (upstreamStatus === 429 || upstreamStatus >= 500 || upstreamStatus === 408);
+
+    if (!res.writableEnded) {
+      sendJson(res, effectiveStatus, {
+        error: {
+          message: parsed.cleanMessage || `Upstream HTTP ${upstreamStatus}`,
+          type:
+            parsed.errorType ??
+            (parsed.isHardQuota
+              ? "insufficient_quota"
+              : upstreamStatus === 429
+                ? "rate_limit_error"
+                : "upstream_error"),
+          ...(parsed.errorCode ? { code: parsed.errorCode } : {}),
+          upstream_status: upstreamStatus,
+          retryable,
+        },
+      });
+    }
+    return {
+      effectiveStatus,
+      isHardQuota: parsed.isHardQuota,
+      cleanMessage: parsed.cleanMessage,
+      ...(parsed.errorType ? { errorType: parsed.errorType } : {}),
+      ...(parsed.errorCode ? { errorCode: parsed.errorCode } : {}),
+    };
   }
 
   /** Resolves the live single-source timeout policy shared by ModelGateway and DSH projections. */
@@ -1343,17 +1444,28 @@ export class ModelGateway {
       if (!upstreamRes.ok) {
         if (headerTimer) clearTimeout(headerTimer);
         const errText = redactSecret(await upstreamRes.text(), upstreamKey);
-        this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errText || upstreamRes.statusText}`);
-        if (sessionId && (upstreamRes.status === 429 || upstreamRes.status >= 500 || upstreamRes.status === 408)) {
+        const normalized = this.sendNormalizedUpstreamError(
+          res,
+          upstreamRes.status,
+          errText || upstreamRes.statusText,
+          upstreamKey,
+        );
+        this.recordHealthFailure(profile.id, modelId, normalized.cleanMessage, {
+          status: upstreamRes.status,
+          ...(normalized.errorType ? { errorType: normalized.errorType } : {}),
+          ...(normalized.isHardQuota ? { cooldownMs: 300_000 } : {}),
+        });
+        if (
+          sessionId &&
+          !normalized.isHardQuota &&
+          (upstreamRes.status === 429 || upstreamRes.status >= 500 || upstreamRes.status === 408)
+        ) {
           this.emitSessionActivity({
             sessionId,
             providerId: profile.id,
             modelId,
             phase: "retryable_error",
           });
-        }
-        if (!res.writableEnded) {
-          sendJson(res, upstreamRes.status, { error: errText || upstreamRes.statusText });
         }
         return;
       }
@@ -1629,7 +1741,7 @@ export class ModelGateway {
       reasoningPatch,
     });
     if ("errorStatus" in result) {
-      sendJson(res, result.errorStatus, { error: redactSecret(result.errorMessage, upstreamKey) });
+      this.sendNormalizedUpstreamError(res, result.errorStatus, result.errorMessage, upstreamKey);
       return;
     }
     if (sessionId && (result.inputTokens > 0 || result.outputTokens > 0)) {
@@ -1702,7 +1814,7 @@ export class ModelGateway {
       reasoningPatch,
     });
     if ("errorStatus" in result) {
-      sendJson(res, result.errorStatus, { error: redactSecret(result.errorMessage, upstreamKey) });
+      this.sendNormalizedUpstreamError(res, result.errorStatus, result.errorMessage, upstreamKey);
       return;
     }
     if (sessionId && (result.inputTokens > 0 || result.outputTokens > 0)) {
@@ -1906,7 +2018,9 @@ export class ModelGateway {
     );
     if (!upstreamRes.ok) {
       const errMsg = await upstreamRes.text();
-      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      this.recordHealthFailure(profile.id, modelId, errMsg || upstreamRes.statusText, {
+        status: upstreamRes.status,
+      });
       return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
     this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);
@@ -2098,7 +2212,9 @@ export class ModelGateway {
     );
     if (!upstreamRes.ok) {
       const errMsg = await upstreamRes.text();
-      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      this.recordHealthFailure(profile.id, modelId, errMsg || upstreamRes.statusText, {
+        status: upstreamRes.status,
+      });
       return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
     this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);
@@ -2268,7 +2384,9 @@ export class ModelGateway {
     );
     if (!upstreamRes.ok) {
       const errMsg = await upstreamRes.text();
-      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      this.recordHealthFailure(profile.id, modelId, errMsg || upstreamRes.statusText, {
+        status: upstreamRes.status,
+      });
       return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
     this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);
@@ -2426,7 +2544,9 @@ export class ModelGateway {
     );
     if (!upstreamRes.ok) {
       const errMsg = await upstreamRes.text();
-      this.recordHealthFailure(profile.id, modelId, `HTTP ${upstreamRes.status}: ${errMsg}`);
+      this.recordHealthFailure(profile.id, modelId, errMsg || upstreamRes.statusText, {
+        status: upstreamRes.status,
+      });
       return { errorStatus: upstreamRes.status, errorMessage: errMsg };
     }
     this.recordHealthSuccess(profile.id, modelId, Date.now() - startedAt);

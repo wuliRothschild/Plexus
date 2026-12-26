@@ -11,6 +11,13 @@ import {
   type DaemonEndpoint,
 } from "./daemon-client.js";
 import {
+  DEFAULT_MCP_HTTP_TIMEOUT_MS,
+  DEFAULT_MCP_MAX_RESPONSE_BYTES,
+  DaemonTransportError,
+  guardMcpFrameText,
+  requestDaemonHttp,
+} from "./http-transport.js";
+import {
   routeBridgeAction,
   routeGroupAction,
   routeKanbanAction,
@@ -33,7 +40,16 @@ import {
   WORKFLOW_TOOL_SCHEMA,
 } from "./tool-schemas.js";
 
-export { discoverDaemonEndpoint, ensureDaemonEndpoint, type DaemonEndpoint };
+export {
+  DEFAULT_MCP_HTTP_TIMEOUT_MS,
+  DEFAULT_MCP_MAX_RESPONSE_BYTES,
+  DaemonTransportError,
+  discoverDaemonEndpoint,
+  ensureDaemonEndpoint,
+  guardMcpFrameText,
+  requestDaemonHttp,
+  type DaemonEndpoint,
+};
 
 const UI_CARDS = [
   { uri: "ui://plexus/workflow-card", file: "workflow-card.html", title: "Plexus Dynamic Workflow" },
@@ -60,24 +76,25 @@ async function forwardDaemon(
   [method, path, body]: DaemonHttpRoute,
 ): Promise<string> {
   const { url, token } = await endpoint();
-  const res = await fetch(`${url}${path}`, {
+  const res = await requestDaemonHttp({
+    url,
+    token,
     method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    path,
+    ...(body !== undefined ? { body } : {}),
+    timeoutMs: DEFAULT_MCP_HTTP_TIMEOUT_MS,
   });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`Daemon ${method} ${path} -> ${res.status}: ${text}`);
-  return text || "{}";
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`Daemon ${method} ${path} -> ${res.status}: ${res.text}`);
+  }
+  return res.text || "{}";
 }
 
 export function createPlexusMcpServer(
   getEndpoint: () => DaemonEndpoint | Promise<DaemonEndpoint> = () => ensureDaemonEndpoint(),
 ): McpServer {
   const server = new McpServer({ name: "plexus", version: PLEXUS_VERSION });
-  const textOk = (data: string) => ({ content: [{ type: "text" as const, text: data }] });
+  const textOk = (data: string) => ({ content: [{ type: "text" as const, text: guardMcpFrameText(data) }] });
   const q = (val?: string) => (val ? encodeURIComponent(val) : "");
 
   for (const card of UI_CARDS) {

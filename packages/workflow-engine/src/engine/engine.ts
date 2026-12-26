@@ -18,6 +18,7 @@
  * `instancePhases` 表。
  */
 
+import { canonicalJson } from "./hash.js";
 import { ImportedWorldQueue, matchImportedActor } from "./imported-cache.js";
 import type { ArtifactContentOp, ArtifactPresetOp } from "../facade/registry.js";
 import { AskScheduler, type SchedulerHost } from "./scheduler.js";
@@ -165,6 +166,9 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
   private readonly artifacts = new Map<string, ArtifactIdState>();
   /** 累计 token 用量（观察面：只记账、只广播，永远不会让 run 失败）。 */
   private spentTokens = 0;
+  /** 本 run 先前生命周期已落盘过的 actor-created 与 node-settled 实例集合，防止 resume 重复膨胀 dwf_event。 */
+  private readonly previouslyRecordedActors = new Set<string>();
+  private readonly previouslySettledNodes = new Set<string>();
   private runSettled = false;
   private runFailure?: WorkflowError;
 
@@ -307,6 +311,16 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
       // resume：次序闸、actor 的已记录 ask 数、报告计数与产物状态从 journal 恢复（engine-resume.ts）。
       ({ replaySettleOrder: this.replaySettleOrder, reportTally: this.reportTally } =
         restoreFromJournal(this.state, this.scheduler));
+      for (const { event } of this.journal.listEvents(this.runId, {
+        types: ["actor-created", "node-settled"],
+        reportItems: { limit: 0 },
+      })) {
+        if (event.type === "actor-created") {
+          this.previouslyRecordedActors.add(refToString(event.actor));
+        } else if (event.type === "node-settled") {
+          this.previouslySettledNodes.add(refToString(event.instance));
+        }
+      }
       // 用量从记录恢复（跨生命周期连续）。
       this.spentTokens = existing.spentTokens;
       // 修订 run 的崩溃恢复：导入表被整表重建，而「门是否已关」不落库——从事件精确恢复。
@@ -392,6 +406,10 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
     // （前者由 ensureSession 写、后者由宿主侧的 runtime 工厂写）。这里必须把既有值原样带过去，
     // 否则 replay 命中同一 (siteId, ordinal) 时会把两者抹成空。
     const existing = this.journal.getActor(this.runId, siteId, ordinal);
+    const unchangedExisting =
+      existing !== undefined &&
+      existing.name === name &&
+      canonicalJson(existing.persona) === canonicalJson(spec);
     this.journal.putActor({
       runId: this.runId,
       siteId,
@@ -401,7 +419,12 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
       sessionId: existing?.sessionId,
       resolvedModel: existing?.resolvedModel,
     });
-    this.record({ type: "actor-created", actor: ref, name, persona: spec });
+    // Same-run resume replay: skip appending duplicate actor-created (and its multi-KB persona.system)
+    // to dwf_event when this exact (siteId, ordinal) was already recorded in an earlier life.
+    if (!unchangedExisting || !this.previouslyRecordedActors.has(id)) {
+      this.previouslyRecordedActors.add(id);
+      this.record({ type: "actor-created", actor: ref, name, persona: spec });
+    }
     return id;
   }
 
@@ -702,6 +725,19 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
    */
   private record(event: RunEvent): void {
     const stamped = stampBirthPhase(event, this.instancePhases);
+    if (
+      stamped.type === "node-settled" &&
+      stamped.cached === true &&
+      this.previouslySettledNodes.has(refToString(stamped.instance))
+    ) {
+      // Already durably settled in an earlier life of this same run: emit for live in-process
+      // observers without duplicating dwf_event rows across repeated resumes.
+      this.driver.emit(stamped);
+      return;
+    }
+    if (stamped.type === "node-settled") {
+      this.previouslySettledNodes.add(refToString(stamped.instance));
+    }
     this.journal.appendEvent(this.runId, stamped);
     this.driver.emit(stamped);
   }

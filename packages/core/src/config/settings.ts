@@ -3,12 +3,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import {
   BridgeRuntimeSettingsSchema,
+  DatabaseRetentionSettingsSchema,
   defaultPersistedAppSettings,
   GatewayTimeoutSettingsSchema,
   HandoffPolicySchema,
   PersistedAppSettingsSchema,
   SubagentRoutingPolicySchema,
   type BridgeRuntimeSettings,
+  type DatabaseRetentionSettings,
   type GatewayTimeoutSettings,
   type HandoffPolicy,
   type PersistedAppSettings,
@@ -79,6 +81,13 @@ export class AppSettingsStore {
   updateGateway(policy: GatewayTimeoutSettings): GatewayTimeoutSettings {
     const validated = GatewayTimeoutSettingsSchema.parse(policy);
     this.current = { ...this.current, gateway: validated };
+    this.persist();
+    return validated;
+  }
+
+  updateRetention(policy: DatabaseRetentionSettings): DatabaseRetentionSettings {
+    const validated = DatabaseRetentionSettingsSchema.parse(policy);
+    this.current = { ...this.current, retention: validated };
     this.persist();
     return validated;
   }

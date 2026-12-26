@@ -21,6 +21,30 @@ export const WORKFLOW_TOOL_SCHEMA = {
     .optional()
     .describe("Permission ceiling for workflow-spawned subagents."),
   requestApproval: z.boolean().optional().describe("When true, requests human approval before executing."),
+  includeEvents: z
+    .enum(["full", "summary", "tail", "none"])
+    .optional()
+    .describe("Controls event history returned by action=status (defaults to 'tail' without noisy progress events or persona blobs)."),
+  eventsLimit: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Maximum number of recent events returned by action=status in 'tail' or 'summary' mode (default 80)."),
+  afterSeq: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("Return workflow events strictly after this journal sequence on action=status."),
+  includeScript: z
+    .boolean()
+    .optional()
+    .describe("Include full scriptText in action=status response (defaults to false to keep MCP payloads compact)."),
+  includeGraph: z
+    .boolean()
+    .optional()
+    .describe("Include full static graph layout in action=status response (defaults to false in MCP)."),
   args: z.record(z.unknown()).optional().describe("Runtime JSON arguments passed to the workflow script."),
 };
 
@@ -204,18 +228,32 @@ export const BRIDGE_TOOL_SCHEMA = {
   systemPrompt: z.string().optional().describe("Optional additional system prompt appended for the subagent."),
   caller: z.string().optional().describe("Optional caller identity override (auto-detected from host environment by default)."),
   status: z.string().optional().describe("Filter tasks by status on action=status (queued, running, idle, waiting, failed, interrupted, cancelled)."),
+  activeOnly: z
+    .boolean()
+    .optional()
+    .describe("On action=status: return only active tasks (queued, running, waiting) instead of historical completed tasks."),
+  limit: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("On action=status: maximum number of tasks returned (default 20, prioritizing active and most recent tasks)."),
+  compact: z
+    .boolean()
+    .optional()
+    .describe("On action=models: deduplicate shared provider models across harnesses for a compact response (defaults to true in MCP)."),
   timeoutMs: z
     .number()
     .int()
     .nonnegative()
     .optional()
-    .describe("Per-turn wall-clock timeout in ms on spawn/run/send (0 = unlimited, default), or wait timeout in ms on action=wait."),
+    .describe("Per-turn wall-clock timeout in ms on spawn/run/send (0 = unlimited, default), or wait timeout in ms on action=wait (capped at 120000ms per MCP call, returning status='pending' with live progress when still running)."),
   waitTimeoutMs: z
     .number()
     .int()
     .nonnegative()
     .optional()
-    .describe("Max ms to block inside action=run before returning current status (default 300000)."),
+    .describe("Max ms to block inside action=run before returning current status (capped at 120000ms per MCP call)."),
   waitAll: z
     .boolean()
     .optional()

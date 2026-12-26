@@ -1,8 +1,15 @@
-import { resolveCallerFromEnv } from "@plexus/protocol";
+import { MAX_MCP_WAIT_MS, resolveCallerFromEnv } from "@plexus/protocol";
 
 export type DaemonHttpRoute = [method: string, path: string, payload?: unknown];
 
 const enc = (val?: string): string => (val ? encodeURIComponent(val) : "");
+
+function clampMcpWaitMs(requested?: number): number {
+  if (requested === undefined || !Number.isFinite(requested) || requested <= 0) {
+    return MAX_MCP_WAIT_MS;
+  }
+  return Math.max(1, Math.min(Math.round(requested), MAX_MCP_WAIT_MS));
+}
 
 function buildQuery(params: Record<string, string | number | undefined>): string {
   const parts: string[] = [];
@@ -25,14 +32,26 @@ export function routeWorkflowAction(input: {
   fallbackModels?: string[];
   permissionPolicy?: "ask" | "auto-edit" | "full-auto" | "read-only";
   requestApproval?: boolean;
+  includeEvents?: "full" | "summary" | "tail" | "none";
+  eventsLimit?: number;
+  afterSeq?: number;
+  includeScript?: boolean;
+  includeGraph?: boolean;
   args?: Record<string, unknown>;
 }): DaemonHttpRoute {
   const id = enc(input.runId);
+  const statusQuery = buildQuery({
+    includeEvents: input.includeEvents ?? "tail",
+    eventsLimit: input.eventsLimit ?? 80,
+    afterSeq: input.afterSeq,
+    includeScript: input.includeScript ? "1" : "0",
+    includeGraph: input.includeGraph ? "1" : "0",
+  });
   const map: Record<string, DaemonHttpRoute> = {
     prepare: ["POST", "/api/workflows/prepare", input],
     launch: ["POST", "/api/workflows/launch", input],
     list: ["GET", "/api/workflows"],
-    status: ["GET", `/api/workflows/${id}`],
+    status: ["GET", `/api/workflows/${id}${statusQuery}`],
     resume: ["POST", `/api/workflows/${id}/resume`, input],
     amend: ["POST", `/api/workflows/${id}/amend`, input],
     fill_hole: ["POST", `/api/workflows/${id}/holes/${enc(input.holeSiteId)}/fill`, { body: input.body }],
@@ -234,7 +253,7 @@ export function routeMessageAction(
           ...(input.target ? { target: input.target } : {}),
           ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
           ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: clampMcpWaitMs(input.timeoutMs) } : {}),
         },
       ];
     case "read":
@@ -408,6 +427,9 @@ export function routeBridgeAction(
     systemPrompt?: string;
     caller?: string;
     status?: string;
+    activeOnly?: boolean;
+    limit?: number;
+    compact?: boolean;
     timeoutMs?: number;
     waitTimeoutMs?: number;
     waitAll?: boolean;
@@ -444,7 +466,7 @@ export function routeBridgeAction(
           ...(input.effort ? { effort: input.effort } : {}),
           ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-          ...(input.waitTimeoutMs !== undefined ? { waitTimeoutMs: input.waitTimeoutMs } : {}),
+          waitTimeoutMs: clampMcpWaitMs(input.waitTimeoutMs),
         },
       ];
     case "spawn":
@@ -477,19 +499,23 @@ export function routeBridgeAction(
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
       ];
-    case "wait":
+    case "wait": {
+      const effectiveWaitMs = clampMcpWaitMs(input.timeoutMs);
       return [
         "POST",
         "/api/bridge/wait",
         {
           caller,
           ...(input.taskIds ? { taskIds: input.taskIds } : {}),
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          timeoutMs: effectiveWaitMs,
+          ...(input.timeoutMs !== undefined ? { requestedTimeoutMs: input.timeoutMs } : {}),
+          pendingOnTimeout: true,
           ...(input.waitAll !== undefined ? { waitAll: input.waitAll } : {}),
           includeResults: input.includeResults ?? true,
           ...(input.consumeInbox !== undefined ? { consumeInbox: input.consumeInbox } : {}),
         },
       ];
+    }
     case "inbox":
       return [
         "POST",
@@ -515,7 +541,16 @@ export function routeBridgeAction(
       if (input.taskId || input.name) {
         return ["GET", `/api/bridge/tasks/${taskRef}${buildQuery({ caller })}`];
       }
-      return ["GET", `/api/bridge/tasks${buildQuery({ caller, status: input.status })}`];
+      return [
+        "GET",
+        `/api/bridge/tasks${buildQuery({
+          caller,
+          status: input.status,
+          taskIds: input.taskIds && input.taskIds.length > 0 ? input.taskIds.join(",") : undefined,
+          activeOnly: input.activeOnly ? "1" : undefined,
+          limit: input.limit ?? 20,
+        })}`,
+      ];
     case "result":
       return ["GET", `/api/bridge/tasks/${taskRef}/result${buildQuery({ caller })}`];
     case "cancel":
@@ -564,7 +599,14 @@ export function routeBridgeAction(
         `/api/bridge/pending${buildQuery({ caller, maxLines: input.maxLines })}`,
       ];
     case "models":
-      return ["GET", `/api/models/catalog?refresh=${input.refresh ? "1" : "0"}`];
+      return [
+        "GET",
+        `/api/models/catalog${buildQuery({
+          refresh: input.refresh ? "1" : "0",
+          harnessId: input.harnessId,
+          compact: input.compact === false ? "0" : "1",
+        })}`,
+      ];
     case "gc":
       return [
         "POST",
@@ -757,7 +799,7 @@ export function routeGroupAction(
             ? { sinceSeq: input.sinceSeq ?? input.afterSeq }
             : {}),
           ...(input.mentionsOnly !== undefined ? { mentionsOnly: input.mentionsOnly } : {}),
-          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: clampMcpWaitMs(input.timeoutMs) } : {}),
         },
       ];
     case "pause":

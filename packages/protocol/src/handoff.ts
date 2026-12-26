@@ -135,6 +135,56 @@ export const HandoffPolicySchema = z
   });
 export type HandoffPolicy = z.infer<typeof HandoffPolicySchema>;
 
+export const DEFAULT_DB_BUS_EVENT_MAX_ROWS = 50_000;
+export const DEFAULT_DB_BUS_EVENT_MAX_AGE_DAYS = 7;
+export const DEFAULT_DB_SESSION_EVENT_MAX_ROWS = 50_000;
+export const DEFAULT_DB_SESSION_EVENT_MAX_AGE_DAYS = 30;
+export const DEFAULT_DB_MAX_TOOL_RESULT_BYTES = 65_536;
+export const DEFAULT_DB_MAX_BUS_PAYLOAD_BYTES = 262_144;
+
+export const DatabaseRetentionSettingsSchema = z
+  .object({
+    busEventMaxRows: z.number().int().min(100).max(5_000_000).default(DEFAULT_DB_BUS_EVENT_MAX_ROWS),
+    busEventMaxAgeDays: z.number().int().min(1).max(365).default(DEFAULT_DB_BUS_EVENT_MAX_AGE_DAYS),
+    sessionEventMaxRows: z
+      .number()
+      .int()
+      .min(100)
+      .max(5_000_000)
+      .default(DEFAULT_DB_SESSION_EVENT_MAX_ROWS),
+    sessionEventMaxAgeDays: z
+      .number()
+      .int()
+      .min(1)
+      .max(365)
+      .default(DEFAULT_DB_SESSION_EVENT_MAX_AGE_DAYS),
+    maxToolResultBytes: z
+      .number()
+      .int()
+      .min(1_024)
+      .max(4_194_304)
+      .default(DEFAULT_DB_MAX_TOOL_RESULT_BYTES),
+    maxBusPayloadBytes: z
+      .number()
+      .int()
+      .min(4_096)
+      .max(8_388_608)
+      .default(DEFAULT_DB_MAX_BUS_PAYLOAD_BYTES),
+  })
+  .strict();
+export type DatabaseRetentionSettings = z.infer<typeof DatabaseRetentionSettingsSchema>;
+
+export function defaultDatabaseRetentionSettings(): DatabaseRetentionSettings {
+  return {
+    busEventMaxRows: DEFAULT_DB_BUS_EVENT_MAX_ROWS,
+    busEventMaxAgeDays: DEFAULT_DB_BUS_EVENT_MAX_AGE_DAYS,
+    sessionEventMaxRows: DEFAULT_DB_SESSION_EVENT_MAX_ROWS,
+    sessionEventMaxAgeDays: DEFAULT_DB_SESSION_EVENT_MAX_AGE_DAYS,
+    maxToolResultBytes: DEFAULT_DB_MAX_TOOL_RESULT_BYTES,
+    maxBusPayloadBytes: DEFAULT_DB_MAX_BUS_PAYLOAD_BYTES,
+  };
+}
+
 export const PersistedAppSettingsSchema = z
   .object({
     handoff: HandoffPolicySchema.default({
@@ -144,6 +194,7 @@ export const PersistedAppSettingsSchema = z
     subagentRouting: SubagentRoutingPolicySchema.default(defaultSubagentRoutingPolicy()),
     bridge: BridgeRuntimeSettingsSchema.default(defaultBridgeRuntimeSettings()),
     gateway: GatewayTimeoutSettingsSchema.default(defaultGatewayTimeoutSettings()),
+    retention: DatabaseRetentionSettingsSchema.default(defaultDatabaseRetentionSettings()),
   })
   .strict();
 export type PersistedAppSettings = z.infer<typeof PersistedAppSettingsSchema>;
@@ -157,6 +208,7 @@ export function defaultPersistedAppSettings(): PersistedAppSettings {
     subagentRouting: defaultSubagentRoutingPolicy(),
     bridge: defaultBridgeRuntimeSettings(),
     gateway: defaultGatewayTimeoutSettings(),
+    retention: defaultDatabaseRetentionSettings(),
   };
 }
 

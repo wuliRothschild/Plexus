@@ -37,15 +37,32 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
       if (ctx.pathname === "/api/bridge/tasks" && ctx.method === "GET") {
         const caller = ctx.url.searchParams.get("caller") ?? undefined;
         const status = (ctx.url.searchParams.get("status") ?? undefined) as BridgeTaskStatus | undefined;
+        const taskIdsParam = ctx.url.searchParams.get("taskIds");
+        const taskIds = taskIdsParam
+          ? taskIdsParam
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const activeOnlyParam = ctx.url.searchParams.get("activeOnly");
+        const activeOnly = activeOnlyParam === "1" || activeOnlyParam === "true";
         const limitRaw = ctx.url.searchParams.get("limit");
-        const limit = limitRaw ? Number(limitRaw) : undefined;
+        const parsedLimit = limitRaw !== null ? Number(limitRaw) : undefined;
+        const limit =
+          parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+            ? Math.floor(parsedLimit)
+            : 20;
+        const summary = service.listTasksSummary({
+          ...(caller ? { caller } : {}),
+          ...(status ? { status } : {}),
+          ...(taskIds && taskIds.length > 0 ? { taskIds } : {}),
+          ...(activeOnly ? { activeOnly: true } : {}),
+          limit,
+          truncatePreviews: true,
+        });
         ctx.sendJson(200, {
           ok: true,
-          tasks: service.listTasks({
-            ...(caller ? { caller } : {}),
-            ...(status ? { status } : {}),
-            ...(limit && Number.isFinite(limit) ? { limit } : {}),
-          }),
+          ...summary,
         });
         return true;
       }
@@ -88,7 +105,7 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
       }
 
       if (ctx.pathname === "/api/bridge/gc" && ctx.method === "POST") {
-        const body = await ctx.readJsonBody<{ caller?: string; olderThanMs?: number }>();
+        const body = await ctx.readJsonBody<{ caller?: string; olderThanMs?: number; vacuum?: boolean }>();
         const res = service.gc(body);
         ctx.sendJson(200, { ok: true, ...res });
         return true;

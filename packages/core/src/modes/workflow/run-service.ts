@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   WORKFLOW_RUNS_LIMITS,
   classifyRuntimeError,
@@ -481,15 +481,35 @@ export class WorkflowRunService {
     const resolvedPermissionPolicy =
       input.permissionPolicy ?? this.daemon.getInheritedHostPermissionPolicy();
 
-    // Clear matching pending approvals once the workflow is confirmed and launched.
-    for (const appr of this.listPendingApprovalsByScriptHash(prepared.scriptHash)) {
+    // Clear matching pending approvals once the workflow is confirmed and launched —
+    // including approvals from the same workspace+name or same workspace+parentSessionId
+    // when the lead agent slightly tweaked the draft script before calling launch().
+    const normLaunchCwd = resolve(input.cwd).toLowerCase();
+    const normLaunchName = input.name?.trim().toLowerCase() || undefined;
+    const matchedApprovals = new Map<string, PendingWorkflowApproval>();
+    for (const appr of this.listPendingApprovals()) {
+      const sameHash = appr.scriptHash === prepared.scriptHash;
+      const sameCwd = resolve(appr.cwd).toLowerCase() === normLaunchCwd;
+      const sameName = Boolean(
+        sameCwd && normLaunchName && appr.name?.trim().toLowerCase() === normLaunchName,
+      );
+      const sameParent = Boolean(
+        sameCwd &&
+          resolvedParentSessionId &&
+          appr.parentSessionId?.trim() === resolvedParentSessionId,
+      );
+      if (sameHash || sameName || sameParent) {
+        matchedApprovals.set(appr.approvalId, appr);
+      }
+    }
+    for (const appr of matchedApprovals.values()) {
       this.deletePendingApproval(appr.approvalId);
       this.daemon.bus.publish({
         scope: "global",
         type: "workflow.approval_resolved",
         payload: {
           approvalId: appr.approvalId,
-          scriptHash: prepared.scriptHash,
+          scriptHash: appr.scriptHash,
           approved: true,
           ...(appr.parentSessionId ? { parentSessionId: appr.parentSessionId } : {}),
           ...(appr.name ? { runName: appr.name } : {}),
@@ -958,6 +978,7 @@ export class WorkflowRunService {
         cleanupPlexusOwnedNativeSessionArtifacts({
           harnessId: meta.session.harnessId,
           nativeSessionId: meta.session.nativeSessionId,
+          sessionId,
           plexusOwnedNativeSession: meta.metadata.plexusOwnedNativeSession === true,
           harnessStateDir: this.daemon.paths.harnessStateDir,
         });
@@ -1726,6 +1747,7 @@ export class WorkflowRunService {
           transcripts: this.daemon.transcripts,
           turnRollback: this.daemon.turnRollback,
           providers: this.daemon.providers,
+          gateway: this.daemon.gateway,
           adapters: this.listRegisteredAdapters(),
           pools: this.daemon.pools,
           lanes: this.daemon.lanes,
@@ -1740,7 +1762,20 @@ export class WorkflowRunService {
           permissionPolicy: params.permissionPolicy,
           getHandoffPolicy: () => this.daemon.settings.get().handoff,
           onEmitEvent: (event) => {
-            const stored = lookupStored(event) ?? { sequence: 0, event, timeCreated: Date.now() };
+            const captured = lookupStored(event);
+            if (!captured && event.type === "node-settled" && event.cached === true) {
+              // Non-persisted replay echo for an already-settled node in this run: skip redundant
+              // live bus fan-out when liveProjectionState already carries the settled node.
+              const existingRun = this.liveProjectionState.runs.find((r) => r.runId === params.runId);
+              const alreadySettled = existingRun?.nodes.some(
+                (n) =>
+                  n.siteId === event.instance.siteId &&
+                  n.ordinal === event.instance.ordinal &&
+                  n.phase === "settled",
+              );
+              if (alreadySettled) return;
+            }
+            const stored = captured ?? { sequence: 0, event, timeCreated: Date.now() };
             const env = toProgressEnvelope(params.runId, params.toolCallId, stored, this.daemon.journal, {
               concurrencyCeiling: DEFAULT_WORKFLOW_CONCURRENCY,
               resumedFrom: params.resumedFrom,

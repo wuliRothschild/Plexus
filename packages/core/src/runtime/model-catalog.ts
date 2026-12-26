@@ -304,7 +304,13 @@ export function readKimiConfigModels(
       continue;
     }
 
-    let current: { provider?: string; model?: string; efforts?: string[] } | null = null;
+    let current: {
+      provider?: string;
+      model?: string;
+      efforts?: string[];
+      contextWindow?: number;
+      maxOutputTokens?: number;
+    } | null = null;
     const flush = () => {
       if (!current?.model) return;
       const prov = current.provider || harnessId;
@@ -314,6 +320,10 @@ export function readKimiConfigModels(
         providerId: prov,
         modelId: current.model,
         label: current.model,
+        ...(current.contextWindow !== undefined ? { contextWindow: current.contextWindow } : {}),
+        ...(current.maxOutputTokens !== undefined
+          ? { maxOutputTokens: current.maxOutputTokens }
+          : {}),
         ...(efforts ? { reasoningLevels: efforts } : {}),
         source: "native",
       });
@@ -337,6 +347,18 @@ export function readKimiConfigModels(
       const modelMatch = /^model\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
       if (modelMatch) {
         current.model = modelMatch[1] ?? modelMatch[2];
+        continue;
+      }
+      const ctxMatch = /^(?:max_context_size|context_window|context_length)\s*=\s*(\d+)/.exec(line);
+      if (ctxMatch?.[1]) {
+        const n = Number(ctxMatch[1]);
+        if (Number.isInteger(n) && n > 0) current.contextWindow = n;
+        continue;
+      }
+      const outMatch = /^(?:max_output_tokens|max_tokens)\s*=\s*(\d+)/.exec(line);
+      if (outMatch?.[1]) {
+        const n = Number(outMatch[1]);
+        if (Number.isInteger(n) && n > 0) current.maxOutputTokens = n;
         continue;
       }
       const effMatch = /^support_efforts\s*=\s*\[([^\]]*)\]/.exec(line);
@@ -916,9 +938,194 @@ export class RuntimeModelCatalogService {
       return a.orderIdx - b.orderIdx;
     });
 
+    // Cross-pollinate discovered contextWindow / maxOutputTokens / inputModalities across harnesses
+    // for identical (providerId, modelId) or unambiguous modelId without any hardcoded vendor table.
+    const metaByProvModel = new Map<
+      string,
+      {
+        contextWindow?: number;
+        maxOutputTokens?: number;
+        inputModalities?: RuntimeCatalogModel["inputModalities"];
+      }
+    >();
+    const metaByModelId = new Map<
+      string,
+      {
+        contextWindow?: number;
+        maxOutputTokens?: number;
+        inputModalities?: RuntimeCatalogModel["inputModalities"];
+      }
+    >();
+    const recordMeta = (m: RuntimeCatalogModel) => {
+      const pmKey = `${m.providerId.toLowerCase()}/${m.modelId.toLowerCase()}`;
+      const mKey = m.modelId.toLowerCase();
+      for (const [map, key] of [
+        [metaByProvModel, pmKey],
+        [metaByModelId, mKey],
+      ] as const) {
+        const cur = map.get(key) ?? {};
+        if (cur.contextWindow === undefined && m.contextWindow !== undefined) {
+          cur.contextWindow = m.contextWindow;
+        }
+        if (cur.maxOutputTokens === undefined && m.maxOutputTokens !== undefined) {
+          cur.maxOutputTokens = m.maxOutputTokens;
+        }
+        if (!cur.inputModalities && m.inputModalities && m.inputModalities.length > 0) {
+          cur.inputModalities = m.inputModalities;
+        }
+        if (cur.contextWindow !== undefined || cur.maxOutputTokens !== undefined || cur.inputModalities) {
+          map.set(key, cur);
+        }
+      }
+    };
+    for (const e of entries) {
+      for (const m of e.entry.models) recordMeta(m);
+    }
+
+    const enrichedRuntimes = entries.map((e) => ({
+      ...e.entry,
+      models: e.entry.models.map((m) => {
+        if (m.contextWindow !== undefined && m.maxOutputTokens !== undefined && m.inputModalities) {
+          return m;
+        }
+        const meta =
+          metaByProvModel.get(`${m.providerId.toLowerCase()}/${m.modelId.toLowerCase()}`) ??
+          metaByModelId.get(m.modelId.toLowerCase());
+        if (!meta) return m;
+        return {
+          ...m,
+          ...(m.contextWindow === undefined && meta.contextWindow !== undefined
+            ? { contextWindow: meta.contextWindow }
+            : {}),
+          ...(m.maxOutputTokens === undefined && meta.maxOutputTokens !== undefined
+            ? { maxOutputTokens: meta.maxOutputTokens }
+            : {}),
+          ...(!m.inputModalities && meta.inputModalities
+            ? { inputModalities: meta.inputModalities }
+            : {}),
+        };
+      }),
+    }));
+
     return {
-      runtimes: entries.map((e) => e.entry),
+      runtimes: enrichedRuntimes,
       updatedAt: Date.now(),
     };
   }
+}
+
+export interface CompactCatalogModelSummary {
+  providerId: string;
+  modelId: string;
+  label?: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  inputModalities?: RuntimeCatalogModel["inputModalities"];
+  reasoningLevels?: string[];
+  source: RuntimeCatalogModel["source"];
+}
+
+export interface CompactRuntimeCatalogEntry {
+  harnessId: string;
+  displayName: string;
+  transport?: string;
+  available: boolean;
+  isDefaultExternal: boolean;
+  supportsSharedProviders: boolean;
+  modelCount: number;
+  nativeModels: CompactCatalogModelSummary[];
+  probeError?: string;
+  updatedAt: number;
+}
+
+/**
+ * Formats a `RuntimeModelCatalogResponse` + rolling health snapshot with optional `harnessId`
+ * filtering and `compact` shared-provider deduplication so MCP/CLI callers stay well under
+ * payload budgets while retaining full model capabilities and per-harness health telemetry.
+ */
+export function formatModelCatalogResponse<
+  THealth extends { harnessId?: string; providerId: string; modelId: string },
+>(
+  catalog: RuntimeModelCatalogResponse,
+  health: readonly THealth[],
+  opts: { harnessId?: string; compact?: boolean } = {},
+): Record<string, unknown> {
+  const filterHarness = opts.harnessId?.trim().toLowerCase() || undefined;
+  const filteredRuntimes = filterHarness
+    ? catalog.runtimes.filter((r) => r.harnessId.toLowerCase() === filterHarness)
+    : catalog.runtimes;
+
+  const allowedProviders = new Set<string>();
+  if (filterHarness) {
+    for (const r of filteredRuntimes) {
+      for (const m of r.models) {
+        allowedProviders.add(m.providerId.toLowerCase());
+      }
+    }
+  }
+  const filteredHealth = filterHarness
+    ? health.filter(
+        (h) =>
+          h.harnessId?.toLowerCase() === filterHarness ||
+          (!h.harnessId && allowedProviders.has(h.providerId.toLowerCase())),
+      )
+    : [...health];
+
+  if (!opts.compact) {
+    return {
+      runtimes: filteredRuntimes,
+      updatedAt: catalog.updatedAt,
+      health: filteredHealth,
+    };
+  }
+
+  const sharedProviderMap = new Map<string, CompactCatalogModelSummary>();
+  const compactRuntimes: CompactRuntimeCatalogEntry[] = filteredRuntimes.map((runtime) => {
+    let hasSharedProviders = false;
+    const nativeModels: CompactCatalogModelSummary[] = [];
+
+    for (const m of runtime.models) {
+      const summary: CompactCatalogModelSummary = {
+        providerId: m.providerId,
+        modelId: m.modelId,
+        ...(m.label && m.label !== m.modelId ? { label: m.label } : {}),
+        ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
+        ...(m.maxOutputTokens !== undefined ? { maxOutputTokens: m.maxOutputTokens } : {}),
+        ...(m.inputModalities ? { inputModalities: m.inputModalities } : {}),
+        ...(m.reasoningLevels ? { reasoningLevels: m.reasoningLevels } : {}),
+        source: m.source,
+      };
+      if (m.source === "provider") {
+        hasSharedProviders = true;
+        const key = `${m.providerId.toLowerCase()}/${m.modelId}`;
+        if (!sharedProviderMap.has(key)) {
+          sharedProviderMap.set(key, summary);
+        }
+      } else {
+        nativeModels.push(summary);
+      }
+    }
+
+    return {
+      harnessId: runtime.harnessId,
+      displayName: runtime.displayName,
+      ...(runtime.transport ? { transport: runtime.transport } : {}),
+      available: runtime.available,
+      isDefaultExternal: runtime.isDefaultExternal,
+      supportsSharedProviders: hasSharedProviders,
+      modelCount: runtime.models.length,
+      nativeModels,
+      ...(runtime.probeError ? { probeError: runtime.probeError } : {}),
+      updatedAt: runtime.updatedAt,
+    };
+  });
+
+  return {
+    compact: true,
+    ...(filterHarness ? { harnessId: filterHarness } : {}),
+    runtimes: compactRuntimes,
+    sharedProviderModels: [...sharedProviderMap.values()],
+    health: filteredHealth,
+    updatedAt: catalog.updatedAt,
+  };
 }

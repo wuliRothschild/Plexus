@@ -148,7 +148,11 @@ function writeJsonRpc(child: ChildProcessWithoutNullStreams, msg: Record<string,
   if (child.stdin.destroyed || !child.stdin.writable) {
     throw new Error("Codex app-server stdin is closed");
   }
-  child.stdin.write(`${JSON.stringify(msg)}\n`);
+  child.stdin.write(`${JSON.stringify(msg)}\n`, (err) => {
+    // EPIPE / stream-close errors are handled by child close/error listeners;
+    // swallowing here prevents unhandled 'error' events from crashing the daemon.
+    void err;
+  });
 }
 
 function parseCodexModelsList(raw: unknown, harnessId: string): { models: RuntimeCatalogModel[]; nextCursor?: string } {
@@ -310,6 +314,17 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     const pending = new Map<number, PendingRpc>();
     let nextId = 1;
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("error", () => {});
+    child.once("error", (err) => {
+      for (const entry of pending.values()) entry.reject(err);
+      pending.clear();
+    });
+    child.once("close", (code) => {
+      for (const entry of pending.values()) {
+        entry.reject(new Error(`Codex model/list process closed (code=${code ?? "null"})`));
+      }
+      pending.clear();
+    });
     rl.on("line", (line) => {
       try {
         const msg = JSON.parse(line) as Record<string, unknown>;
@@ -504,6 +519,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     });
 
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("error", () => {});
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -515,11 +531,33 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       } catch {
         return;
       }
-      void this.handleIncomingMessage(state, parsed);
+      void this.handleIncomingMessage(state, parsed).catch((err) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        state.stderrTail.push(`incoming-message-error: ${detail}`);
+        if (state.stderrTail.length > 40) state.stderrTail.shift();
+        const turn = state.activeTurn;
+        if (turn && !turn.settled) {
+          turn.settled = true;
+          state.activeTurn = undefined;
+          const msg = `Codex app-server message handling failed: ${detail}`;
+          turn.resolve({
+            status: "failed",
+            text: turn.text,
+            error: msg,
+            ...classifyRuntimeError(msg),
+          });
+        }
+      });
     });
 
-    child.once("close", (code, signal) => {
+    const finalizeClosedState = (reason: string) => {
+      if (state.closed) return;
       state.closed = true;
+      try {
+        rl.close();
+      } catch {
+        // Ignore readline close errors.
+      }
       if (this.sessions.get(input.sessionId) === state) {
         this.sessions.delete(input.sessionId);
       }
@@ -532,7 +570,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         state.mcpCleanup = undefined;
       }
       for (const entry of state.pendingRpc.values()) {
-        entry.reject(new Error(`Codex app-server closed (code=${code ?? "null"})`));
+        entry.reject(new Error(reason));
       }
       state.pendingRpc.clear();
       for (const ac of state.pendingApprovals.values()) ac.abort();
@@ -542,7 +580,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         turn.settled = true;
         state.activeTurn = undefined;
         const tail = state.stderrTail.slice(-4).join(" | ");
-        const msg = `Codex app-server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "none"})${tail ? `: ${tail}` : ""}`;
+        const msg = `${reason}${tail ? `: ${tail}` : ""}`;
         turn.resolve({
           status: "failed",
           text: turn.text,
@@ -550,6 +588,16 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
           ...classifyRuntimeError(msg),
         });
       }
+    };
+
+    child.once("error", (err) => {
+      finalizeClosedState(`Codex app-server process error: ${err.message}`);
+    });
+
+    child.once("close", (code, signal) => {
+      finalizeClosedState(
+        `Codex app-server exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "none"})`,
+      );
     });
 
     try {

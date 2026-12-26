@@ -21,6 +21,7 @@ import {
   packBridgeInboxItems,
   parseCallerIdentity,
   parseModelRef,
+  parseStructuredUpstreamError,
   type BridgeEventKind,
   type BridgeEventRecord,
   type BridgePermissionTier,
@@ -151,7 +152,10 @@ interface ActiveBridgeRun {
   abortController: AbortController;
   turnTimer?: ReturnType<typeof setTimeout>;
   stallTimer?: ReturnType<typeof setTimeout>;
+  startedAt: number;
   lastProgressAt: number;
+  eventCount: number;
+  lastToolName?: string;
   phase: BridgeRunPhase;
   effort?: string;
   inFlightTools: Map<string, InFlightToolInfo>;
@@ -267,6 +271,10 @@ export interface BridgeWaitTaskSummary {
   modelRef?: string;
   status: BridgeTaskStatus;
   turnsCompleted: number;
+  eventCount?: number;
+  lastToolName?: string;
+  elapsedMs?: number;
+  stalled?: boolean;
   result: string;
   error?: string;
   worktreePath?: string;
@@ -276,13 +284,37 @@ export interface BridgeWaitTaskSummary {
 }
 
 export interface BridgeWaitResult {
-  status: "ready" | "timeout" | "idle_empty";
+  status: "ready" | "pending" | "timeout" | "idle_empty";
+  timedOut?: boolean;
   exitCode: 0 | 3 | 4;
   caller: string;
   count: number;
   lines: string[];
   hint: string;
+  requestedTimeoutMs?: number;
+  effectiveTimeoutMs?: number;
   tasks?: BridgeWaitTaskSummary[];
+}
+
+export interface BridgeTaskListResult {
+  tasks: BridgeTaskRecord[];
+  totalCount: number;
+  returnedCount: number;
+  activeCount: number;
+  truncatedCount: number;
+}
+
+export interface BridgeGcResult {
+  removed: string[];
+  prunedBusEvents: number;
+  prunedSessionEvents: number;
+  prunedBridgeEvents: number;
+  dbSizeBeforeBytes: number;
+  dbSizeAfterBytes: number;
+  walSizeBeforeBytes: number;
+  walSizeAfterBytes: number;
+  walFramesCheckpointed: number;
+  vacuumed: boolean;
 }
 
 export interface BridgeRunResult {
@@ -555,24 +587,148 @@ export class BridgeService {
     return fallbackAlias ? decodeTaskRow(fallbackAlias) : undefined;
   }
 
-  listTasks(opts: { caller?: string; status?: BridgeTaskStatus; limit?: number } = {}): BridgeTaskRecord[] {
+  listTasks(
+    opts: {
+      caller?: string;
+      status?: BridgeTaskStatus;
+      taskIds?: readonly string[];
+      activeOnly?: boolean;
+      limit?: number;
+      truncatePreviews?: boolean;
+    } = {},
+  ): BridgeTaskRecord[] {
+    return this.listTasksSummary(opts).tasks;
+  }
+
+  listTasksSummary(
+    opts: {
+      caller?: string;
+      status?: BridgeTaskStatus;
+      taskIds?: readonly string[];
+      activeOnly?: boolean;
+      limit?: number;
+      truncatePreviews?: boolean;
+    } = {},
+  ): BridgeTaskListResult {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
-    if (opts.caller) {
+    const normalizedCaller = opts.caller ? parseCallerIdentity(opts.caller).raw : undefined;
+    if (normalizedCaller) {
       clauses.push("caller = ?");
-      params.push(parseCallerIdentity(opts.caller).raw);
+      params.push(normalizedCaller);
     }
     if (opts.status) {
       clauses.push("status = ?");
       params.push(opts.status);
+    } else if (opts.activeOnly) {
+      clauses.push("status IN ('queued', 'running', 'waiting')");
     }
+    if (opts.taskIds && opts.taskIds.length > 0) {
+      const resolvedIds = opts.taskIds
+        .map((ref) => this.resolveTask(ref, normalizedCaller)?.taskId ?? ref.trim())
+        .filter(Boolean);
+      if (resolvedIds.length === 0) {
+        return { tasks: [], totalCount: 0, returnedCount: 0, activeCount: 0, truncatedCount: 0 };
+      }
+      clauses.push(`task_id IN (${resolvedIds.map(() => "?").join(", ")})`);
+      params.push(...resolvedIds);
+    }
+
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limitSql = opts.limit ? " LIMIT ?" : "";
-    if (opts.limit) params.push(opts.limit);
+    const countsRow = this.daemon.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_cnt,
+           SUM(CASE WHEN status IN ('queued', 'running', 'waiting') THEN 1 ELSE 0 END) AS active_cnt
+         FROM plexus_bridge_tasks ${where}`,
+      )
+      .get(...params) as { total_cnt?: number; active_cnt?: number } | undefined;
+    const totalCount = Number(countsRow?.total_cnt ?? 0);
+    const activeCount = Number(countsRow?.active_cnt ?? 0);
+
+    const limitVal =
+      opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0
+        ? Math.floor(opts.limit)
+        : undefined;
+    const limitSql = limitVal !== undefined ? " LIMIT ?" : "";
+    const queryParams: SQLInputValue[] =
+      limitVal !== undefined ? [...params, limitVal] : [...params];
     const rows = this.daemon.db
-      .prepare(`SELECT * FROM plexus_bridge_tasks ${where} ORDER BY updated_at DESC${limitSql}`)
-      .all(...params) as unknown as RawBridgeTaskRow[];
-    return rows.map(decodeTaskRow);
+      .prepare(
+        `SELECT * FROM plexus_bridge_tasks ${where}
+         ORDER BY CASE WHEN status IN ('running', 'queued', 'waiting') THEN 0 ELSE 1 END ASC,
+                  updated_at DESC${limitSql}`,
+      )
+      .all(...queryParams) as unknown as RawBridgeTaskRow[];
+
+    const capPreview = (text: string | undefined, maxChars: number): string | undefined => {
+      if (!text || text.length <= maxChars) return text;
+      return `${text.slice(0, maxChars)}... [truncated ${text.length - maxChars} chars; call action='result' for full text]`;
+    };
+
+    const tasks = rows.map((row) => {
+      const decoded = decodeTaskRow(row);
+      if (!opts.truncatePreviews) return decoded;
+      return {
+        ...decoded,
+        ...(decoded.lastResult !== undefined
+          ? { lastResult: capPreview(decoded.lastResult, 600) }
+          : {}),
+        ...(decoded.lastError !== undefined
+          ? { lastError: capPreview(decoded.lastError, 400) }
+          : {}),
+      };
+    });
+
+    return {
+      tasks,
+      totalCount,
+      returnedCount: tasks.length,
+      activeCount,
+      truncatedCount: Math.max(0, totalCount - tasks.length),
+    };
+  }
+
+  private recordTaskModelHealth(
+    task: Pick<BridgeTaskRecord, "sessionId" | "harnessId" | "modelRef" | "effort">,
+    ok: boolean,
+    info: { latencyMs?: number; errorText?: string },
+  ): void {
+    const storedTarget = this.daemon.sessions.get(task.sessionId)?.modelTarget;
+    const target = storedTarget ?? this.buildModelTarget(task.harnessId, task.modelRef, task.effort);
+    const providerId = target.providerId || task.harnessId;
+    const modelId = target.modelId || "default";
+    if (ok) {
+      this.daemon.gateway.recordHealthSuccess(providerId, modelId, info.latencyMs ?? 0, {
+        harnessId: task.harnessId,
+      });
+    } else {
+      const rawErr = info.errorText ?? "Turn failed";
+      const parsed = parseStructuredUpstreamError(rawErr);
+      this.daemon.gateway.recordHealthFailure(providerId, modelId, rawErr, {
+        harnessId: task.harnessId,
+        ...(parsed.httpStatus !== undefined ? { status: parsed.httpStatus } : {}),
+        ...(parsed.errorType ? { errorType: parsed.errorType } : {}),
+      });
+    }
+  }
+
+  private cancelPendingApprovalsForTask(taskId: string, sessionId: string, reason: string): void {
+    for (const [reqId, pending] of [...this.pendingApprovals.entries()]) {
+      if (pending.taskId === taskId && !pending.resolved) {
+        pending.resolved = true;
+        this.pendingApprovals.delete(reqId);
+        try {
+          this.daemon.interactions.cancel(pending.interactionId, reason);
+        } catch {
+          // Ignore already resolved interaction.
+        }
+        pending.resolve({ outcome: "cancelled" });
+      }
+    }
+    if (this.daemon.db.isOpen) {
+      this.daemon.interactions.cancelBySession(sessionId);
+    }
   }
 
   private resolveApprover(task: BridgeTaskRecord): string {
@@ -1337,9 +1493,12 @@ export class BridgeService {
 
       const abortController = new AbortController();
       let timedOut = false;
+      const runStartedAt = Date.now();
       const runEntry: ActiveBridgeRun = {
         abortController,
-        lastProgressAt: Date.now(),
+        startedAt: runStartedAt,
+        lastProgressAt: runStartedAt,
+        eventCount: 0,
         phase: "starting",
         ...(task.effort ? { effort: task.effort } : {}),
         inFlightTools: new Map(),
@@ -1522,6 +1681,7 @@ export class BridgeService {
 
       const handleRuntimeEvent = (evt: Parameters<NonNullable<Parameters<typeof adapter.runtime.sendTurn>[1]>>[0]) => {
         if (this.disposed || !this.daemon.db.isOpen) return;
+        runEntry.eventCount += 1;
         if (evt.kind === "token") {
           streamedText = true;
           markProgress("streaming");
@@ -1545,6 +1705,7 @@ export class BridgeService {
           turnToolCallCount += 1;
           const callId = String(evt.data.toolCallId ?? `call_${turnToolCallCount}`);
           const toolName = String(evt.data.toolName ?? "tool");
+          runEntry.lastToolName = toolName;
           const timeoutHintMs = extractToolTimeoutHintMs(evt.data.arguments);
           runEntry.inFlightTools.set(callId, {
             toolName,
@@ -1718,9 +1879,12 @@ export class BridgeService {
         const doneAt = Date.now();
         if (timedOut) {
           await captureWorktreeDiff();
+          const timeoutErr = `Timed out after ${timeoutMs}ms`;
+          this.recordTaskModelHealth(task, false, { errorText: timeoutErr });
+          this.cancelPendingApprovalsForTask(taskId, task.sessionId, "turn_timed_out");
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET status = 'interrupted', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
-            `Timed out after ${timeoutMs}ms`,
+            timeoutErr,
             doneAt,
             taskId,
           );
@@ -1739,6 +1903,7 @@ export class BridgeService {
 
         if (outcome.status === "cancelled" || abortController.signal.aborted) {
           await captureWorktreeDiff();
+          this.cancelPendingApprovalsForTask(taskId, task.sessionId, "turn_cancelled");
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET status = 'cancelled', stalled = 0, updated_at = ? WHERE task_id = ?`,
             doneAt,
@@ -1751,10 +1916,16 @@ export class BridgeService {
 
         if (outcome.status === "failed") {
           await captureWorktreeDiff();
-          const errText = outcome.error ?? "Turn failed";
+          const rawErrText = outcome.error ?? "Turn failed";
+          const parsedErr = parseStructuredUpstreamError(rawErrText);
+          const cleanErrText = parsedErr.errorType
+            ? `[${parsedErr.errorType}] ${parsedErr.cleanMessage}`
+            : parsedErr.cleanMessage;
+          this.recordTaskModelHealth(task, false, { errorText: rawErrText });
+          this.cancelPendingApprovalsForTask(taskId, task.sessionId, "turn_failed");
           this.daemon.db.run(
             `UPDATE plexus_bridge_tasks SET status = 'failed', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
-            errText,
+            cleanErrText,
             doneAt,
             taskId,
           );
@@ -1763,8 +1934,8 @@ export class BridgeService {
             taskId,
             kind: "failed",
             recipient: task.caller,
-            summary: `Turn ${turnNumber} failed: ${errText.slice(0, 180)}`,
-            body: errText,
+            summary: `Turn ${turnNumber} failed: ${cleanErrText.slice(0, 180)}`,
+            body: cleanErrText,
             turn: turnNumber,
             wakesWait: true,
           });
@@ -1773,6 +1944,8 @@ export class BridgeService {
         }
 
         await captureWorktreeDiff();
+        this.recordTaskModelHealth(task, true, { latencyMs: doneAt - runEntry.startedAt });
+        this.cancelPendingApprovalsForTask(taskId, task.sessionId, "turn_completed");
 
         const finalToolCalls = Math.max(cumulativeToolCalls, turnToolCallCount, outcome.toolCallCount ?? 0);
         const finalReasoning = (outcome.lastReasoning ?? capturedReasoning).trim() || undefined;
@@ -1827,11 +2000,17 @@ export class BridgeService {
       } catch (err) {
         if (this.disposed || !this.daemon.db.isOpen) return;
         await captureWorktreeDiff();
-        const errText = err instanceof Error ? err.message : String(err);
+        const rawErrText = err instanceof Error ? err.message : String(err);
+        const parsedErr = parseStructuredUpstreamError(rawErrText);
+        const cleanErrText = parsedErr.errorType
+          ? `[${parsedErr.errorType}] ${parsedErr.cleanMessage}`
+          : parsedErr.cleanMessage;
+        this.recordTaskModelHealth(task, false, { errorText: rawErrText });
+        this.cancelPendingApprovalsForTask(taskId, task.sessionId, "turn_exception");
         const failAt = Date.now();
         this.daemon.db.run(
           `UPDATE plexus_bridge_tasks SET status = 'failed', stalled = 0, last_error = ?, updated_at = ? WHERE task_id = ?`,
-          errText,
+          cleanErrText,
           failAt,
           taskId,
         );
@@ -1840,8 +2019,8 @@ export class BridgeService {
           taskId,
           kind: "failed",
           recipient: task.caller,
-          summary: errText.slice(0, 180),
-          body: errText,
+          summary: cleanErrText.slice(0, 180),
+          body: cleanErrText,
           turn: turnNumber,
           wakesWait: true,
         });
@@ -1920,47 +2099,107 @@ export class BridgeService {
   private collectWaitTaskSummaries(
     caller: string,
     taskIds?: readonly string[],
+    compactProgressOnly = false,
   ): BridgeWaitTaskSummary[] {
+    const now = Date.now();
     const records: BridgeTaskRecord[] =
       taskIds && taskIds.length > 0
         ? taskIds
             .map((tid) => this.getTaskRow(tid))
             .filter((row): row is RawBridgeTaskRow => Boolean(row))
             .map(decodeTaskRow)
-        : this.listTasks({ caller });
-    return records.map((t) => ({
-      taskId: t.taskId,
-      ...(t.name ? { name: t.name } : {}),
-      harnessId: t.harnessId,
-      ...(t.modelRef ? { modelRef: t.modelRef } : {}),
-      status: t.status,
-      turnsCompleted: t.turnsCompleted,
-      result: t.lastResult ?? "",
-      ...(t.lastError ? { error: t.lastError } : {}),
-      ...(t.worktreePath ? { worktreePath: t.worktreePath } : {}),
-      ...(t.workspaceStatus ? { workspaceStatus: t.workspaceStatus } : {}),
-      ...(t.filesChanged ? { filesChanged: t.filesChanged } : {}),
-      ...(t.diffStat !== undefined ? { diffStat: t.diffStat } : {}),
-    }));
+        : this.listTasks({ caller, limit: 50 });
+    return records.map((t) => {
+      const active = this.activeRuns.get(t.taskId);
+      const elapsedMs = active
+        ? Math.max(0, now - active.startedAt)
+        : Math.max(0, t.updatedAt - t.createdAt);
+      const resultText = compactProgressOnly && t.lastResult && t.lastResult.length > 400
+        ? `${t.lastResult.slice(0, 400)}...`
+        : (t.lastResult ?? "");
+      return {
+        taskId: t.taskId,
+        ...(t.name ? { name: t.name } : {}),
+        harnessId: t.harnessId,
+        ...(t.modelRef ? { modelRef: t.modelRef } : {}),
+        status: t.status,
+        turnsCompleted: t.turnsCompleted,
+        ...(active ? { eventCount: active.eventCount } : {}),
+        ...(active?.lastToolName ? { lastToolName: active.lastToolName } : {}),
+        elapsedMs,
+        ...(t.stalled ? { stalled: true } : {}),
+        result: resultText,
+        ...(t.lastError ? { error: t.lastError } : {}),
+        ...(t.worktreePath ? { worktreePath: t.worktreePath } : {}),
+        ...(t.workspaceStatus ? { workspaceStatus: t.workspaceStatus } : {}),
+        ...(t.filesChanged ? { filesChanged: t.filesChanged } : {}),
+        ...(t.diffStat !== undefined ? { diffStat: t.diffStat } : {}),
+      };
+    });
   }
 
   /**
    * Waits for bridge task progress or full batch settlement.
    * By default (`waitAll: false`, `consumeInbox: false`), preserves non-consuming Axiopera semantics:
-   * `0` = unread actionable events ready, `3` = timed out, `4` = nothing unread and no active tasks.
-   * When `waitAll: true`, waits until all targeted tasks settle (while still waking immediately on
-   * blocking `approval_request` or `question` events). When `includeResults: true`, attaches each
-   * task's settled output and worktree diff summary; when `consumeInbox: true`, advances cursors once ready.
+   * `0` = unread actionable events ready, `3` = timed out / pending window expired, `4` = nothing unread and no active tasks.
+   * When `pendingOnTimeout: true` (used by MCP to stay strictly below 180s host deadlines), window expiry
+   * while tasks are still running returns graceful `status: "pending"` with live per-task telemetry.
    */
   async wait(rawInput: unknown): Promise<BridgeWaitResult> {
     const input = BridgeWaitRequestSchema.parse(rawInput);
     const caller = parseCallerIdentity(input.caller ?? "user").raw;
     const resolvedTaskIds = input.taskIds?.map((ref) => this.resolveTask(ref, caller)?.taskId ?? ref);
 
+    const buildWindowExpiredResult = (): BridgeWaitResult => {
+      const summaries = this.collectWaitTaskSummaries(caller, resolvedTaskIds, true);
+      if (input.pendingOnTimeout) {
+        const activeCount = summaries.filter(
+          (t) => t.status === "running" || t.status === "queued" || t.status === "waiting",
+        ).length;
+        const lines = summaries.map((t) => {
+          const label = t.name ?? t.taskId;
+          const toolInfo = t.lastToolName ? `, lastTool=${t.lastToolName}` : "";
+          const evInfo = t.eventCount !== undefined ? `, events=${t.eventCount}` : "";
+          const sec = t.elapsedMs !== undefined ? `${Math.round(t.elapsedMs / 1000)}s` : "0s";
+          return `[${t.status}] ${label} (turns=${t.turnsCompleted}${evInfo}${toolInfo}, elapsed=${sec})`;
+        });
+        return {
+          status: "pending",
+          timedOut: true,
+          exitCode: 3,
+          caller,
+          count: 0,
+          lines,
+          hint: `Wait window (${input.timeoutMs}ms) elapsed with ${activeCount} active task(s) still running. Call action='wait' again to continue waiting.`,
+          ...(input.requestedTimeoutMs !== undefined
+            ? { requestedTimeoutMs: input.requestedTimeoutMs }
+            : {}),
+          effectiveTimeoutMs: input.timeoutMs,
+          tasks: summaries,
+        };
+      }
+      return {
+        status: "timeout",
+        timedOut: true,
+        exitCode: 3,
+        caller,
+        count: 0,
+        lines: [],
+        hint: "",
+        ...(input.requestedTimeoutMs !== undefined
+          ? { requestedTimeoutMs: input.requestedTimeoutMs }
+          : {}),
+        effectiveTimeoutMs: input.timeoutMs,
+      };
+    };
+
     const finalize = async (base: BridgeWaitResult): Promise<BridgeWaitResult> => {
-      const enriched: BridgeWaitResult = input.includeResults
-        ? { ...base, tasks: this.collectWaitTaskSummaries(caller, resolvedTaskIds) }
-        : base;
+      const enriched: BridgeWaitResult =
+        base.tasks !== undefined
+          ? base
+          : input.includeResults
+            ? { ...base, tasks: this.collectWaitTaskSummaries(caller, resolvedTaskIds) }
+            : base;
       if (input.consumeInbox && base.status === "ready") {
         await this.inbox({
           caller,
@@ -2043,7 +2282,7 @@ export class BridgeService {
     const immediate = checkNow();
     if (immediate) return finalize(immediate);
     if (input.timeoutMs === 0) {
-      return finalize({ status: "timeout", exitCode: 3, caller, count: 0, lines: [], hint: "" });
+      return finalize(buildWindowExpiredResult());
     }
 
     const waited = await new Promise<BridgeWaitResult>((resolveWait) => {
@@ -2070,9 +2309,7 @@ export class BridgeService {
         done = true;
         cleanup();
         const lastCheck = checkNow();
-        resolveWait(
-          lastCheck ?? { status: "timeout", exitCode: 3, caller, count: 0, lines: [], hint: "" },
-        );
+        resolveWait(lastCheck ?? buildWindowExpiredResult());
       }, input.timeoutMs);
       timer.unref?.();
 
@@ -2114,7 +2351,7 @@ export class BridgeService {
       ...(task.workspaceStatus ? { workspaceStatus: task.workspaceStatus } : {}),
       ...(task.filesChanged ? { filesChanged: task.filesChanged } : {}),
       ...(task.diffStat !== undefined ? { diffStat: task.diffStat } : {}),
-      timedOut: waitRes.status === "timeout",
+      timedOut: waitRes.status === "timeout" || waitRes.status === "pending",
     };
   }
 
@@ -2458,13 +2695,17 @@ export class BridgeService {
     const task = decodeTaskRow(row);
     const approver = this.resolveApprover(task);
     const reqId = `bap_${randomBytes(4).toString("hex")}`;
+    const parsedTaskCaller = parseCallerIdentity(task.caller);
+    const resolvedParentSessionId =
+      req.parentSessionId ??
+      (task.parentTaskId ? `sess_${task.parentTaskId}` : parsedTaskCaller.hostSessionId);
 
     const raised = this.daemon.interactions.raise({
       interactionId: reqId,
       scope: `bridge:${task.taskId}`,
       sourceKind: "acp_permission",
       sessionId: req.sessionId,
-      parentSessionId: req.parentSessionId,
+      ...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {}),
       actorName: task.name ?? task.taskId,
       title: req.title,
       prompt: req.title,
@@ -2619,6 +2860,7 @@ export class BridgeService {
       if (active) {
         active.abortController.abort();
       }
+      this.cancelPendingApprovalsForTask(node.taskId, node.sessionId, "task_cancelled");
       const adapter = this.daemon.getAdapter(node.harnessId);
       if (adapter) {
         await adapter.runtime.cancelSession(node.sessionId).catch(() => {});
@@ -2688,13 +2930,18 @@ export class BridgeService {
     return true;
   }
 
-  /** Garbage-collects settled tasks with no active descendants and no pending approvals. */
-  gc(opts: { caller?: string; olderThanMs?: number } = {}): { removed: string[] } {
+  /**
+   * Garbage-collects settled tasks with no active descendants and no pending approvals,
+   * prunes expired bus/session/bridge event rows according to retention policy, and
+   * checkpoints/reclaims SQLite WAL + free pages.
+   */
+  gc(opts: { caller?: string; olderThanMs?: number; vacuum?: boolean } = {}): BridgeGcResult {
     const parsedCaller = parseCallerIdentity(opts.caller ?? "user");
     if (parsedCaller.taskId) {
       throw new BridgeError(403, `Bridge subagent "${parsedCaller.taskId}" is not allowed to run gc`);
     }
-    const cutoff = opts.olderThanMs !== undefined ? Date.now() - opts.olderThanMs : Number.MAX_SAFE_INTEGER;
+    const now = Date.now();
+    const cutoff = opts.olderThanMs !== undefined ? now - opts.olderThanMs : Number.MAX_SAFE_INTEGER;
     const candidates = this.daemon.db
       .prepare(
         `SELECT * FROM plexus_bridge_tasks
@@ -2723,6 +2970,7 @@ export class BridgeService {
         cleanupPlexusOwnedNativeSessionArtifacts({
           harnessId: sessionMeta.session.harnessId,
           nativeSessionId: sessionMeta.session.nativeSessionId,
+          sessionId: row.session_id,
           plexusOwnedNativeSession: sessionMeta.metadata.plexusOwnedNativeSession === true,
           harnessStateDir: this.daemon.paths.harnessStateDir,
         });
@@ -2740,7 +2988,31 @@ export class BridgeService {
       this.daemon.db.run(`DELETE FROM plexus_bridge_cursors WHERE task_id = ?`, row.task_id);
       removed.push(row.task_id);
     }
-    return { removed };
+
+    const retention = this.daemon.settings.get().retention;
+    const bridgeEventCutoff =
+      opts.olderThanMs !== undefined
+        ? now - opts.olderThanMs
+        : now - (retention?.busEventMaxAgeDays ?? 7) * 86_400_000;
+    const prunedBridgeEvents = Number(
+      this.daemon.db.run(
+        `DELETE FROM plexus_bridge_events
+         WHERE created_at < ?
+           AND (delivered_batch_id IS NOT NULL OR wakes_wait = 0)`,
+        bridgeEventCutoff,
+      ).changes ?? 0,
+    );
+    const prunedBusEvents = this.daemon.bus.pruneExpired({ now });
+    const prunedSessionEvents = this.daemon.transcripts.pruneExpired({ now });
+    const reclaim = this.daemon.db.checkpointAndReclaim({ vacuum: opts.vacuum });
+
+    return {
+      removed,
+      prunedBusEvents,
+      prunedSessionEvents,
+      prunedBridgeEvents,
+      ...reclaim,
+    };
   }
 
   async dispose(): Promise<void> {

@@ -92,6 +92,7 @@ export function spawnIsolatedProcess(
     });
   }
 
+  child.on("error", () => {});
   child.stdin.on("error", () => {});
   child.stdout.on("error", () => {});
   child.stderr.on("error", () => {});

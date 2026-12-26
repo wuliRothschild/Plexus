@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { createPlexusMcpServer } from "../src/index.js";
+import {
+  createPlexusMcpServer,
+  DaemonTransportError,
+  guardMcpFrameText,
+  requestDaemonHttp,
+} from "../src/index.js";
 
 const servers: Array<ReturnType<typeof createServer>> = [];
 
@@ -397,5 +402,104 @@ describe("@plexus/mcp thin MCP server contract", () => {
     });
     expect(groupDispatch.isError).toBeFalsy();
     expect(seenRequests.at(-1)!.url).toBe("/api/groups/grp_1/dispatch-card");
+
+    // Lightweight workflow status defaults, capped MCP bridge wait, compact models, and bounded bridge status
+    const wfStatus = await client.callTool({
+      name: "plexus_workflow",
+      arguments: { action: "status", runId: "dwfrun_big_1" },
+    });
+    expect(wfStatus.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe(
+      "/api/workflows/dwfrun_big_1?includeEvents=tail&eventsLimit=80&includeScript=0&includeGraph=0",
+    );
+
+    const cappedWait = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "wait",
+        caller: "claude:sess-9",
+        timeoutMs: 240_000,
+        waitAll: true,
+      },
+    });
+    expect(cappedWait.isError).toBeFalsy();
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      timeoutMs: 120_000,
+      requestedTimeoutMs: 240_000,
+      pendingOnTimeout: true,
+      waitAll: true,
+    });
+
+    const compactModels = await client.callTool({
+      name: "plexus_bridge",
+      arguments: { action: "models", harnessId: "dsh" },
+    });
+    expect(compactModels.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/models/catalog?refresh=0&harnessId=dsh&compact=1");
+
+    const boundedStatus = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "status",
+        caller: "claude:sess-9",
+        taskIds: ["bt_a", "bt_b"],
+        activeOnly: true,
+        limit: 10,
+      },
+    });
+    expect(boundedStatus.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe(
+      "/api/bridge/tasks?caller=claude%3Asess-9&taskIds=bt_a%2Cbt_b&activeOnly=1&limit=10",
+    );
+  });
+
+  it("enforces MCP single-frame byte guard and structured HTTP transport diagnostics", async () => {
+    // 1. guardMcpFrameText sheds huge JSON responses cleanly within budget as valid JSON
+    const hugePayload = JSON.stringify({
+      ok: true,
+      run: { runId: "dwfrun_huge", scriptText: "x".repeat(300_000) },
+      graph: { steps: Array.from({ length: 200 }, (_, i) => ({ id: `s${i}`, label: "step".repeat(40) })) },
+      events: Array.from({ length: 1_500 }, (_, i) => ({
+        sequence: i + 1,
+        type: i % 2 === 0 ? "actor-created" : "node-progress",
+        persona: { system: "P".repeat(2_000) },
+      })),
+      projection: { runId: "dwfrun_huge", status: "running", nodes: [] },
+    });
+    expect(Buffer.byteLength(hugePayload, "utf8")).toBeGreaterThan(1_000_000);
+
+    const guarded = guardMcpFrameText(hugePayload, 64 * 1024);
+    expect(Buffer.byteLength(guarded, "utf8")).toBeLessThanOrEqual(64 * 1024);
+    const parsedGuarded = JSON.parse(guarded) as {
+      projection?: { runId?: string };
+      _mcpFrameGuard?: { truncated?: boolean };
+      truncated?: boolean;
+    };
+    expect(parsedGuarded.projection?.runId).toBe("dwfrun_huge");
+    expect(parsedGuarded._mcpFrameGuard?.truncated || parsedGuarded.truncated).toBe(true);
+
+    // 2. requestDaemonHttp produces structured DaemonTransportError instead of bare fetch failed
+    const closedSrv = createServer((_req, res) => res.end("ok"));
+    await new Promise<void>((r) => closedSrv.listen(0, "127.0.0.1", () => r()));
+    const unusedPort = (closedSrv.address() as AddressInfo).port;
+    await new Promise<void>((r) => closedSrv.close(() => r()));
+
+    await expect(
+      requestDaemonHttp({
+        url: `http://127.0.0.1:${unusedPort}`,
+        token: "tok",
+        method: "GET",
+        path: "/api/health",
+        timeoutMs: 1_000,
+        env: { PLEXUS_HOME: join(dirname(fileURLToPath(import.meta.url)), "__nonexistent_home__") },
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof DaemonTransportError &&
+        (err.code === "daemon_stopped" || err.code === "daemon_unreachable") &&
+        err.message.includes("/api/health") &&
+        !err.message.includes("fetch failed")
+      );
+    });
   });
 });

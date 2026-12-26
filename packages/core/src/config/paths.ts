@@ -12,6 +12,7 @@ export interface ResolvePlexusPathsOptions {
 export interface PlexusPaths {
   readonly homeDir: string;
   readonly configDir: string;
+  readonly logsDir: string;
   readonly dbPath: string;
   readonly lockPath: string;
   readonly tokenPath: string;
@@ -61,6 +62,7 @@ export function resolvePlexusPaths(options: ResolvePlexusPathsOptions = {}): Ple
   return {
     homeDir,
     configDir,
+    logsDir: join(homeDir, "logs"),
     dbPath: join(homeDir, "plexus.db"),
     lockPath: join(homeDir, "daemon.lock.json"),
     tokenPath: join(homeDir, "daemon.token"),

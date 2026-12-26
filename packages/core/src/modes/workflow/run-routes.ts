@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import {
   SwitchModelRequestSchema,
   WorkflowStopRequestSchema,
@@ -94,8 +95,20 @@ export function registerWorkflowRoutes(
       const { compiled: _compiled, ...serializable } = prepared;
       let approvalId: string | undefined;
       if (prepared.ok && body.requestApproval !== false) {
-        for (const existingAppr of service.listPendingApprovalsByScriptHash(prepared.scriptHash)) {
-          if (existingAppr.cwd === body.cwd) {
+        const normPrepCwd = resolve(body.cwd).toLowerCase();
+        const normPrepName = body.name?.trim().toLowerCase() || undefined;
+        const parentSessionId =
+          body.parentSessionId?.trim() || daemon.getLatestHostConversationId(body.cwd);
+        for (const existingAppr of service.listPendingApprovals()) {
+          const sameCwd = resolve(existingAppr.cwd).toLowerCase() === normPrepCwd;
+          const sameHash = existingAppr.scriptHash === prepared.scriptHash && sameCwd;
+          const sameName = Boolean(
+            sameCwd && normPrepName && existingAppr.name?.trim().toLowerCase() === normPrepName,
+          );
+          const sameParent = Boolean(
+            sameCwd && parentSessionId && existingAppr.parentSessionId?.trim() === parentSessionId,
+          );
+          if (sameHash || sameName || sameParent) {
             service.deletePendingApproval(existingAppr.approvalId);
             daemon.bus.publish({
               scope: "global",
@@ -109,8 +122,6 @@ export function registerWorkflowRoutes(
           }
         }
         approvalId = `appr_${randomUUID()}`;
-        const parentSessionId =
-          body.parentSessionId?.trim() || daemon.getLatestHostConversationId(body.cwd);
         const approval: PendingWorkflowApproval = {
           approvalId,
           scriptText: prepared.scriptText,
@@ -430,12 +441,125 @@ export function registerWorkflowRoutes(
         ctx.sendJson(404, { error: `Run "${runId}" not found` });
         return true;
       }
+      const includeEventsRaw = (ctx.url.searchParams.get("includeEvents") ?? "full").trim().toLowerCase();
+      const includeEventsMode: "full" | "summary" | "tail" | "none" =
+        includeEventsRaw === "none" ||
+        includeEventsRaw === "summary" ||
+        includeEventsRaw === "tail"
+          ? includeEventsRaw
+          : "full";
+      const eventsLimitRaw = ctx.url.searchParams.get("eventsLimit");
+      const parsedEventsLimit =
+        eventsLimitRaw !== null && Number.isFinite(Number(eventsLimitRaw)) && Number(eventsLimitRaw) >= 0
+          ? Math.floor(Number(eventsLimitRaw))
+          : includeEventsMode === "full"
+            ? undefined
+            : 100;
+      const afterSeqRaw = ctx.url.searchParams.get("afterSeq");
+      const afterSeq =
+        afterSeqRaw !== null && Number.isFinite(Number(afterSeqRaw)) && Number(afterSeqRaw) >= 0
+          ? Math.floor(Number(afterSeqRaw))
+          : undefined;
+      const includeScriptParam = ctx.url.searchParams.get("includeScript");
+      const includeScript = includeScriptParam !== "0" && includeScriptParam !== "false";
+      const includeGraphParam = ctx.url.searchParams.get("includeGraph");
+      const includeGraph = includeGraphParam !== "0" && includeGraphParam !== "false";
+
+      const runPayload = includeScript
+        ? run
+        : (() => {
+            const { scriptText, ...restRun } = run;
+            return {
+              ...restRun,
+              ...(typeof scriptText === "string"
+                ? { scriptBytes: Buffer.byteLength(scriptText, "utf8") }
+                : {}),
+            };
+          })();
+
+      let eventsOut: unknown[] = [];
+      let eventsMeta:
+        | {
+            mode: "full" | "summary" | "tail" | "none";
+            totalEvents: number;
+            returnedEvents: number;
+            truncated: boolean;
+          }
+        | undefined;
+
+      if (includeEventsMode === "none") {
+        eventsOut = [];
+        eventsMeta = { mode: "none", totalEvents: 0, returnedEvents: 0, truncated: false };
+      } else {
+        const rawEvents = daemon.journal.listEvents(runId, {
+          types: "all",
+          reportItems: includeEventsMode === "full" ? "all" : { limit: 20 },
+          ...(afterSeq !== undefined ? { afterSequence: afterSeq } : {}),
+        });
+        if (includeEventsMode === "full") {
+          const sliced =
+            parsedEventsLimit !== undefined && rawEvents.length > parsedEventsLimit
+              ? rawEvents.slice(rawEvents.length - parsedEventsLimit)
+              : rawEvents;
+          eventsOut = sliced;
+          if (parsedEventsLimit !== undefined || afterSeq !== undefined) {
+            eventsMeta = {
+              mode: "full",
+              totalEvents: rawEvents.length,
+              returnedEvents: sliced.length,
+              truncated: sliced.length < rawEvents.length,
+            };
+          }
+        } else {
+          // Compact summary/tail view: drop high-frequency telemetry noise, strip multi-KB
+          // persona.system payloads from actor-created, and deduplicate repeated actor-created rows.
+          const NOISE_TYPES = new Set(["node-progress", "usage-updated", "log"]);
+          const seenActorCreated = new Map<string, number>();
+          const compact: typeof rawEvents = [];
+          for (const stored of rawEvents) {
+            const ev = stored.event as Record<string, unknown>;
+            const evType = String(ev.type ?? "");
+            if (NOISE_TYPES.has(evType)) continue;
+            if (evType === "actor-created") {
+              const actor = ev.actor as { siteId?: string; ordinal?: number } | undefined;
+              const actorKey = actor?.siteId ? `${actor.siteId}@${actor.ordinal ?? 0}` : undefined;
+              const { persona: _droppedPersona, ...lightEv } = ev;
+              const compactStored = {
+                ...stored,
+                event: lightEv as typeof stored.event,
+              };
+              if (actorKey) {
+                const prevIdx = seenActorCreated.get(actorKey);
+                if (prevIdx !== undefined) {
+                  compact[prevIdx] = compactStored;
+                  continue;
+                }
+                seenActorCreated.set(actorKey, compact.length);
+              }
+              compact.push(compactStored);
+              continue;
+            }
+            compact.push(stored);
+          }
+          const limit = parsedEventsLimit ?? 100;
+          const sliced = limit > 0 && compact.length > limit ? compact.slice(compact.length - limit) : compact;
+          eventsOut = sliced;
+          eventsMeta = {
+            mode: includeEventsMode,
+            totalEvents: rawEvents.length,
+            returnedEvents: sliced.length,
+            truncated: sliced.length < rawEvents.length,
+          };
+        }
+      }
+
       ctx.sendJson(200, {
-        run,
+        run: runPayload,
         projection: service.getLiveRunState(runId) ?? service.projectColdRunState(runId),
-        graph: service.getRunGraph(runId),
+        ...(includeGraph ? { graph: service.getRunGraph(runId) } : {}),
         meta: daemon.journal.getRunMetadata(runId),
-        events: daemon.journal.listEvents(runId, { types: "all", reportItems: "all" }),
+        events: eventsOut,
+        ...(eventsMeta ? { eventsMeta } : {}),
       });
       return true;
     }

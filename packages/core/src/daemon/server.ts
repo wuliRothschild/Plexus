@@ -13,6 +13,7 @@ import {
   InteractionDecisionSchema,
   formatModelRef,
   type BridgeRuntimeSettings,
+  type DatabaseRetentionSettings,
   type GatewayTimeoutSettings,
   type HandoffPolicy,
   type InteractionStatus,
@@ -48,7 +49,10 @@ import { ResourcePoolRegistry } from "../kernel/semaphore.js";
 import { SessionLaneRegistry } from "../kernel/session-lane.js";
 import { HostPullBridge } from "../runtime/host-pull-driver.js";
 import { buildPlexusStdioMcpServer, resolvePlexusMcpEntry } from "../runtime/mcp-injection.js";
-import { RuntimeModelCatalogService } from "../runtime/model-catalog.js";
+import {
+  formatModelCatalogResponse,
+  RuntimeModelCatalogService,
+} from "../runtime/model-catalog.js";
 import { ModelSwitchService } from "../runtime/model-switch-service.js";
 import { createDefaultTransportRegistry, type TransportRegistry } from "../runtime/transport-registry.js";
 import { PlexusDatabase } from "../storage/database.js";
@@ -57,6 +61,7 @@ import { SqliteJournalStore } from "../storage/sqlite-journal-store.js";
 import { captureHiddenGitCheckpoint, TOPIC_GIT_CHECKPOINT } from "../workspace/git-checkpoint.js";
 import { TurnRollbackManager } from "../workspace/turn-rollback.js";
 import { computeDaemonBuildHash } from "./build-fingerprint.js";
+import { DaemonDiagnosticLogger } from "./diagnostic-log.js";
 import { acquireDaemonLock, ensureDaemonToken } from "./lock.js";
 import { registerSessionRoutes } from "./session-routes.js";
 import { SessionRegistryStore } from "./session-store.js";
@@ -195,6 +200,7 @@ export interface AntigravityRuntimeContext {
  */
 export class PlexusDaemon {
   readonly paths: PlexusPaths;
+  readonly logger: DaemonDiagnosticLogger;
   readonly host: string;
   readonly version: string;
   readonly buildHash: string;
@@ -261,6 +267,7 @@ export class PlexusDaemon {
       );
     }
     this.paths = options.paths ?? resolvePlexusPaths();
+    this.logger = new DaemonDiagnosticLogger({ logsDir: this.paths.logsDir });
     this.requestedPort = options.port ?? 0;
     this.version = options.version ?? PLEXUS_CORE_VERSION;
     this.buildHash = options.buildHash ?? computeDaemonBuildHash();
@@ -269,16 +276,16 @@ export class PlexusDaemon {
     this.staticUiDir = options.staticUiDir;
 
     this.db = new PlexusDatabase({ dbPath: this.paths.dbPath });
+    this.providers = new ProviderRegistryStore(this.paths.providersConfigPath);
+    this.harnesses = new HarnessRegistryStore(this.paths.harnessesConfigPath);
+    this.settings = new AppSettingsStore(this.paths.settingsConfigPath);
     this.journal = new SqliteJournalStore(this.db);
-    this.bus = new EventBus(this.db);
+    this.bus = new EventBus(this.db, () => this.settings.get().retention);
     this.lanes = new SessionLaneRegistry();
     this.pools = new ResourcePoolRegistry();
     this.outbox = new OutboxStore(this.db);
     this.interactions = new InteractionStore(this.db, this.bus, this.outbox);
     this.broker = new MessageBroker(this.db, this.bus, this.interactions);
-    this.providers = new ProviderRegistryStore(this.paths.providersConfigPath);
-    this.harnesses = new HarnessRegistryStore(this.paths.harnessesConfigPath);
-    this.settings = new AppSettingsStore(this.paths.settingsConfigPath);
     this.gateway = new ModelGateway({
       providers: this.providers,
       getTimeoutSettings: () => this.settings.get().gateway,
@@ -288,7 +295,12 @@ export class PlexusDaemon {
     this.transports = createDefaultTransportRegistry();
     this.hostPull = new HostPullBridge(this.bus, this.db);
     this.sessions = new SessionRegistryStore(this.db);
-    this.transcripts = new SessionTranscriptStore(this.db, this.bus, this.sessions);
+    this.transcripts = new SessionTranscriptStore(
+      this.db,
+      this.bus,
+      this.sessions,
+      () => this.settings.get().retention,
+    );
     this.turnRollback = new TurnRollbackManager(this.paths.homeDir);
     this.modelSwitch = new ModelSwitchService({
       listAdapters: () => [...this.adapters.values()],
@@ -300,6 +312,7 @@ export class PlexusDaemon {
       interactions: this.interactions,
       bus: this.bus,
       harnessStateDir: this.paths.harnessStateDir,
+      getHandoffPolicy: () => this.settings.get().handoff,
     });
     this.modelCatalog = new RuntimeModelCatalogService({
       harnesses: this.harnesses,
@@ -757,7 +770,7 @@ export class PlexusDaemon {
     }
 
     this.turnRollback.cleanupOrphanedBackups();
-    this.recoverOrphanSessionsOnBoot();
+    const orphanSessionsRecovered = this.recoverOrphanSessionsOnBoot();
     this.tokenValue = ensureDaemonToken(this.paths.tokenPath);
 
     const server = createServer((req, res) => {
@@ -818,6 +831,13 @@ export class PlexusDaemon {
 
     this.started = true;
     this.interactionReactor.start();
+    this.logger.info("daemon.started", {
+      host: this.host,
+      port: this.boundPort,
+      version: this.version,
+      buildHash: this.buildHash,
+      orphanSessionsRecovered,
+    });
     return { url: this.url, wsUrl: this.wsUrl, port: this.boundPort, token: this.tokenValue };
   }
 
@@ -828,6 +848,11 @@ export class PlexusDaemon {
   async stop(): Promise<void> {
     if (!this.started) return;
     this.started = false;
+    this.logger.info("daemon.stop.begin", {
+      activeWorkCount: this.getActiveWorkCount(),
+      sseClients: this.sseCleanups.size,
+      wsClients: this.wsClients.size,
+    });
 
     for (const hook of this.beforeStopHooks) {
       await Promise.resolve(hook()).catch(() => {});
@@ -875,6 +900,7 @@ export class PlexusDaemon {
     this.releaseLock = undefined;
     this.turnRollback.cleanupOrphanedBackups();
     this.db.close();
+    this.logger.info("daemon.stop.complete");
   }
 
   private static parseStreamAfterSeq(raw: string | null): number | undefined {
@@ -1052,21 +1078,37 @@ export class PlexusDaemon {
 
       if (pathname === "/api/shutdown" && method === "POST") {
         const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+        const userAgent = String(req.headers["user-agent"] ?? "").trim();
+        const remoteAddress = req.socket.remoteAddress ?? "unknown";
         const candidateToken = parseBearerFromRequest(req, url);
+        const ifIdle =
+          url.searchParams.get("ifIdle") === "1" || url.searchParams.get("ifIdle") === "true";
+        const activeRuns = this.getActiveWorkCount();
         if (
           callerHeader.startsWith("task:") ||
           (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
         ) {
+          this.logger.warn("daemon.shutdown.denied", {
+            caller: callerHeader || "scoped-session",
+            remoteAddress,
+            userAgent,
+            ifIdle,
+            activeRuns,
+          });
           sendJson(res, 403, {
             ok: false,
             error: "Bridged subagent or scoped session callers are not allowed to stop PlexusDaemon",
           });
           return;
         }
-        const ifIdle =
-          url.searchParams.get("ifIdle") === "1" || url.searchParams.get("ifIdle") === "true";
-        const activeRuns = this.getActiveWorkCount();
         if (ifIdle && activeRuns > 0) {
+          this.logger.info("daemon.shutdown.deferred", {
+            caller: callerHeader || "unknown",
+            remoteAddress,
+            userAgent,
+            ifIdle,
+            activeRuns,
+          });
           sendJson(res, 409, {
             ok: false,
             reason: "active_runs",
@@ -1075,6 +1117,13 @@ export class PlexusDaemon {
           });
           return;
         }
+        this.logger.info("daemon.shutdown.accepted", {
+          caller: callerHeader || "unknown",
+          remoteAddress,
+          userAgent,
+          ifIdle,
+          activeRuns,
+        });
         sendJson(res, 200, {
           ok: true,
           stopping: true,
@@ -1455,11 +1504,18 @@ export class PlexusDaemon {
     if (pathname === "/api/models/catalog" && method === "GET") {
       const refreshParam = url.searchParams.get("refresh");
       const refresh = refreshParam === "1" || refreshParam === "true";
+      const harnessId = url.searchParams.get("harnessId")?.trim() || undefined;
+      const compactParam = url.searchParams.get("compact");
+      const compact = compactParam === "1" || compactParam === "true";
       const catalog = await this.modelCatalog.getCatalog({ refresh });
-      sendJson(res, 200, {
-        ...catalog,
-        health: this.gateway.getHealthSnapshot(),
-      });
+      sendJson(
+        res,
+        200,
+        formatModelCatalogResponse(catalog, this.gateway.getHealthSnapshot(), {
+          ...(harnessId ? { harnessId } : {}),
+          ...(compact ? { compact: true } : {}),
+        }),
+      );
       return true;
     }
 
@@ -1640,6 +1696,33 @@ export class PlexusDaemon {
       try {
         const gateway = this.settings.updateGateway(body);
         sendJson(res, 200, { gateway, effective: this.gateway.getEffectiveTimeouts() });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return true;
+    }
+
+    if (pathname === "/api/settings/retention" && method === "GET") {
+      sendJson(res, 200, { retention: this.settings.get().retention });
+      return true;
+    }
+    if (pathname === "/api/settings/retention" && method === "PUT") {
+      const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+      const candidateToken = parseBearerFromRequest(req, url);
+      if (
+        callerHeader.startsWith("task:") ||
+        (candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+      ) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Bridged subagent or scoped session callers are not allowed to modify retention settings",
+        });
+        return true;
+      }
+      const body = (await readJsonBody(req)) as DatabaseRetentionSettings;
+      try {
+        const retention = this.settings.updateRetention(body);
+        sendJson(res, 200, { retention });
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
       }

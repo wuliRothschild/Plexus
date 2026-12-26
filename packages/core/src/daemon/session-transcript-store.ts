@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { SQLInputValue } from "node:sqlite";
 import {
+  DEFAULT_DB_MAX_TOOL_RESULT_BYTES,
+  DEFAULT_DB_SESSION_EVENT_MAX_AGE_DAYS,
+  DEFAULT_DB_SESSION_EVENT_MAX_ROWS,
   SessionTranscriptEntrySchema,
+  type DatabaseRetentionSettings,
   type SessionTranscriptEntry,
 } from "@plexus/protocol";
 import type { EventBus } from "../bus/event-bus.js";
@@ -124,6 +128,55 @@ function isActorPausedProviderNotice(row: RawTranscriptRow): boolean {
   }
 }
 
+function truncateUtf8ForStorage(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const origBytes = Buffer.byteLength(text, "utf8");
+  const suffix = `\n... [truncated ${origBytes - maxBytes} bytes to keep SQLite bounded]`;
+  const budget = Math.max(64, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  const buf = Buffer.from(text, "utf8");
+  let end = Math.min(buf.length, budget);
+  while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) {
+    end -= 1;
+  }
+  return `${buf.subarray(0, end).toString("utf8")}${suffix}`;
+}
+
+function capTranscriptBodyForStorage(
+  kind: SessionTranscriptEntry["kind"],
+  body: Record<string, unknown>,
+  maxToolResultBytes: number,
+): Record<string, unknown> {
+  if (maxToolResultBytes <= 0) return body;
+  if (kind === "tool_result") {
+    const next = { ...body };
+    if (typeof next.output === "string") {
+      next.output = truncateUtf8ForStorage(next.output, maxToolResultBytes);
+    }
+    if (typeof next.error === "string") {
+      next.error = truncateUtf8ForStorage(next.error, maxToolResultBytes);
+    }
+    return next;
+  }
+  if (kind === "tool_call" && body.arguments !== undefined) {
+    try {
+      const serialized = JSON.stringify(body.arguments);
+      if (Buffer.byteLength(serialized, "utf8") > maxToolResultBytes) {
+        return {
+          ...body,
+          arguments: {
+            _truncated: true,
+            _originalBytes: Buffer.byteLength(serialized, "utf8"),
+            preview: truncateUtf8ForStorage(serialized, Math.max(512, Math.floor(maxToolResultBytes / 2))),
+          },
+        };
+      }
+    } catch {
+      // Ignore non-serializable arguments.
+    }
+  }
+  return body;
+}
+
 /**
  * Pure SQLite store for ZCode-structured session transcripts (`plexus_session_events`),
  * with read-only fallback synthesis from legacy `plexus_bus_events` rows when needed.
@@ -133,6 +186,7 @@ export class SessionTranscriptStore {
     private readonly db: PlexusDatabase,
     private readonly bus: EventBus,
     private readonly sessions: SessionRegistryStore,
+    private readonly getRetention?: () => DatabaseRetentionSettings | undefined,
   ) {}
 
   private resolvePublishScope(sessionId: string, explicitScopeId?: string): string {
@@ -169,7 +223,10 @@ export class SessionTranscriptStore {
     const id = input.id?.trim() || `tx_${randomUUID().slice(0, 12)}`;
     const timestamp = input.timestamp ?? Date.now();
     const turnIndex = input.turnIndex ?? null;
-    const body = stripEnvelopeFields({ ...input, timestamp } as Record<string, unknown>);
+    const rawBody = stripEnvelopeFields({ ...input, timestamp } as Record<string, unknown>);
+    const maxToolResultBytes =
+      this.getRetention?.()?.maxToolResultBytes ?? DEFAULT_DB_MAX_TOOL_RESULT_BYTES;
+    const body = capTranscriptBodyForStorage(input.kind, rawBody, maxToolResultBytes);
     const payloadJson = JSON.stringify(body);
 
     const seq = this.db.transaction<number>(() => {
@@ -325,6 +382,57 @@ export class SessionTranscriptStore {
       sessionId,
     );
     return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Prunes expired or excess rows from `plexus_session_events` for non-running sessions.
+   */
+  pruneExpired(opts?: { maxRows?: number; maxAgeDays?: number; now?: number }): number {
+    const cfg = this.getRetention?.();
+    const maxRows = opts?.maxRows ?? cfg?.sessionEventMaxRows ?? DEFAULT_DB_SESSION_EVENT_MAX_ROWS;
+    const maxAgeDays =
+      opts?.maxAgeDays ?? cfg?.sessionEventMaxAgeDays ?? DEFAULT_DB_SESSION_EVENT_MAX_AGE_DAYS;
+    const now = opts?.now ?? Date.now();
+    let deleted = 0;
+
+    this.db.transaction(() => {
+      if (maxAgeDays > 0) {
+        const cutoff = now - maxAgeDays * 86_400_000;
+        const res = this.db.run(
+          `DELETE FROM plexus_session_events
+           WHERE created_at < ?
+             AND session_id NOT IN (
+               SELECT session_id FROM plexus_sessions WHERE status = 'running'
+             )`,
+          cutoff,
+        );
+        deleted += Number(res.changes ?? 0);
+      }
+      if (maxRows > 0) {
+        const countRow = this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM plexus_session_events`)
+          .get() as { cnt?: number } | undefined;
+        const total = Number(countRow?.cnt ?? 0);
+        if (total > maxRows) {
+          const excess = total - maxRows;
+          const res = this.db.run(
+            `DELETE FROM plexus_session_events
+             WHERE seq IN (
+               SELECT seq FROM plexus_session_events
+               WHERE session_id NOT IN (
+                 SELECT session_id FROM plexus_sessions WHERE status = 'running'
+               )
+               ORDER BY seq ASC
+               LIMIT ?
+             )`,
+            excess,
+          );
+          deleted += Number(res.changes ?? 0);
+        }
+      }
+    });
+
+    return deleted;
   }
 
   /**

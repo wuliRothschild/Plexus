@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, truncateSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AntigravityHarnessAdapter, installAntigravityPlugin } from "@plexus/adapter-antigravity";
 import {
@@ -260,13 +260,31 @@ async function resolveTarget(
     );
   }
 
-  // Spawn detached daemon process and wait briefly for lockfile readiness.
+  // Spawn detached daemon process with stderr routed to a bounded diagnostic log file.
+  let stderrFd: number | undefined;
+  try {
+    mkdirSync(paths.logsDir, { recursive: true });
+    const stderrLogPath = join(paths.logsDir, "daemon-stderr.log");
+    if (existsSync(stderrLogPath) && statSync(stderrLogPath).size > 1_048_576) {
+      truncateSync(stderrLogPath, 0);
+    }
+    stderrFd = openSync(stderrLogPath, "a");
+  } catch {
+    stderrFd = undefined;
+  }
   const child = spawn(process.execPath, [resolve(__dirnameFallback()), "daemon", "start"], {
     detached: true,
-    stdio: "ignore",
+    stdio: stderrFd !== undefined ? ["ignore", "ignore", stderrFd] : "ignore",
     env: { ...process.env, PLEXUS_HOME: paths.homeDir },
     windowsHide: true,
   });
+  if (stderrFd !== undefined) {
+    try {
+      closeSync(stderrFd);
+    } catch {
+      // Ignore parent FD close error.
+    }
+  }
   child.unref();
 
   const deadline = Date.now() + 5_000;
@@ -668,13 +686,17 @@ export async function runCli(
     daemon.registerActiveWorkCounter(() => groups.activeTurnCount);
     daemon.registerBeforeStop(() => groups.dispose());
     let stopping = false;
-    const stopDaemon = async () => {
+    const stopDaemon = async (trigger = "shutdown") => {
       if (stopping) return;
       stopping = true;
+      daemon.logger.info("daemon.exit.begin", {
+        trigger,
+        activeWorkCount: daemon.getActiveWorkCount(),
+      });
       await daemon.stop();
       process.exit(0);
     };
-    daemon.setShutdownHandler(stopDaemon);
+    daemon.setShutdownHandler(() => stopDaemon("api_shutdown"));
     const info = await daemon.start();
     workflows.recoverOrphansOnBoot();
     io.stdout(
@@ -687,8 +709,41 @@ export async function runCli(
       }),
     );
 
-    process.once("SIGINT", () => void stopDaemon());
-    process.once("SIGTERM", () => void stopDaemon());
+    process.on("uncaughtException", (err) => {
+      daemon.logger.recordCrash("uncaughtException", err, {
+        activeWorkCount: daemon.getActiveWorkCount(),
+      });
+      try {
+        io.stderr(`[plexus-daemon] FATAL uncaughtException: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+      } catch {
+        // Ignore stderr write errors.
+      }
+      process.exit(1);
+    });
+    process.on("unhandledRejection", (reason) => {
+      daemon.logger.recordCrash("unhandledRejection", reason, {
+        activeWorkCount: daemon.getActiveWorkCount(),
+      });
+      try {
+        io.stderr(`[plexus-daemon] unhandledRejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`);
+      } catch {
+        // Ignore stderr write errors.
+      }
+    });
+    process.once("SIGINT", () => {
+      daemon.logger.info("daemon.signal", {
+        signal: "SIGINT",
+        activeWorkCount: daemon.getActiveWorkCount(),
+      });
+      void stopDaemon("SIGINT");
+    });
+    process.once("SIGTERM", () => {
+      daemon.logger.info("daemon.signal", {
+        signal: "SIGTERM",
+        activeWorkCount: daemon.getActiveWorkCount(),
+      });
+      void stopDaemon("SIGTERM");
+    });
     await new Promise(() => {});
     return 0;
   }
@@ -880,9 +935,18 @@ export async function runCli(
       case "status": {
         const ref = positional[1];
         const statusFilter = flagStr(flags, "status");
+        const taskIds = parseTaskFilterFlags(multiFlags);
+        const activeOnly = flags.active === true || flags["active-only"] === true;
+        const limit = flagStr(flags, "limit");
+        const qs = new URLSearchParams();
+        qs.set("caller", caller);
+        if (statusFilter) qs.set("status", statusFilter);
+        if (taskIds && taskIds.length > 0) qs.set("taskIds", taskIds.join(","));
+        if (activeOnly) qs.set("activeOnly", "1");
+        if (limit) qs.set("limit", limit);
         const path = ref
           ? `/api/bridge/tasks/${encodeURIComponent(ref)}?caller=${encodeURIComponent(caller)}`
-          : `/api/bridge/tasks?caller=${encodeURIComponent(caller)}${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ""}`;
+          : `/api/bridge/tasks?${qs.toString()}`;
         const res = await apiRequest(bridgeTarget, "GET", path, undefined, callerHeaders);
         io.stdout(JSON.stringify(res, null, 2));
         return 0;
@@ -980,11 +1044,14 @@ export async function runCli(
         return 0;
       }
       case "models": {
-        const refresh = flags.refresh === true ? "1" : "0";
+        const qs = new URLSearchParams();
+        qs.set("refresh", flags.refresh === true ? "1" : "0");
+        if (flagStr(flags, "harness")) qs.set("harnessId", flagStr(flags, "harness")!);
+        if (flags.compact === true) qs.set("compact", "1");
         const res = await apiRequest(
           bridgeTarget,
           "GET",
-          `/api/models/catalog?refresh=${refresh}`,
+          `/api/models/catalog?${qs.toString()}`,
           undefined,
           callerHeaders,
         );
