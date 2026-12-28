@@ -11,6 +11,8 @@ import {
   RequestError,
   type AgentCapabilities,
   type ClientConnection,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type McpServer,
   type NewSessionResponse,
   type RequestPermissionRequest,
@@ -22,6 +24,7 @@ import {
   detectProviderErrorBannerInText,
   extractStructuredJson,
   type AdapterCapabilities,
+  type ForkSessionInput,
   type HarnessAdapter,
   type HarnessProbeResult,
   type HarnessProfile,
@@ -34,6 +37,8 @@ import {
   type RuntimeEvent,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
+  type RuntimeUserInputRequest,
+  type RuntimeUserInputResponse,
   type SendTurnInput,
   type SessionRecord,
   type SpawnSessionInput,
@@ -65,6 +70,8 @@ import {
 } from "./harness-session-isolation.js";
 import { normalizeTokenUsage, type NormalizedTokenUsage } from "./usage.js";
 import {
+  buildElicitationContentFromAnswers,
+  buildQuestionsFromElicitationSchema,
   buildTurnPromptWithFiles,
   extractToolOutputPreview,
   extractToolTarget,
@@ -94,6 +101,10 @@ export interface AcpDriverOptions {
     req: RuntimePermissionRequest,
     signal: AbortSignal,
   ) => Promise<RuntimePermissionDecision>;
+  onUserInputRequest?: (
+    req: RuntimeUserInputRequest,
+    signal: AbortSignal,
+  ) => Promise<RuntimeUserInputResponse>;
   onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
   onSessionClosed?: (sessionId: string) => void;
   /** Backoff schedule (ms) for tearing down and rebuilding a cold-start crippled ACP child process. */
@@ -787,6 +798,11 @@ function supportsAcpSessionClose(caps?: AgentCapabilities): boolean {
   return sc ? isAcpCapEnabled(sc.close) : false;
 }
 
+function supportsAcpSessionFork(caps?: AgentCapabilities): boolean {
+  const sc = getAcpSessionCapabilities(caps);
+  return sc ? isAcpCapEnabled(sc.fork) : false;
+}
+
 /**
  * Universal Agent Client Protocol (ACP over stdio JSON-RPC 2.0) runtime adapter
  * built cleanly on `@agentclientprotocol/sdk`.
@@ -799,6 +815,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
   private readonly harnessStateDir?: string;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
+  private readonly onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
   private readonly onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   private readonly coldStartRetryDelaysMs: readonly number[];
@@ -817,6 +834,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     this.harnessStateDir = options.harnessStateDir;
     this.getMcpServers = options.getMcpServers;
     this.onPermissionRequest = options.onPermissionRequest;
+    this.onUserInputRequest = options.onUserInputRequest;
     this.onBeforeFileWrite = options.onBeforeFileWrite;
     this.onSessionClosed = options.onSessionClosed;
     this.coldStartRetryDelaysMs =
@@ -831,6 +849,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       listModels: async (opts) => this.listModelsImpl(opts),
       spawnSession: async (input) => this.spawnSessionImpl(input),
       resumeSession: async (input) => this.resumeSessionImpl(input),
+      forkSession: async (input) => this.forkSessionImpl(input),
       sendTurn: async (input, onEvent) => this.sendTurnImpl(input, onEvent),
       steerTurn: async (sessionId, prompt) => this.steerTurnImpl(sessionId, prompt),
       cancelSession: async (sessionId) => this.cancelSessionImpl(sessionId),
@@ -943,6 +962,11 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     app.onRequest(methods.client.session.requestPermission, async (ctx) => {
       const state = getState();
       return this.handlePermissionRequest(state, ctx.params, ctx.signal, String(ctx.requestId ?? ""));
+    });
+
+    app.onRequest(methods.client.elicitation.create, async (ctx) => {
+      const state = getState();
+      return this.handleElicitationRequest(state, ctx.params, ctx.signal, String(ctx.requestId ?? ""));
     });
 
     app.onRequest(methods.client.fs.readTextFile, async (ctx) => {
@@ -1070,6 +1094,49 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       return { outcome: { outcome: "selected", optionId: decision.optionId } };
     }
     return { outcome: { outcome: "cancelled" } };
+  }
+
+  private async handleElicitationRequest(
+    state: ActiveAcpSession,
+    params: CreateElicitationRequest,
+    signal: AbortSignal,
+    requestId: string,
+  ): Promise<CreateElicitationResponse> {
+    if (!this.onUserInputRequest || params.mode !== "form") {
+      return { action: "decline" };
+    }
+    const message = typeof params.message === "string" ? params.message : "Input requested";
+    const questions = buildQuestionsFromElicitationSchema(message, params.requestedSchema);
+    const req: RuntimeUserInputRequest = {
+      requestId: requestId || `elicit_${Date.now()}`,
+      sessionId: state.record.sessionId,
+      ...(state.record.parentSessionId ? { parentSessionId: state.record.parentSessionId } : {}),
+      title: message.slice(0, 128) || `Input requested by ${this.profile.displayName}`,
+      prompt: message,
+      questions,
+      isBlocking: true,
+    };
+    state.activeTurn?.onEvent?.({
+      kind: "runtime_request",
+      data: {
+        requestId: req.requestId,
+        kind: "user_input",
+        title: req.title,
+        questions: req.questions,
+      },
+    });
+    const response = await this.onUserInputRequest(req, signal);
+    if (response.outcome === "answered") {
+      return {
+        action: "accept",
+        content: buildElicitationContentFromAnswers(
+          params.requestedSchema,
+          response.answers,
+          questions,
+        ),
+      };
+    }
+    return { action: "cancel" };
   }
 
   private async openChildConnection(input: {
@@ -1263,6 +1330,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
             writeTextFile: Boolean(this.profile.advertiseFsWrite),
           },
           terminal: false,
+          ...(this.onUserInputRequest ? { elicitation: { form: {} } } : {}),
         },
         clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
       });
@@ -1568,6 +1636,99 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     throw new Error(
       `ACP harness "${this.profile.id}" resume failed to initialize model table (loadCodeAssist: EOF)`,
     );
+  }
+
+  private async forkSessionImpl(input: ForkSessionInput): Promise<SessionRecord> {
+    const target: ModelTarget = input.modelTarget ?? {
+      harnessId: this.profile.id,
+      providerId: this.profile.id,
+      modelId: "default",
+    };
+
+    const state = await this.openChildConnection({
+      sessionId: input.newSessionId,
+      cwd: input.cwd,
+      modelTarget: target,
+      permission:
+        input.permission ??
+        ((input.permissionPolicy ?? this.profile.permissionPolicy) === "full-auto"
+          ? "workspace-exec"
+          : "workspace-write"),
+      permissionPolicy: input.permissionPolicy ?? this.profile.permissionPolicy,
+      parentSessionId: input.parentSessionId,
+      role: input.role,
+      envOverrides: input.envOverrides,
+    });
+    state.wasResumed = true;
+    state.completedTurns = 0;
+
+    try {
+      if (!supportsAcpSessionFork(state.agentCapabilities)) {
+        throw new Error(
+          `ACP harness "${this.profile.id}" does not advertise native session/fork capability`,
+        );
+      }
+
+      const mcpResolved =
+        this.profile.injectPlexusMcp !== false && this.getMcpServers
+          ? await this.getMcpServers({
+              sessionId: input.newSessionId,
+              cwd: state.cwdRoot,
+              parentSessionId: input.parentSessionId,
+              role: input.role,
+              agentCapabilities: state.agentCapabilities,
+            })
+          : [];
+      const mcpServers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
+      if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
+        state.mcpCleanup = mcpResolved.cleanup;
+      }
+
+      const forkRes = (await state.connection.agent.request("session/fork", {
+        sessionId: input.sourceNativeSessionId,
+        cwd: state.cwdRoot,
+        mcpServers,
+      })) as Partial<NewSessionResponse> & {
+        sessionId?: string;
+        models?: { availableModels?: Array<{ modelId?: string }> };
+      };
+
+      if (!forkRes?.sessionId) {
+        throw new Error(`ACP harness "${this.profile.id}" session/fork returned no sessionId`);
+      }
+
+      state.nativeSessionId = forkRes.sessionId;
+      state.firstTurnSent = true;
+      state.record = {
+        ...state.record,
+        nativeSessionId: forkRes.sessionId,
+        ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+        ...(input.role ? { role: input.role } : {}),
+        updatedAt: Date.now(),
+      };
+
+      const syntheticSessionRes: NewSessionResponse & {
+        models?: { availableModels?: Array<{ modelId?: string }> };
+      } = {
+        sessionId: forkRes.sessionId,
+        ...(forkRes.configOptions ? { configOptions: forkRes.configOptions } : {}),
+        ...(forkRes.modes ? { modes: forkRes.modes } : {}),
+        ...(forkRes.models ? { models: forkRes.models } : {}),
+      };
+
+      const latestConfigOptions = input.modelTarget
+        ? await this.applySessionModelIfSupported(state, syntheticSessionRes, target)
+        : forkRes.configOptions ?? undefined;
+      if ((latestConfigOptions?.length ?? syntheticSessionRes.configOptions?.length ?? 0) > 0) {
+        await this.applySessionModeIfSupported(state, syntheticSessionRes, latestConfigOptions);
+      }
+
+      this.sessions.set(input.newSessionId, state);
+      return state.record;
+    } catch (err) {
+      await this.terminateChildProcess(state);
+      throw err;
+    }
   }
 
   private async applySessionModeIfSupported(

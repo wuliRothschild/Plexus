@@ -8,14 +8,14 @@ Orchestration control plane and desktop workbench for native Agent Harnesses.
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![Version](https://img.shields.io/badge/version-v0.1.5-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.5)
+[![Version](https://img.shields.io/badge/version-v0.1.6-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Node%2024%20%2B%20React%2019-Tauri%202-5BC67A?style=flat-square)](https://tauri.app)
 
 </div>
 
 <p align="center">
-  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.5 End-to-End Orchestration Demo" width="100%" />
+  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.6 End-to-End Orchestration Demo" width="100%" />
 </p>
 
 ## Overview
@@ -34,7 +34,7 @@ Every group member remains a native session with zero Plexus-imposed permission 
 
 ### Universal agent bridge (`plexus-bridge`)
 
-`BridgeService` lets any host agent or terminal user run, spawn, steer, resume, inspect, message, approve, merge, and cancel subagents across any configured harness without writing a workflow script. Tasks support detached Git worktree isolation (`worktree` / `share`) with atomic `merge` (`dryRun`, `apply`, or `discard`), one-shot `run`, batch `wait` (`waitAll` and `includeResults`), hierarchical task trees with monotonic permission tiers (`read` < `work` < `full`), decoupled `wait` and exact-once cursor `inbox` delivery, peer `tell` notes, automatic recovery from transient drops or incomplete outputs, and lead-workspace `cwd` alignment.
+`BridgeService` lets any host agent or terminal user run, spawn, steer, fork, wake, resume, inspect, message, answer structured questions, approve, merge, and cancel subagents across any configured harness without writing a workflow script. Tasks support detached Git worktree isolation (`worktree` / `share`) with atomic `merge` (`dryRun`, `apply`, or `discard`), one-shot `run`, batch `wait` (`waitAll` and `includeResults`), native lossless session forking (`thread/fork`, `session/fork`, `--fork-session`) with cross-harness `ContextHandoff` fallback, dual-settled blocking and async structured user-input elicitation (Codex `item/tool/requestUserInput` & `agentMessage.questions`, Claude `AskUserQuestion`, ACP `elicitation/create`, ZCode `interaction/requestUserInput`) answerable identically by parent agents or humans in Needs You, hierarchical task trees with monotonic permission tiers (`read` < `work` < `full`), decoupled `wait` and exact-once cursor `inbox` delivery, peer `tell` notes, automatic recovery from transient drops or incomplete outputs, and lead-workspace `cwd` alignment.
 
 Default subagent routing (`native`, `plexus_default`, `plexus_only`) is enforced through native host lifecycle hooks (`SessionStart`, `PreToolUse`, and DeepSeek Harness Cordis middleware) with anti-recursion guards (`PLEXUS_BRIDGE_TASK_ID`). Plexus never edits `AGENTS.md` or `CLAUDE.md`.
 

@@ -4006,6 +4006,36 @@ button:focus-visible {
   background: var(--plexus-active);
 }
 
+.plexus-inbox-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.plexus-inbox-question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--plexus-r-md);
+  border: 1px solid var(--plexus-border);
+  background: var(--plexus-recess);
+}
+
+.plexus-inbox-question-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.plexus-inbox-question-text {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--plexus-text);
+  line-height: 1.5;
+}
+
 .plexus-approval-inline {
   display: flex;
   flex-direction: column;

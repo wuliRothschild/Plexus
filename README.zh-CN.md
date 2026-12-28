@@ -8,14 +8,14 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![版本](https://img.shields.io/badge/version-v0.1.5-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.5)
+[![版本](https://img.shields.io/badge/version-v0.1.6-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6)
 [![许可证](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![技术栈](https://img.shields.io/badge/Node%2024%20%2B%20React%2019-Tauri%202-5BC67A?style=flat-square)](https://tauri.app)
 
 </div>
 
 <p align="center">
-  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.5 全流程编排演示" width="100%" />
+  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.6 全流程编排演示" width="100%" />
 </p>
 
 ## 简介
@@ -34,7 +34,7 @@ Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复�
 
 ### 通用子代理桥（`plexus-bridge`）
 
-`BridgeService` 允许任意宿主代理或终端用户无需编写工作流脚本，直接跨已配置 Harness 执行单次 `run`，并对子代理进行派生、引导、续跑、查看、通讯、审批、合并和取消。任务支持独立 Git worktree 隔离（`worktree` / `share`）与原子补丁合并（`merge` 支持 `dryRun`、`apply` 与 `discard`）、批量 `wait`（`waitAll` 与 `includeResults`）、层级任务树、单调递减权限分级（`read` < `work` < `full`）、不消耗游标的 `wait` 与精确一次 `inbox` 投递、同级 `tell` 通信、断线或残缺输出自动续跑，以及主代理工作区 `cwd` 自动对齐。
+`BridgeService` 允许任意宿主代理或终端用户无需编写工作流脚本，直接跨已配置 Harness 执行单次 `run`，并对子代理进行派生、引导、原生分支（`fork`）、主动唤醒（`wake`）、续跑、查看、通讯、结构化多题答复、审批、合并和取消。任务支持独立 Git worktree 隔离（`worktree` / `share`）与原子补丁合并（`merge` 支持 `dryRun`、`apply` 与 `discard`）、批量 `wait`（`waitAll` 与 `includeResults`）、同运行时原生无损分支（Codex `thread/fork`、ACP/ZCode `session/fork`、Claude `--fork-session`）与跨运行时 `ContextHandoff` 兜底、跨驱动阻塞式与非阻塞式结构化提问双端原子结算（覆盖 Codex `item/tool/requestUserInput` 与 `agentMessage.questions`、Claude `AskUserQuestion`、ACP `elicitation/create`、ZCode `interaction/requestUserInput`，父代理与「待我处理」均可作答）、层级任务树、单调递减权限分级（`read` < `work` < `full`）、不消耗游标的 `wait` 与精确一次 `inbox` 投递、同级 `tell` 通信、断线或残缺输出自动续跑，以及主代理工作区 `cwd` 自动对齐。
 
 默认子代理路由（`native`、`plexus_default`、`plexus_only`）完全通过宿主原生生命周期 Hooks（`SessionStart`、`PreToolUse` 与 DSH Cordis 中间件）实现，内置 `PLEXUS_BRIDGE_TASK_ID` 防递归保护，绝不修改用户任何 `AGENTS.md` 或 `CLAUDE.md`。
 

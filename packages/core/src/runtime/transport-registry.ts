@@ -31,6 +31,7 @@ export interface TransportRuntimeContext {
   harnessStateDir?: string;
   getMcpServers?: AcpDriverOptions["getMcpServers"];
   onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
+  onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
   onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   env?: NodeJS.ProcessEnv;
@@ -99,6 +100,7 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         harnessStateDir: resolveStateDir(ctx),
         getMcpServers: ctx.getMcpServers,
         onPermissionRequest: ctx.onPermissionRequest,
+        onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
@@ -134,6 +136,7 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         harnessStateDir: resolveStateDir(ctx),
         getMcpServers: ctx.getMcpServers,
         onPermissionRequest: ctx.onPermissionRequest,
+        onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
@@ -157,6 +160,7 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         harnessStateDir: resolveStateDir(ctx),
         getMcpServers: ctx.getMcpServers,
         onPermissionRequest: ctx.onPermissionRequest,
+        onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
@@ -175,6 +179,7 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         harnessStateDir: resolveStateDir(ctx),
         getMcpServers: ctx.getMcpServers,
         onPermissionRequest: ctx.onPermissionRequest,
+        onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,

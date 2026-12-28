@@ -5,6 +5,7 @@ import {
   ACTIONABLE_BRIDGE_EVENT_KINDS,
   BRIDGE_TIER_RANK,
   BridgeAskRequestSchema,
+  BridgeForkRequestSchema,
   BridgeInboxRequestSchema,
   BridgeMergeRequestSchema,
   BridgeRunRequestSchema,
@@ -13,11 +14,15 @@ import {
   BridgeTaskRecordSchema,
   BridgeTellRequestSchema,
   BridgeWaitRequestSchema,
+  BridgeWakeRequestSchema,
   bridgeTierToPermissions,
   canDelegateBridgeTier,
   DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS,
   DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
   DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
+  formatUserInputAnswersSummary,
+  formatUserInputQuestionsPrompt,
+  normalizeUserInputAnswers,
   packBridgeInboxItems,
   parseCallerIdentity,
   parseModelRef,
@@ -30,18 +35,25 @@ import {
   type BridgeTaskStatus,
   type BridgeWorkspaceMode,
   type BridgeWorkspaceStatus,
+  type InteractionOption,
   type ModelTarget,
   type PackedInboxItem,
   type PermissionCeiling,
   type PermissionPolicy,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
+  type RuntimeUserInputQuestion,
+  type RuntimeUserInputRequest,
+  type RuntimeUserInputResponse,
   type SessionRecord,
 } from "@plexus/protocol";
 import { permissionPolicyToBridgeTier } from "../../config/host-permissions.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
 import { parseNonNegativeIntEnv } from "../../gateway/timeout-policy.js";
-import { cleanupPlexusOwnedNativeSessionArtifacts } from "../../runtime/model-switch-service.js";
+import {
+  buildSessionTranscriptHandoffPrompt,
+  cleanupPlexusOwnedNativeSessionArtifacts,
+} from "../../runtime/model-switch-service.js";
 import {
   detectIncompleteOrDegenerateTurnOutput,
   isTransientRecoverableTurnError,
@@ -264,6 +276,28 @@ interface PendingBridgeApproval {
   resolved: boolean;
 }
 
+interface PendingBridgeUserInput {
+  qid: string;
+  interactionId: string;
+  taskId: string;
+  recipient: string;
+  questions: RuntimeUserInputQuestion[];
+  resolve: (response: RuntimeUserInputResponse) => void;
+  resolved: boolean;
+}
+
+export interface BridgeForkResult {
+  task: BridgeTaskRecord;
+  sourceTaskId: string;
+  forkMode: "native" | "handoff";
+}
+
+export interface BridgeWakeResult {
+  task: BridgeTaskRecord;
+  woke: boolean;
+  delivery: "steered" | "queued" | "resumed" | "tier_updated" | "already_running" | "already_queued";
+}
+
 export interface BridgeWaitTaskSummary {
   taskId: string;
   name?: string;
@@ -447,7 +481,10 @@ export class BridgeService {
   private readonly pendingSlotQueue = new Map<string, PendingBridgeSlot>();
   private readonly activeLoops = new Set<Promise<void>>();
   private readonly pendingApprovals = new Map<string, PendingBridgeApproval>();
+  private readonly pendingUserInputs = new Map<string, PendingBridgeUserInput>();
+  private readonly handledReplyInteractionIds = new Set<string>();
   private readonly waiters = new Map<string, Set<() => void>>();
+  private readonly unsubscribeInteractionResolved: () => void;
   private disposed = false;
 
   constructor(
@@ -476,6 +513,42 @@ export class BridgeService {
         });
       },
     });
+
+    // Dual-settlement bridge: when a human answers a non-blocking subagent question (e.g. Codex
+    // `agentMessage.questions` or `bridge.ask`) directly in Needs You, automatically deliver the
+    // formatted answer back to the bridged subagent without requiring a separate CLI/MCP `reply`.
+    this.unsubscribeInteractionResolved = this.daemon.interactions.onResolved(
+      (interaction, decision, responderId) => {
+        if (this.disposed || !this.daemon.db.isOpen) return;
+        if (!interaction.scope.startsWith("bridge:")) return;
+        if (interaction.sourceKind === "acp_permission") return;
+        if (decision.outcome === "cancelled") return;
+        if (this.pendingUserInputs.has(interaction.interactionId)) return;
+        if (this.handledReplyInteractionIds.has(interaction.interactionId)) return;
+        const taskId = interaction.scope.slice("bridge:".length);
+        if (!taskId) return;
+        const normalized =
+          interaction.questions && interaction.questions.length > 0
+            ? normalizeUserInputAnswers(interaction.questions, decision)
+            : undefined;
+        const formatted =
+          (normalized && formatUserInputAnswersSummary(interaction.questions, normalized)) ||
+          decision.text?.trim() ||
+          decision.label?.trim() ||
+          decision.value?.trim() ||
+          decision.reason?.trim() ||
+          "";
+        if (!formatted) return;
+        const safeCaller = responderId === "human" || responderId === "ui" ? "user" : responderId;
+        queueMicrotask(() => {
+          if (this.disposed || !this.daemon.db.isOpen) return;
+          void this.send(taskId, {
+            prompt: `[Answer to ${interaction.interactionId}]\n${formatted}`,
+            caller: safeCaller || "user",
+          }).catch(() => {});
+        });
+      },
+    );
 
     this.recoverInterruptedTasksOnStartup();
     this.daemon.registerActiveWorkCounter(() => this.activeSlotCallers.size + this.pendingSlotQueue.size);
@@ -713,7 +786,12 @@ export class BridgeService {
     }
   }
 
-  private cancelPendingApprovalsForTask(taskId: string, sessionId: string, reason: string): void {
+  private cancelPendingApprovalsForTask(
+    taskId: string,
+    sessionId: string,
+    reason: string,
+    opts?: { keepAsyncQuestions?: boolean },
+  ): void {
     for (const [reqId, pending] of [...this.pendingApprovals.entries()]) {
       if (pending.taskId === taskId && !pending.resolved) {
         pending.resolved = true;
@@ -726,8 +804,20 @@ export class BridgeService {
         pending.resolve({ outcome: "cancelled" });
       }
     }
-    if (this.daemon.db.isOpen) {
-      this.daemon.interactions.cancelBySession(sessionId);
+    for (const [qid, pending] of [...this.pendingUserInputs.entries()]) {
+      if (pending.taskId === taskId && !pending.resolved) {
+        pending.resolved = true;
+        this.pendingUserInputs.delete(qid);
+        try {
+          this.daemon.interactions.cancel(pending.interactionId, reason);
+        } catch {
+          // Ignore already resolved interaction.
+        }
+        pending.resolve({ outcome: "cancelled" });
+      }
+    }
+    if (!opts?.keepAsyncQuestions && this.daemon.db.isOpen) {
+      this.daemon.interactions.cancelBySession(sessionId, reason);
     }
   }
 
@@ -1257,9 +1347,18 @@ export class BridgeService {
 
       // Idle / failed / interrupted / cancelled / waiting -> resume native session & launch turn.
       const updated = decodeTaskRow(this.getTaskRow(fresh.taskId)!);
+      const storedMeta = this.daemon.sessions.getWithMetadata(updated.sessionId);
+      const storedSession = storedMeta?.session;
+      const pendingHandoff =
+        typeof storedMeta?.metadata.pendingHandoffContext === "string" &&
+        storedMeta.metadata.pendingHandoffContext.trim()
+          ? storedMeta.metadata.pendingHandoffContext.trim()
+          : undefined;
+      const handoffFallbackOnly = storedMeta?.metadata.handoffFallbackOnly === true;
+      let shouldInjectHandoff = Boolean(pendingHandoff && !handoffFallbackOnly);
+
       const liveStatus = await adapter.runtime.getSessionStatus(updated.sessionId);
       if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
-        const storedSession = this.daemon.sessions.get(updated.sessionId);
         const { permission, permissionPolicy } = bridgeTierToPermissions(updated.tier);
         const target =
           storedSession?.modelTarget ??
@@ -1268,49 +1367,470 @@ export class BridgeService {
           PLEXUS_BRIDGE_TASK_ID: updated.taskId,
           PLEXUS_HOME: this.daemon.paths.homeDir,
         };
-        const revived =
-          storedSession?.nativeSessionId && adapter.runtime.resumeSession
-            ? await adapter.runtime.resumeSession({
-                sessionId: updated.sessionId,
-                nativeSessionId: storedSession.nativeSessionId,
-                cwd: updated.cwd,
-                modelTarget: target,
-                permission,
-                permissionPolicy,
-                ...(storedSession.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
-                ...(storedSession.role ? { role: storedSession.role } : {}),
-                envOverrides: bridgeEnvOverrides,
-              })
-            : await adapter.runtime.spawnSession({
-                sessionId: updated.sessionId,
-                cwd: updated.cwd,
-                modelTarget: target,
-                permission,
-                permissionPolicy,
-                ...(storedSession?.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
-                ...(storedSession?.role ? { role: storedSession.role } : {}),
-                envOverrides: bridgeEnvOverrides,
-              });
+        let revived: SessionRecord | undefined;
+        if (storedSession?.nativeSessionId && adapter.runtime.resumeSession) {
+          try {
+            revived = await adapter.runtime.resumeSession({
+              sessionId: updated.sessionId,
+              nativeSessionId: storedSession.nativeSessionId,
+              cwd: updated.cwd,
+              modelTarget: target,
+              permission,
+              permissionPolicy,
+              ...(storedSession.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
+              ...(storedSession.role ? { role: storedSession.role } : {}),
+              envOverrides: bridgeEnvOverrides,
+            });
+          } catch (resumeErr) {
+            if (!pendingHandoff) throw resumeErr;
+            revived = undefined;
+            shouldInjectHandoff = true;
+          }
+        }
+        if (!revived) {
+          revived = await adapter.runtime.spawnSession({
+            sessionId: updated.sessionId,
+            cwd: updated.cwd,
+            modelTarget: target,
+            permission,
+            permissionPolicy,
+            ...(storedSession?.parentSessionId ? { parentSessionId: storedSession.parentSessionId } : {}),
+            ...(storedSession?.role ? { role: storedSession.role } : {}),
+            envOverrides: bridgeEnvOverrides,
+          });
+          if (pendingHandoff) shouldInjectHandoff = true;
+        }
+        const nextMeta: Record<string, unknown> = {
+          ...(storedMeta?.metadata ?? {}),
+          bridgeTaskId: updated.taskId,
+          bridgeCaller: updated.caller,
+          bridgeTier: updated.tier,
+          plexusOwnedNativeSession: true,
+        };
+        delete nextMeta.pendingHandoffContext;
+        delete nextMeta.handoffFallbackOnly;
         this.daemon.sessions.upsert(revived, {
           mode: "bridge",
           scopeId: `bridge:${updated.taskId}`,
-          metadata: {
-            bridgeTaskId: updated.taskId,
-            bridgeCaller: updated.caller,
-            bridgeTier: updated.tier,
-            plexusOwnedNativeSession: true,
-          },
+          metadata: nextMeta,
+        });
+      } else if (pendingHandoff && storedSession) {
+        const nextMeta: Record<string, unknown> = { ...(storedMeta?.metadata ?? {}) };
+        delete nextMeta.pendingHandoffContext;
+        delete nextMeta.handoffFallbackOnly;
+        this.daemon.sessions.upsert(storedSession, {
+          mode: "bridge",
+          scopeId: `bridge:${updated.taskId}`,
+          metadata: nextMeta,
         });
       }
 
+      const effectivePrompt =
+        shouldInjectHandoff && pendingHandoff ? `${pendingHandoff}\n\n---\n${prompt}` : prompt;
+
       this.launchTurnLoop(
         updated.taskId,
-        prompt,
+        effectivePrompt,
         input.timeoutMs ?? updated.timeoutMs ?? this.defaultTimeoutMs,
         updated.caller,
       );
       return { task: decodeTaskRow(this.getTaskRow(updated.taskId)!), delivery: "resumed" };
     });
+  }
+
+  /**
+   * Branches an existing bridge task into a sibling/child task under the same caller.
+   * Uses native runtime `forkSession` (Codex `thread/fork`, ACP `session/fork`, Claude `--fork-session`,
+   * ZCode `session/fork`) whenever on the same harness without mid-turn truncation, and seamlessly
+   * falls back to transcript copy + `ContextHandoff` for cross-harness, cross-model, or mid-turn forks.
+   */
+  async fork(taskRef: string, rawInput: unknown = {}): Promise<BridgeForkResult> {
+    const input = BridgeForkRequestSchema.parse(rawInput ?? {});
+    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+    const source = this.resolveTask(taskRef, parsedCaller.raw);
+    if (!source) {
+      throw new BridgeError(404, `Bridge task "${taskRef}" not found`);
+    }
+    const caller = source.caller;
+    const effectiveTier: BridgePermissionTier = input.tier ?? source.tier;
+
+    if (source.parentTaskId) {
+      const parentRow = this.getTaskRow(source.parentTaskId);
+      if (parentRow && !canDelegateBridgeTier(parentRow.tier, effectiveTier)) {
+        throw new BridgeError(
+          403,
+          `Permission escalation denied: "${parentRow.tier}" parent cannot fork "${effectiveTier}" task`,
+        );
+      }
+    }
+
+    const limits = this.getEffectiveLimits();
+    const activeCountRow = this.daemon.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM plexus_bridge_tasks WHERE caller = ? AND status IN ('queued', 'running')`,
+      )
+      .get(caller) as { cnt: number };
+    if (
+      input.prompt?.trim() &&
+      limits.maxConcurrentPerCaller > 0 &&
+      Number(activeCountRow.cnt) >= limits.maxConcurrentPerCaller
+    ) {
+      throw new BridgeError(
+        429,
+        `Caller "${caller}" reached active bridge concurrency limit (${limits.maxConcurrentPerCaller})`,
+      );
+    }
+
+    if (input.name) {
+      const existingAlias = this.daemon.db
+        .prepare(`SELECT task_id FROM plexus_bridge_tasks WHERE caller = ? AND name = ?`)
+        .get(caller, input.name) as { task_id: string } | undefined;
+      if (existingAlias) {
+        throw new BridgeError(
+          409,
+          `Task alias "${input.name}" is already in use for caller "${caller}" (${existingAlias.task_id})`,
+        );
+      }
+    }
+
+    const knownHarnesses = this.daemon.listAdapters().map((a) => a.harnessId);
+    const knownProviders = this.daemon.providers.list().map((p) => p.id);
+    let targetHarnessId = input.harnessId?.trim() || source.harnessId;
+    let targetModelRef = input.model?.trim() || source.modelRef;
+    let targetEffort = input.effort?.trim() || source.effort;
+
+    if (input.model?.trim() && !input.harnessId?.trim()) {
+      const parsedRef = parseModelRef(input.model.trim(), {
+        knownHarnessIds: knownHarnesses,
+        knownProviderIds: knownProviders,
+        defaultExternalHarnessId: source.harnessId,
+      });
+      if (parsedRef.harnessId) targetHarnessId = parsedRef.harnessId;
+      targetModelRef = parsedRef.baseValue || targetModelRef;
+      targetEffort = targetEffort || parsedRef.effort;
+    }
+
+    const adapter = this.daemon.getAdapter(targetHarnessId);
+    if (!adapter || !(await adapter.runtime.isAvailable())) {
+      throw new BridgeError(400, `Harness "${targetHarnessId}" is not registered or unavailable`);
+    }
+
+    const newTaskId = makeTaskId(targetHarnessId);
+    const newSessionId = `sess_${newTaskId}`;
+    const sourceSession = this.daemon.sessions.get(source.sessionId);
+    const modelTarget =
+      !input.model && !input.harnessId && !input.effort && sourceSession
+        ? sourceSession.modelTarget
+        : this.buildModelTarget(targetHarnessId, targetModelRef, targetEffort);
+    const { permission, permissionPolicy } = bridgeTierToPermissions(effectiveTier);
+    const now = Date.now();
+    const timeoutMs = input.timeoutMs ?? source.timeoutMs ?? this.defaultTimeoutMs;
+    const displayRole =
+      input.role?.trim() ||
+      input.name ||
+      `${source.name ?? source.taskId} (fork)`;
+    const workspaceMode: BridgeWorkspaceMode = input.workspaceMode ?? "inherit";
+    const baseCwd = resolve(input.cwd?.trim() || source.cwd);
+
+    let effectiveCwd = baseCwd;
+    let worktreePath: string | undefined;
+    let repoRoot: string | undefined;
+    let baseCommit: string | undefined;
+    let workspaceStatus: BridgeWorkspaceStatus | undefined;
+
+    if (workspaceMode === "worktree" || workspaceMode === "share") {
+      try {
+        const provisioned = await createBridgeWorktree({
+          cwd: baseCwd,
+          taskId: newTaskId,
+          worktreesDir: this.daemon.paths.worktreesDir,
+        });
+        effectiveCwd = provisioned.effectiveCwd;
+        worktreePath = provisioned.worktreePath;
+        repoRoot = provisioned.repoRoot;
+        baseCommit = provisioned.baseCommit;
+        workspaceStatus = "active";
+      } catch (err) {
+        throw new BridgeError(400, err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    // Copy Plexus transcript history so the forked session has complete UI continuity immediately.
+    const copiedEntries = this.daemon.transcripts.copyTranscript(source.sessionId, newSessionId, {
+      ...(input.upToTurn !== undefined ? { upToTurnIndex: input.upToTurn } : {}),
+      ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
+      scopeId: `bridge:${newTaskId}`,
+    });
+    const pendingHandoffContext = sourceSession
+      ? buildSessionTranscriptHandoffPrompt({
+          sourceSession,
+          entries: copiedEntries,
+          targetModel: modelTarget,
+          reason: "manual",
+          policy: this.daemon.settings.get().handoff,
+        })
+      : undefined;
+
+    const bridgeEnvOverrides = {
+      PLEXUS_BRIDGE_TASK_ID: newTaskId,
+      PLEXUS_HOME: this.daemon.paths.homeDir,
+    };
+
+    let forkMode: "native" | "handoff" = "handoff";
+    let forkedRuntimeRecord: SessionRecord | undefined;
+    const canTryNativeFork =
+      targetHarnessId === source.harnessId &&
+      input.upToTurn === undefined &&
+      input.upToSeq === undefined &&
+      Boolean(sourceSession?.nativeSessionId) &&
+      typeof adapter.runtime.forkSession === "function";
+
+    if (canTryNativeFork) {
+      try {
+        forkedRuntimeRecord = await adapter.runtime.forkSession!({
+          sourceSessionId: source.sessionId,
+          sourceNativeSessionId: sourceSession!.nativeSessionId!,
+          newSessionId,
+          cwd: effectiveCwd,
+          modelTarget,
+          permission,
+          permissionPolicy,
+          ...(source.parentTaskId ? { parentSessionId: `sess_${source.parentTaskId}` } : {}),
+          role: displayRole,
+          envOverrides: bridgeEnvOverrides,
+        });
+        forkMode = "native";
+      } catch {
+        forkedRuntimeRecord = undefined;
+        forkMode = "handoff";
+      }
+    }
+
+    const initialStatus: BridgeTaskStatus = input.prompt?.trim() ? "queued" : "idle";
+    const sessionRecord: SessionRecord = {
+      ...(forkedRuntimeRecord ?? {
+        sessionId: newSessionId,
+        harnessId: targetHarnessId,
+        runtimeTier: adapter.runtime.tier,
+        modelTarget,
+        cwd: effectiveCwd,
+        workspaceMode: worktreePath ? "share" : "inherit",
+        status: "idle" as const,
+        ...(source.parentTaskId ? { parentSessionId: `sess_${source.parentTaskId}` } : {}),
+        role: displayRole,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      workspaceMode: worktreePath ? "share" : "inherit",
+      ...(worktreePath ? { workspacePath: worktreePath } : {}),
+    };
+
+    try {
+      this.daemon.db.transaction(() => {
+        this.daemon.db.run(
+          `INSERT INTO plexus_bridge_tasks (
+            task_id, session_id, name, caller, parent_task_id, depth, harness_id, model_ref, effort,
+            tier, cwd, workspace_mode, worktree_path, repo_root, base_commit, workspace_status,
+            status, stalled, turns_completed, queued_json, timeout_ms, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', ?, ?, ?)`,
+          newTaskId,
+          newSessionId,
+          input.name ?? null,
+          caller,
+          source.parentTaskId ?? null,
+          source.depth,
+          targetHarnessId,
+          targetModelRef ?? null,
+          targetEffort ?? null,
+          effectiveTier,
+          effectiveCwd,
+          workspaceMode,
+          worktreePath ?? null,
+          repoRoot ?? null,
+          baseCommit ?? null,
+          workspaceStatus ?? null,
+          initialStatus,
+          input.upToTurn !== undefined ? Math.min(source.turnsCompleted, input.upToTurn + 1) : source.turnsCompleted,
+          timeoutMs,
+          now,
+          now,
+        );
+        this.daemon.sessions.upsert(sessionRecord, {
+          mode: "bridge",
+          scopeId: `bridge:${newTaskId}`,
+          metadata: {
+            bridgeTaskId: newTaskId,
+            bridgeCaller: caller,
+            bridgeTier: effectiveTier,
+            plexusOwnedNativeSession: true,
+            branchedFromSessionId: source.sessionId,
+            forkedFromTaskId: source.taskId,
+            forkMode,
+            ...(pendingHandoffContext ? { pendingHandoffContext } : {}),
+            ...(forkMode === "native" && pendingHandoffContext ? { handoffFallbackOnly: true } : {}),
+            ...(worktreePath ? { worktreePath, repoRoot, baseCommit } : {}),
+          },
+        });
+      });
+    } catch (err) {
+      if (forkedRuntimeRecord) {
+        await adapter.runtime.cancelSession(newSessionId).catch(() => {});
+      }
+      if (worktreePath) {
+        await removeBridgeWorktree({ repoRoot, worktreePath }).catch(() => {});
+      }
+      throw err;
+    }
+
+    this.daemon.transcripts.append(
+      {
+        sessionId: newSessionId,
+        timestamp: now,
+        kind: "system_notice",
+        code: "session_branched",
+        message: `Forked from "${source.name ?? source.taskId}" (${forkMode})`,
+        metadata: { sourceTaskId: source.taskId, sourceSessionId: source.sessionId, forkMode },
+      },
+      { scopeId: `bridge:${newTaskId}` },
+    );
+
+    this.recordEvent({
+      taskId: newTaskId,
+      kind: "spawned",
+      recipient: caller,
+      summary: `Forked ${source.name ?? source.taskId} -> ${input.name ?? newTaskId} (${targetHarnessId}, ${forkMode})`,
+      wakesWait: false,
+    });
+
+    if (input.prompt?.trim()) {
+      const prompt = input.prompt.trim();
+      if (forkMode === "handoff" && !forkedRuntimeRecord) {
+        const spawned = await adapter.runtime.spawnSession({
+          sessionId: newSessionId,
+          cwd: effectiveCwd,
+          modelTarget,
+          permission,
+          permissionPolicy,
+          ...(source.parentTaskId ? { parentSessionId: `sess_${source.parentTaskId}` } : {}),
+          role: displayRole,
+          envOverrides: bridgeEnvOverrides,
+        });
+        this.daemon.sessions.upsert(
+          {
+            ...spawned,
+            workspaceMode: worktreePath ? "share" : spawned.workspaceMode,
+            ...(worktreePath ? { workspacePath: worktreePath } : {}),
+          },
+          {
+            mode: "bridge",
+            scopeId: `bridge:${newTaskId}`,
+            metadata: {
+              bridgeTaskId: newTaskId,
+              bridgeCaller: caller,
+              bridgeTier: effectiveTier,
+              plexusOwnedNativeSession: true,
+              branchedFromSessionId: source.sessionId,
+              forkedFromTaskId: source.taskId,
+              forkMode,
+              ...(worktreePath ? { worktreePath, repoRoot, baseCommit } : {}),
+            },
+          },
+        );
+      } else if (forkMode === "native") {
+        // Native fork already has live session memory; clear fallback handoff now that turn starts cleanly.
+        const meta = this.daemon.sessions.getWithMetadata(newSessionId);
+        if (meta) {
+          const cleanedMeta = { ...meta.metadata };
+          delete cleanedMeta.pendingHandoffContext;
+          delete cleanedMeta.handoffFallbackOnly;
+          this.daemon.sessions.upsert(meta.session, {
+            mode: "bridge",
+            scopeId: `bridge:${newTaskId}`,
+            metadata: cleanedMeta,
+          });
+        }
+      }
+      const wirePrompt =
+        forkMode === "handoff" && pendingHandoffContext
+          ? `${pendingHandoffContext}\n\n---\n${prompt}`
+          : prompt;
+      this.launchTurnLoop(newTaskId, wirePrompt, timeoutMs, caller);
+    }
+
+    return {
+      task: decodeTaskRow(this.getTaskRow(newTaskId)!),
+      sourceTaskId: source.taskId,
+      forkMode,
+    };
+  }
+
+  /**
+   * Proactively wakes an idle, waiting, interrupted, failed, queued, or active bridge task.
+   * Resumes native sessions automatically, drains queued messages, or delivers an explicit nudge prompt.
+   */
+  async wake(taskRef: string, rawInput: unknown = {}): Promise<BridgeWakeResult> {
+    const input = BridgeWakeRequestSchema.parse(rawInput ?? {});
+    const caller = parseCallerIdentity(input.caller ?? "user").raw;
+    const task = this.resolveTask(taskRef, caller);
+    if (!task) {
+      throw new BridgeError(404, `Bridge task "${taskRef}" not found`);
+    }
+
+    if (this.pendingSlotQueue.has(task.taskId)) {
+      this.drainPendingSlotQueue();
+      if (input.prompt?.trim()) {
+        const res = await this.send(task.taskId, {
+          prompt: input.prompt.trim(),
+          caller,
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        });
+        return { task: res.task, woke: true, delivery: res.delivery };
+      }
+      return {
+        task: decodeTaskRow(this.getTaskRow(task.taskId)!),
+        woke: true,
+        delivery: "already_queued",
+      };
+    }
+
+    if (this.activeRuns.has(task.taskId)) {
+      if (input.prompt?.trim()) {
+        const res = await this.send(task.taskId, {
+          prompt: input.prompt.trim(),
+          caller,
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        });
+        return { task: res.task, woke: true, delivery: res.delivery };
+      }
+      return {
+        task: decodeTaskRow(this.getTaskRow(task.taskId)!),
+        woke: true,
+        delivery: "already_running",
+      };
+    }
+
+    const row = this.getTaskRow(task.taskId)!;
+    const queued = parseQueuedPrompts(row.queued_json);
+    let wakePrompt = input.prompt?.trim();
+    if (!wakePrompt && queued.length > 0) {
+      wakePrompt = queued.shift();
+      this.daemon.db.run(
+        `UPDATE plexus_bridge_tasks SET queued_json = ?, updated_at = ? WHERE task_id = ?`,
+        JSON.stringify(queued),
+        Date.now(),
+        task.taskId,
+      );
+    }
+    if (!wakePrompt) {
+      wakePrompt = "Resume your assigned task and report your current progress or findings.";
+    }
+
+    const res = await this.send(task.taskId, {
+      prompt: wakePrompt,
+      caller,
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    });
+    return { task: res.task, woke: true, delivery: res.delivery };
   }
 
   private launchTurnLoop(
@@ -1732,6 +2252,14 @@ export class BridgeService {
           (evt.data.phase === "llm_streaming" || evt.data.phase === "first_byte")
         ) {
           markProgress(runEntry.inFlightTools.size > 0 ? "running_tool" : "streaming");
+        } else if (evt.kind === "user_questions") {
+          const rawQuestions = Array.isArray(evt.data.questions)
+            ? (evt.data.questions as RuntimeUserInputQuestion[])
+            : [];
+          if (rawQuestions.length > 0) {
+            markProgress("streaming");
+            this.recordAsyncUserQuestions(task, rawQuestions, turnNumber, typeof evt.data.text === "string" ? evt.data.text : undefined);
+          }
         }
 
         recordTurnRuntimeEvent({
@@ -1945,7 +2473,9 @@ export class BridgeService {
 
         await captureWorktreeDiff();
         this.recordTaskModelHealth(task, true, { latencyMs: doneAt - runEntry.startedAt });
-        this.cancelPendingApprovalsForTask(taskId, task.sessionId, "turn_completed");
+        this.cancelPendingApprovalsForTask(taskId, task.sessionId, "turn_completed", {
+          keepAsyncQuestions: true,
+        });
 
         const finalToolCalls = Math.max(cumulativeToolCalls, turnToolCallCount, outcome.toolCallCount ?? 0);
         const finalReasoning = (outcome.lastReasoning ?? capturedReasoning).trim() || undefined;
@@ -1973,7 +2503,7 @@ export class BridgeService {
 
         const pendingQuestions = this.daemon.interactions.list({
           scope: `bridge:${taskId}`,
-          status: "pending",
+          statuses: ["pending", "escalated"],
         });
         const nextStatus: BridgeTaskStatus = pendingQuestions.length > 0 ? "waiting" : "idle";
         this.daemon.db.run(
@@ -2029,6 +2559,7 @@ export class BridgeService {
         if (runEntry.turnTimer) clearTimeout(runEntry.turnTimer);
         if (runEntry.stallTimer) clearTimeout(runEntry.stallTimer);
         this.activeRuns.delete(taskId);
+        this.notifyWaiters(task.caller);
       }
 
       // Drain next queued follow-up prompt atomically if any.
@@ -2078,6 +2609,18 @@ export class BridgeService {
   }
 
   private hasActiveTasksForCaller(caller: string, taskIds?: readonly string[]): boolean {
+    const filterSet = taskIds && taskIds.length > 0 ? new Set(taskIds) : undefined;
+    for (const activeTid of this.activeRuns.keys()) {
+      if (filterSet && !filterSet.has(activeTid)) continue;
+      const row = this.getTaskRow(activeTid);
+      if (
+        row &&
+        row.caller === caller &&
+        (row.status === "queued" || row.status === "running" || row.status === "waiting")
+      ) {
+        return true;
+      }
+    }
     if (taskIds && taskIds.length > 0) {
       const placeholders = taskIds.map(() => "?").join(", ");
       const row = this.daemon.db
@@ -2613,34 +3156,302 @@ export class BridgeService {
     return { qid, taskId: task.taskId, recipient: task.caller };
   }
 
-  /** Replies to a subagent question, resolving Needs You idempotently and steering/resuming the subagent. */
+  private buildSynthesizedSingleQuestionOptions(
+    questions: readonly RuntimeUserInputQuestion[],
+  ): InteractionOption[] | undefined {
+    const single = questions.length === 1 ? questions[0] : undefined;
+    if (!single?.options || single.options.length === 0 || single.multiSelect) {
+      return undefined;
+    }
+    return single.options.map((opt) => ({
+      value: opt.value ?? opt.label,
+      label: opt.label,
+      ...(opt.description ? { description: opt.description } : {}),
+    }));
+  }
+
+  private recordAsyncUserQuestions(
+    task: BridgeTaskRecord,
+    questions: readonly RuntimeUserInputQuestion[],
+    turnNumber: number,
+    leadText?: string,
+  ): string {
+    const qid = `bq_${randomBytes(4).toString("hex")}`;
+    const parsedTaskCaller = parseCallerIdentity(task.caller);
+    const resolvedParentSessionId = task.parentTaskId
+      ? `sess_${task.parentTaskId}`
+      : parsedTaskCaller.hostSessionId;
+    const title =
+      questions[0]?.header ||
+      questions[0]?.question?.slice(0, 128) ||
+      `Question from ${task.name ?? task.taskId}`;
+    const prompt = formatUserInputQuestionsPrompt(questions, leadText);
+    const options = this.buildSynthesizedSingleQuestionOptions(questions);
+
+    this.daemon.interactions.raise({
+      interactionId: qid,
+      scope: `bridge:${task.taskId}`,
+      sourceKind: "user_input",
+      sessionId: task.sessionId,
+      ...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {}),
+      actorName: task.name ?? task.taskId,
+      title,
+      prompt,
+      questions: [...questions],
+      ...(options ? { options } : {}),
+    });
+
+    const idHint =
+      questions.length > 1
+        ? `\n\n[Question IDs: ${questions.map((q) => q.id).join(", ")} — reply with qid="${qid}" using structured answers or plain text]`
+        : "";
+    this.recordEvent({
+      taskId: task.taskId,
+      kind: "question",
+      recipient: task.caller,
+      summary: title.slice(0, 180),
+      body: `${prompt}${idHint}`,
+      turn: turnNumber,
+      refId: qid,
+      wakesWait: true,
+    });
+    return qid;
+  }
+
+  /**
+   * Routes a blocking structured user-input / elicitation request (e.g. Codex `item/tool/requestUserInput`,
+   * Claude `AskUserQuestion`, ACP `elicitation/create`, ZCode `interaction/requestUserInput`) to BOTH
+   * the parent caller (`wait`/`inbox` + `reply`) AND Plexus `Needs You`, settling atomically once.
+   */
+  routeUserInputRequest(
+    taskId: string,
+    req: RuntimeUserInputRequest,
+    signal: AbortSignal,
+  ): Promise<RuntimeUserInputResponse> {
+    const row = this.getTaskRow(taskId);
+    if (!row) {
+      return Promise.resolve({ outcome: "cancelled" });
+    }
+    const task = decodeTaskRow(row);
+    const qid = `bq_${randomBytes(4).toString("hex")}`;
+    const parsedTaskCaller = parseCallerIdentity(task.caller);
+    const resolvedParentSessionId =
+      req.parentSessionId ??
+      (task.parentTaskId ? `sess_${task.parentTaskId}` : parsedTaskCaller.hostSessionId);
+    const prompt = formatUserInputQuestionsPrompt(req.questions, req.prompt);
+    const options = this.buildSynthesizedSingleQuestionOptions(req.questions);
+
+    const raised = this.daemon.interactions.raise({
+      interactionId: qid,
+      scope: `bridge:${task.taskId}`,
+      sourceKind: "user_input",
+      sessionId: req.sessionId,
+      ...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {}),
+      actorName: task.name ?? task.taskId,
+      title: req.title,
+      prompt,
+      questions: req.questions,
+      ...(options ? { options } : {}),
+    });
+
+    const now = Date.now();
+    this.daemon.db.run(
+      `UPDATE plexus_bridge_tasks SET status = 'waiting', updated_at = ? WHERE task_id = ? AND status = 'running'`,
+      now,
+      task.taskId,
+    );
+    this.daemon.sessions.updateStatus(task.sessionId, "waiting", now);
+
+    const idHint =
+      req.questions.length > 1
+        ? `\n\n[Question IDs: ${req.questions.map((q) => q.id).join(", ")} — reply with qid="${qid}" using structured answers or plain text]`
+        : "";
+    this.recordEvent({
+      taskId: task.taskId,
+      kind: "question",
+      recipient: task.caller,
+      summary: req.title.slice(0, 180),
+      body: `${prompt}${idHint}`,
+      refId: qid,
+      wakesWait: true,
+    });
+
+    return new Promise<RuntimeUserInputResponse>((resolveResponse) => {
+      const waitAc = new AbortController();
+      let autoTimer: ReturnType<typeof setTimeout> | undefined;
+      if (typeof req.autoResolutionMs === "number" && req.autoResolutionMs > 0) {
+        autoTimer = setTimeout(() => waitAc.abort(), req.autoResolutionMs);
+        autoTimer.unref?.();
+      }
+
+      const entry: PendingBridgeUserInput = {
+        qid,
+        interactionId: raised.record.interactionId,
+        taskId: task.taskId,
+        recipient: task.caller,
+        questions: req.questions,
+        resolve: resolveResponse,
+        resolved: false,
+      };
+      this.pendingUserInputs.set(qid, entry);
+
+      const finish = (response: RuntimeUserInputResponse) => {
+        if (entry.resolved) return;
+        entry.resolved = true;
+        if (autoTimer) clearTimeout(autoTimer);
+        this.pendingUserInputs.delete(qid);
+        if (!this.disposed && this.daemon.db.isOpen && this.activeRuns.has(task.taskId)) {
+          const ts = Date.now();
+          this.daemon.db.run(
+            `UPDATE plexus_bridge_tasks SET status = 'running', updated_at = ? WHERE task_id = ? AND status = 'waiting'`,
+            ts,
+            task.taskId,
+          );
+          this.daemon.sessions.updateStatus(task.sessionId, "running", ts);
+        }
+        resolveResponse(response);
+      };
+
+      if (signal.aborted) {
+        this.daemon.interactions.cancel(raised.record.interactionId, "upstream_withdrawn");
+        finish({ outcome: "cancelled" });
+        return;
+      }
+      signal.addEventListener(
+        "abort",
+        () => {
+          waitAc.abort();
+          this.daemon.interactions.cancel(raised.record.interactionId, "upstream_withdrawn");
+          finish({ outcome: "cancelled" });
+        },
+        { once: true },
+      );
+
+      // Listen to Needs You / InteractionStore settlement so human or agent replies resolve atomically.
+      void raised
+        .waitForDecision(waitAc.signal)
+        .then((decision) => {
+          if (decision.outcome === "cancelled") {
+            finish({ outcome: "cancelled" });
+            return;
+          }
+          const answers = normalizeUserInputAnswers(req.questions, decision);
+          finish({ outcome: "answered", answers });
+        })
+        .catch(() => {
+          finish({ outcome: "cancelled" });
+        });
+    });
+  }
+
+  /**
+   * Replies to a subagent question — either resolving an active blocking native RPC
+   * (`item/tool/requestUserInput`, `AskUserQuestion`, ACP `elicitation/create`, ZCode `requestUserInput`)
+   * in-place, or answering a non-blocking question (`agentMessage.questions` / `bridge.ask`) and
+   * delivering the reply via `send()`.
+   */
   async reply(
     qid: string,
-    answer: string,
+    answerOrInput:
+      | string
+      | { answer?: string; answers?: Record<string, string[]>; cancel?: boolean },
     callerInput = "user",
   ): Promise<{ ok: true; qid: string; taskId: string; delivery: string }> {
+    const payload =
+      typeof answerOrInput === "string" ? { answer: answerOrInput } : answerOrInput;
+    const rawAnswerText = payload.answer?.trim() ?? "";
     const interaction = this.daemon.interactions.get(qid);
-    if (!interaction) {
+    const pendingBlocking = this.pendingUserInputs.get(qid);
+
+    if (!interaction && !pendingBlocking) {
       throw new BridgeError(404, `Question "${qid}" not found`);
     }
-    const taskId = interaction.scope.startsWith("bridge:")
-      ? interaction.scope.slice("bridge:".length)
-      : "";
+
+    const taskId =
+      pendingBlocking?.taskId ??
+      (interaction?.scope.startsWith("bridge:")
+        ? interaction.scope.slice("bridge:".length)
+        : "");
     if (!taskId) {
       throw new BridgeError(400, `Interaction "${qid}" does not belong to a bridge task`);
     }
-    if (interaction.status === "pending" || interaction.status === "escalated") {
-      this.daemon.interactions.respond(
+
+    const questions = pendingBlocking?.questions ?? interaction?.questions;
+    const normalizedAnswers =
+      questions && questions.length > 0 && !payload.cancel
+        ? normalizeUserInputAnswers(questions, {
+            ...(payload.answers ? { answers: payload.answers } : {}),
+            ...(rawAnswerText ? { text: rawAnswerText } : {}),
+          })
+        : undefined;
+    const flatAnswersRecord: Record<string, string[]> | undefined = normalizedAnswers
+      ? Object.fromEntries(
+          Object.entries(normalizedAnswers).map(([k, v]) => [k, v.answers]),
+        )
+      : payload.answers;
+    const summaryText =
+      (normalizedAnswers && formatUserInputAnswersSummary(questions, normalizedAnswers)) ||
+      rawAnswerText;
+
+    // 1. Active blocking RPC path: settle InteractionStore + pending RPC directly without double-sending.
+    if (pendingBlocking && !pendingBlocking.resolved) {
+      if (interaction && (interaction.status === "pending" || interaction.status === "escalated")) {
+        this.daemon.interactions.respond(
+          qid,
+          payload.cancel
+            ? { outcome: "cancelled", ...(rawAnswerText ? { reason: rawAnswerText } : {}) }
+            : {
+                outcome: "answered",
+                ...(summaryText ? { value: summaryText.slice(0, 256), text: summaryText } : {}),
+                ...(flatAnswersRecord ? { answers: flatAnswersRecord } : {}),
+              },
+          callerInput,
+        );
+      }
+      if (!pendingBlocking.resolved) {
+        pendingBlocking.resolved = true;
+        this.pendingUserInputs.delete(qid);
+        pendingBlocking.resolve(
+          payload.cancel
+            ? { outcome: "cancelled" }
+            : { outcome: "answered", answers: normalizedAnswers ?? {} },
+        );
+      }
+      return {
+        ok: true,
         qid,
-        { outcome: "answered", value: answer.slice(0, 256), text: answer, reason: answer.slice(0, 4_096) },
-        callerInput,
-      );
+        taskId,
+        delivery: payload.cancel ? "cancelled" : "answered_blocking",
+      };
     }
-    const sent = await this.send(taskId, {
-      prompt: `[Answer to ${qid}]\n${answer}`,
-      caller: callerInput,
-    });
-    return { ok: true, qid, taskId, delivery: sent.delivery };
+
+    // 2. Non-blocking async question path (`agentMessage.questions` or `bridge.ask`).
+    this.handledReplyInteractionIds.add(qid);
+    try {
+      if (interaction && (interaction.status === "pending" || interaction.status === "escalated")) {
+        this.daemon.interactions.respond(
+          qid,
+          payload.cancel
+            ? { outcome: "cancelled", ...(rawAnswerText ? { reason: rawAnswerText } : {}) }
+            : {
+                outcome: "answered",
+                ...(summaryText ? { value: summaryText.slice(0, 256), text: summaryText, reason: summaryText.slice(0, 4_096) } : {}),
+                ...(flatAnswersRecord ? { answers: flatAnswersRecord } : {}),
+              },
+          callerInput,
+        );
+      }
+      if (payload.cancel) {
+        return { ok: true, qid, taskId, delivery: "cancelled" };
+      }
+      const sent = await this.send(taskId, {
+        prompt: `[Answer to ${qid}]\n${summaryText || rawAnswerText}`,
+        caller: callerInput,
+      });
+      return { ok: true, qid, taskId, delivery: sent.delivery };
+    } finally {
+      this.handledReplyInteractionIds.delete(qid);
+    }
   }
 
   /** Peer-to-peer note between sibling subagents with quiet (non-waking) CC to their parent. */
@@ -2912,6 +3723,13 @@ export class BridgeService {
         pending.resolve({ outcome: "cancelled" });
       }
     }
+    for (const [qid, pending] of [...this.pendingUserInputs.entries()]) {
+      if (pending.taskId === taskId && !pending.resolved) {
+        pending.resolved = true;
+        this.pendingUserInputs.delete(qid);
+        pending.resolve({ outcome: "cancelled" });
+      }
+    }
 
     if (row.worktree_path) {
       await removeBridgeWorktree({
@@ -2961,7 +3779,7 @@ export class BridgeService {
       if (Number(activeChildren.cnt) > 0) continue;
       const pendingInts = this.daemon.interactions.list({
         scope: `bridge:${row.task_id}`,
-        status: "pending",
+        statuses: ["pending", "escalated"],
       });
       if (pendingInts.length > 0) continue;
 
@@ -3017,6 +3835,7 @@ export class BridgeService {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.unsubscribeInteractionResolved();
     this.pendingSlotQueue.clear();
     this.activeSlotCallers.clear();
     for (const run of this.activeRuns.values()) {
@@ -3032,6 +3851,13 @@ export class BridgeService {
       }
     }
     this.pendingApprovals.clear();
+    for (const entry of this.pendingUserInputs.values()) {
+      if (!entry.resolved) {
+        entry.resolved = true;
+        entry.resolve({ outcome: "cancelled" });
+      }
+    }
+    this.pendingUserInputs.clear();
     for (const set of this.waiters.values()) {
       for (const fn of [...set]) fn();
     }

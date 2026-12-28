@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  formatUserInputAnswersSummary,
   isInteractionActionableForHuman,
   isTerminalInteractionStatus,
   type InteractionDecision,
@@ -205,7 +206,8 @@ function resolveDecisionSummary(
     return joined || msg.statusLabels[item.status];
   }
   if (d.outcome === "answered") {
-    return d.text?.trim() || d.reason?.trim() || matchedLabel || d.value?.trim() || msg.statusLabels.answered;
+    const structured = formatUserInputAnswersSummary(item.questions, d.answers);
+    return structured || d.text?.trim() || d.reason?.trim() || matchedLabel || d.value?.trim() || msg.statusLabels.answered;
   }
   return d.reason?.trim() || d.text?.trim() || msg.statusLabels.cancelled;
 }
@@ -321,6 +323,12 @@ export function NeedsYouView({
     Record<string, InteractionOption | undefined>
   >({});
   const [textById, setTextById] = useState<Record<string, string>>({});
+  const [questionChoicesById, setQuestionChoicesById] = useState<
+    Record<string, Record<string, string[]>>
+  >({});
+  const [questionOtherById, setQuestionOtherById] = useState<
+    Record<string, Record<string, string>>
+  >({});
   const [validationError, setValidationError] = useState<string | undefined>();
 
   useEffect(() => {
@@ -343,6 +351,38 @@ export function NeedsYouView({
 
   const submitItem = (item: InteractionRequest) => {
     if (!onRespond) return;
+
+    if (item.questions && item.questions.length > 0) {
+      const pickedMap = questionChoicesById[item.interactionId] ?? {};
+      const otherMap = questionOtherById[item.interactionId] ?? {};
+      const answers: Record<string, string[]> = {};
+      for (const q of item.questions) {
+        const picked = pickedMap[q.id] ?? [];
+        const other = (otherMap[q.id] ?? "").trim();
+        const combined = [...picked, ...(other ? [other] : [])].filter(Boolean);
+        if (combined.length > 0) {
+          answers[q.id] = combined;
+        }
+      }
+      const fallbackNote = (textById[item.interactionId] ?? "").trim();
+      if (Object.keys(answers).length === 0 && fallbackNote && item.questions.length === 1) {
+        answers[item.questions[0]!.id] = [fallbackNote];
+      }
+      if (Object.keys(answers).length === 0) {
+        setValidationError(msg.answerAllQuestionsHint);
+        return;
+      }
+      setValidationError(undefined);
+      const summary = formatUserInputAnswersSummary(item.questions, answers) || fallbackNote;
+      onRespond(item.interactionId, {
+        outcome: "answered",
+        answers,
+        ...(summary ? { text: summary, value: summary.slice(0, 256) } : {}),
+        ...(fallbackNote && fallbackNote !== summary ? { reason: fallbackNote } : {}),
+      });
+      return;
+    }
+
     const chosenOption = selectedOptionById[item.interactionId] ?? item.options?.[0];
     const enteredText = (textById[item.interactionId] ?? "").trim();
 
@@ -746,7 +786,109 @@ export function NeedsYouView({
                     </div>
                   ) : null}
 
-                  {activeItem.options && activeItem.options.length > 0 ? (
+                  {activeItem.questions && activeItem.questions.length > 0 ? (
+                    <div className="plexus-inbox-questions" data-testid="inbox-structured-questions">
+                      {activeItem.questions.map((q, qIdx) => {
+                        const picked =
+                          questionChoicesById[activeItem.interactionId]?.[q.id] ?? [];
+                        const otherVal =
+                          questionOtherById[activeItem.interactionId]?.[q.id] ?? "";
+                        const showTextInput =
+                          !q.options || q.options.length === 0 || q.allowOther !== false;
+                        return (
+                          <div
+                            key={q.id}
+                            className="plexus-inbox-question-card"
+                            data-testid={`inbox-question-${q.id}`}
+                          >
+                            <div className="plexus-inbox-question-head">
+                              <span className="plexus-badge">
+                                {q.header?.trim() || `Q${qIdx + 1}`}
+                              </span>
+                              <span className="plexus-inbox-question-text">{q.question}</span>
+                              {q.multiSelect ? (
+                                <span className="plexus-mono-muted" style={{ fontSize: 10.5 }}>
+                                  {msg.multiSelectHint}
+                                </span>
+                              ) : null}
+                            </div>
+
+                            {q.options && q.options.length > 0 ? (
+                              <div className="plexus-inbox-options">
+                                {q.options.map((opt, oi) => {
+                                  const isPicked = picked.includes(opt.label);
+                                  return (
+                                    <button
+                                      key={`${q.id}-${opt.label}-${oi}`}
+                                      type="button"
+                                      className="plexus-inbox-option-btn"
+                                      aria-pressed={isPicked}
+                                      onClick={() => {
+                                        setQuestionChoicesById((prev) => {
+                                          const itemMap = { ...(prev[activeItem.interactionId] ?? {}) };
+                                          const current = itemMap[q.id] ?? [];
+                                          if (q.multiSelect) {
+                                            itemMap[q.id] = current.includes(opt.label)
+                                              ? current.filter((v) => v !== opt.label)
+                                              : [...current, opt.label];
+                                          } else {
+                                            itemMap[q.id] = isPicked ? [] : [opt.label];
+                                          }
+                                          return { ...prev, [activeItem.interactionId]: itemMap };
+                                        });
+                                        setValidationError(undefined);
+                                      }}
+                                    >
+                                      <div className="plexus-row-between" style={{ width: "100%", gap: 8 }}>
+                                        <span>
+                                          <strong className="plexus-mono-muted" style={{ marginRight: 6 }}>
+                                            {oi + 1}.
+                                          </strong>
+                                          {opt.label}
+                                        </span>
+                                      </div>
+                                      {opt.description ? (
+                                        <span className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
+                                          {opt.description}
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+
+                            {showTextInput ? (
+                              <input
+                                type={q.isSecret ? "password" : "text"}
+                                aria-label={q.header ? `${q.header}: ${q.question}` : q.question}
+                                className="plexus-input"
+                                placeholder={
+                                  q.isSecret
+                                    ? msg.secretAnswerPlaceholder
+                                    : q.options && q.options.length > 0
+                                      ? msg.otherAnswerPlaceholder
+                                      : msg.answerPlaceholder
+                                }
+                                value={otherVal}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  setQuestionOtherById((prev) => ({
+                                    ...prev,
+                                    [activeItem.interactionId]: {
+                                      ...(prev[activeItem.interactionId] ?? {}),
+                                      [q.id]: v,
+                                    },
+                                  }));
+                                  if (v.trim()) setValidationError(undefined);
+                                }}
+                              />
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : activeItem.options && activeItem.options.length > 0 ? (
                     <div className="plexus-inbox-options">
                       {activeItem.options.map((opt, idx) => {
                         const selectedOpt =
@@ -788,23 +930,25 @@ export function NeedsYouView({
                     </div>
                   ) : null}
 
-                  <textarea
-                    aria-label={
-                      activeItem.options?.length ? msg.reasonPlaceholder : msg.answerPlaceholder
-                    }
-                    className="plexus-input"
-                    rows={2}
-                    style={{ height: "auto", padding: "8px 10px", resize: "vertical" }}
-                    placeholder={
-                      activeItem.options?.length ? msg.reasonPlaceholder : msg.answerPlaceholder
-                    }
-                    value={textById[activeItem.interactionId] ?? ""}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      setTextById((prev) => ({ ...prev, [activeItem.interactionId]: v }));
-                      if (v.trim()) setValidationError(undefined);
-                    }}
-                  />
+                  {!(activeItem.questions && activeItem.questions.length > 0) ? (
+                    <textarea
+                      aria-label={
+                        activeItem.options?.length ? msg.reasonPlaceholder : msg.answerPlaceholder
+                      }
+                      className="plexus-input"
+                      rows={2}
+                      style={{ height: "auto", padding: "8px 10px", resize: "vertical" }}
+                      placeholder={
+                        activeItem.options?.length ? msg.reasonPlaceholder : msg.answerPlaceholder
+                      }
+                      value={textById[activeItem.interactionId] ?? ""}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setTextById((prev) => ({ ...prev, [activeItem.interactionId]: v }));
+                        if (v.trim()) setValidationError(undefined);
+                      }}
+                    />
+                  ) : null}
 
                   {validationError ? (
                     <div

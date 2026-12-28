@@ -104,6 +104,10 @@ export const MESSAGE_TOOL_SCHEMA = {
   qid: z.string().optional().describe("Escalation question ID for reply/interaction actions."),
   question: z.string().optional().describe("Escalation question text or decision title."),
   answer: z.string().optional().describe("Reply text answering an escalation or interaction."),
+  answers: z
+    .record(z.string(), z.array(z.string()))
+    .optional()
+    .describe("Structured per-question answers map ({ [questionId]: string[] }) for respond_interaction on user_input prompts."),
   target: z.string().optional().describe("Target session/recipient filter for action=wait."),
   afterSeq: z.number().int().nonnegative().optional().describe("Return only messages after this sequence number."),
   timeoutMs: z.number().int().positive().optional().describe("Max milliseconds to wait for new messages."),
@@ -179,6 +183,8 @@ export const BRIDGE_TOOL_SCHEMA = {
       "run",
       "spawn",
       "send",
+      "fork",
+      "wake",
       "wait",
       "inbox",
       "merge",
@@ -195,7 +201,7 @@ export const BRIDGE_TOOL_SCHEMA = {
       "gc",
     ])
     .describe(
-      "Bridge action: use 'run' for one-shot spawn+wait+result; use 'spawn' + 'wait(waitAll: true, includeResults: true)' + 'merge' for parallel worktree orchestration; 'send' steers/resumes; 'models' returns catalog + live provider health.",
+      "Bridge action: 'run' for one-shot spawn+wait+result; 'spawn' + 'wait(waitAll: true, includeResults: true)' + 'merge' for parallel worktree orchestration; 'send' steers/resumes; 'fork' branches a task (native fork fast-path or cross-harness handoff); 'wake' proactively resumes/nudges a task; 'reply' answers blocking/async questions (plain text or structured answers); 'approve'/'deny' settles permissions; 'models' returns catalog + live gateway health.",
     ),
   harnessId: z
     .string()
@@ -210,7 +216,27 @@ export const BRIDGE_TOOL_SCHEMA = {
   message: z.string().optional().describe("Message text for tell (or fallback prompt)."),
   question: z.string().optional().describe("Question raised by a running subagent on action=ask."),
   answer: z.string().optional().describe("Answer delivered back to a waiting subagent on action=reply."),
+  answers: z
+    .record(z.string(), z.array(z.string()))
+    .optional()
+    .describe("Structured per-question answers map ({ [questionId]: string[] }) on action=reply for native multi-question user_input prompts."),
+  cancel: z
+    .boolean()
+    .optional()
+    .describe("On action=reply: set true to cancel/decline a pending user_input prompt."),
   context: z.string().optional().describe("Optional supporting context for action=ask."),
+  upToTurn: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("On action=fork: optional 0-based turn index cutoff for mid-conversation branching."),
+  upToSeq: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("On action=fork: optional transcript sequence cutoff for mid-conversation branching."),
   qid: z.string().optional().describe("Question ID returned by ask (for action=reply)."),
   reqId: z.string().optional().describe("Approval request ID (for action=approve or deny)."),
   reason: z.string().optional().describe("Optional rationale for approve/deny."),

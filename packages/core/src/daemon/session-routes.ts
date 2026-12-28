@@ -789,11 +789,44 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           "manual",
         );
 
+        let nativeForkedRecord: SessionRecord | undefined;
+        const canTryNativeFork =
+          nextHarnessId === sourceRow.session.harnessId &&
+          parsed.upToTurnIndex === undefined &&
+          parsed.upToSeq === undefined &&
+          Boolean(sourceRow.session.nativeSessionId);
+        if (canTryNativeFork) {
+          const adapter = daemon.getAdapter(nextHarnessId);
+          if (adapter?.runtime.forkSession) {
+            try {
+              nativeForkedRecord = await adapter.runtime.forkSession({
+                sourceSessionId,
+                sourceNativeSessionId: sourceRow.session.nativeSessionId!,
+                newSessionId,
+                cwd: sourceRow.session.cwd,
+                modelTarget: nextTarget,
+                permissionPolicy: daemon.getInheritedHostPermissionPolicy(),
+                parentSessionId: sourceSessionId,
+                role: newRole,
+              });
+            } catch {
+              // Fall back cleanly to transcript + ContextHandoff when native fork is unavailable.
+              nativeForkedRecord = undefined;
+            }
+          }
+        }
+
         const newRecord: SessionRecord = {
           sessionId: newSessionId,
           harnessId: nextHarnessId,
           runtimeTier: nextTier,
           modelTarget: nextTarget,
+          ...(nativeForkedRecord?.nativeSessionId
+            ? { nativeSessionId: nativeForkedRecord.nativeSessionId }
+            : {}),
+          ...(nativeForkedRecord?.nativeDeepLink
+            ? { nativeDeepLink: nativeForkedRecord.nativeDeepLink }
+            : {}),
           cwd: sourceRow.session.cwd,
           workspaceMode: sourceRow.session.workspaceMode,
           status: "idle",
@@ -808,11 +841,13 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           metadata: {
             plexusOwnedNativeSession: true,
             branchedFromSessionId: sourceSessionId,
+            forkMode: nativeForkedRecord ? "native" : "handoff",
             ...(parsed.upToTurnIndex !== undefined
               ? { branchedAtTurnIndex: parsed.upToTurnIndex }
               : {}),
             ...(parsed.upToSeq !== undefined ? { branchedAtSeq: parsed.upToSeq } : {}),
             ...(pendingHandoffContext ? { pendingHandoffContext } : {}),
+            ...(nativeForkedRecord && pendingHandoffContext ? { handoffFallbackOnly: true } : {}),
           },
         });
         daemon.transcripts.append(

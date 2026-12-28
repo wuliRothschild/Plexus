@@ -403,6 +403,44 @@ export const BridgeSendRequestSchema = z
   .strict();
 export type BridgeSendRequest = z.infer<typeof BridgeSendRequestSchema>;
 
+export const BridgeForkRequestSchema = z
+  .object({
+    caller: z.string().min(1).max(256).optional(),
+    harnessId: HarnessIdSchema.optional(),
+    name: z.string().min(1).max(128).optional(),
+    role: z.string().min(1).max(128).optional(),
+    prompt: z.string().optional(),
+    model: z.string().max(512).optional(),
+    effort: z.string().max(32).optional(),
+    tier: BridgePermissionTierSchema.optional(),
+    cwd: z.string().min(1).max(1_024).optional(),
+    workspaceMode: BridgeWorkspaceModeSchema.optional(),
+    upToTurn: z.number().int().nonnegative().optional(),
+    upToSeq: z.number().int().positive().optional(),
+    timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
+  })
+  .strict();
+export type BridgeForkRequest = z.infer<typeof BridgeForkRequestSchema>;
+
+export const BridgeWakeRequestSchema = z
+  .object({
+    caller: z.string().min(1).max(256).optional(),
+    prompt: z.string().optional(),
+    timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
+  })
+  .strict();
+export type BridgeWakeRequest = z.infer<typeof BridgeWakeRequestSchema>;
+
+export const BridgeReplyRequestSchema = z
+  .object({
+    caller: z.string().min(1).max(256).optional(),
+    answer: z.string().optional(),
+    answers: z.record(z.string().min(1).max(128), z.array(z.string().max(4_096)).max(32)).optional(),
+    cancel: z.boolean().optional(),
+  })
+  .strict();
+export type BridgeReplyRequest = z.infer<typeof BridgeReplyRequestSchema>;
+
 export const BridgeTellRequestSchema = z
   .object({
     fromTaskId: z.string().min(1).max(128).optional(),

@@ -6,6 +6,7 @@ import {
   classifyRuntimeError,
   extractStructuredJson,
   type AdapterCapabilities,
+  type ForkSessionInput,
   type HarnessAdapter,
   type HarnessProbeResult,
   type HarnessProfile,
@@ -18,6 +19,9 @@ import {
   type RuntimeEvent,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
+  type RuntimeUserInputQuestion,
+  type RuntimeUserInputRequest,
+  type RuntimeUserInputResponse,
   type SendTurnInput,
   type SessionRecord,
   type SpawnSessionInput,
@@ -38,7 +42,13 @@ import {
   terminateIsolatedProcessTree,
 } from "./process-isolation.js";
 import { resolveHarnessSessionIsolation } from "./harness-session-isolation.js";
-import { buildTurnPromptWithFiles, extractToolOutputPreview, extractToolTarget } from "./turn-utils.js";
+import {
+  buildElicitationContentFromAnswers,
+  buildQuestionsFromElicitationSchema,
+  buildTurnPromptWithFiles,
+  extractToolOutputPreview,
+  extractToolTarget,
+} from "./turn-utils.js";
 
 export interface CodexAppServerDriverOptions {
   profile: HarnessProfile;
@@ -51,6 +61,10 @@ export interface CodexAppServerDriverOptions {
     req: RuntimePermissionRequest,
     signal: AbortSignal,
   ) => Promise<RuntimePermissionDecision>;
+  onUserInputRequest?: (
+    req: RuntimeUserInputRequest,
+    signal: AbortSignal,
+  ) => Promise<RuntimeUserInputResponse>;
   onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
   onSessionClosed?: (sessionId: string) => void;
   env?: NodeJS.ProcessEnv;
@@ -223,6 +237,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
   private readonly harnessStateDir?: string;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: CodexAppServerDriverOptions["onPermissionRequest"];
+  private readonly onUserInputRequest?: CodexAppServerDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: CodexAppServerDriverOptions["onBeforeFileWrite"];
   private readonly onSessionClosed?: CodexAppServerDriverOptions["onSessionClosed"];
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -239,6 +254,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     this.harnessStateDir = opts.harnessStateDir;
     this.getMcpServers = opts.getMcpServers;
     this.onPermissionRequest = opts.onPermissionRequest;
+    this.onUserInputRequest = opts.onUserInputRequest;
     this.onBeforeFileWrite = opts.onBeforeFileWrite;
     this.onSessionClosed = opts.onSessionClosed;
     this.baseEnv = opts.env ?? process.env;
@@ -255,6 +271,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       listModels: (opts) => this.listModelsImpl(opts),
       spawnSession: (input) => this.startSession(input),
       resumeSession: (input) => this.resumeSessionImpl(input),
+      forkSession: (input) => this.forkSessionImpl(input),
       sendTurn: (input, onEvent) => this.sendTurnImpl(input, onEvent),
       steerTurn: (sessionId, prompt) => this.steerTurnImpl(sessionId, prompt),
       cancelSession: (sessionId) => this.cancelSessionImpl(sessionId),
@@ -393,6 +410,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     input: SpawnSessionInput,
     resumeThreadId?: string,
     nativeUnrestricted = false,
+    forkOpts?: { sourceThreadId: string; lastTurnId?: string },
   ): Promise<SessionRecord> {
     const resolvedCmd = resolveExecutableOnPath(this.profile.command, this.baseEnv);
     if (!resolvedCmd) {
@@ -639,22 +657,31 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       };
 
       const threadRes = asObj(
-        resumeThreadId
-          ? await resumeWithWriterBackoff()
-          : await this.sendRpc(state, "thread/start", {
+        forkOpts
+          ? await this.sendRpc(state, "thread/fork", {
+              threadId: forkOpts.sourceThreadId,
+              ...(forkOpts.lastTurnId ? { lastTurnId: forkOpts.lastTurnId } : {}),
               cwd: input.cwd,
               sandbox,
               approvalPolicy,
               ...modelParam,
-              ...(input.systemPrompt?.trim() ? { baseInstructions: input.systemPrompt.trim() } : {}),
-            }),
+            })
+          : resumeThreadId
+            ? await resumeWithWriterBackoff()
+            : await this.sendRpc(state, "thread/start", {
+                cwd: input.cwd,
+                sandbox,
+                approvalPolicy,
+                ...modelParam,
+                ...(input.systemPrompt?.trim() ? { baseInstructions: input.systemPrompt.trim() } : {}),
+              }),
       );
 
       const threadObj = asObj(threadRes?.thread);
       const threadId =
         (typeof threadObj?.id === "string" && threadObj.id) ||
         (typeof threadRes?.threadId === "string" && threadRes.threadId) ||
-        resumeThreadId ||
+        (forkOpts ? undefined : resumeThreadId) ||
         `codex_${randomUUID()}`;
 
       state.threadId = threadId;
@@ -686,6 +713,31 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       },
       input.nativeSessionId,
       input.nativeUnrestricted === true,
+    );
+  }
+
+  private async forkSessionImpl(input: ForkSessionInput): Promise<SessionRecord> {
+    return this.startSession(
+      {
+        sessionId: input.newSessionId,
+        cwd: input.cwd,
+        modelTarget: input.modelTarget ?? {
+          harnessId: this.profile.id,
+          providerId: this.profile.id,
+          modelId: "default",
+        },
+        permission: input.permission,
+        permissionPolicy: input.permissionPolicy,
+        parentSessionId: input.parentSessionId,
+        role: input.role,
+        envOverrides: input.envOverrides,
+      },
+      undefined,
+      false,
+      {
+        sourceThreadId: input.sourceNativeSessionId,
+        ...(input.lastTurnId ? { lastTurnId: input.lastTurnId } : {}),
+      },
     );
   }
 
@@ -782,8 +834,41 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
             ...(output ? { output } : {}),
           },
         });
-      } else if (itemType === "agentMessage" && typeof item.text === "string" && !turn.text) {
-        turn.text = item.text;
+      } else if (itemType === "agentMessage") {
+        if (typeof item.text === "string" && !turn.text) {
+          turn.text = item.text;
+        }
+        const rawQuestions = Array.isArray(item.questions) ? item.questions : [];
+        if (rawQuestions.length > 0) {
+          const questions: RuntimeUserInputQuestion[] = [];
+          for (let idx = 0; idx < rawQuestions.length; idx += 1) {
+            const qObj = asObj(rawQuestions[idx]);
+            const title = typeof qObj?.title === "string" ? qObj.title.trim() : "";
+            if (!title) continue;
+            const rawOpts = Array.isArray(qObj?.options) ? qObj.options : [];
+            const options = rawOpts
+              .map((o) => (typeof o === "string" ? o.trim() : ""))
+              .filter(Boolean)
+              .map((label) => ({ label }));
+            questions.push({
+              id: `q${idx + 1}`,
+              question: title,
+              ...(options.length > 0 ? { options } : {}),
+              allowOther: true,
+              inputType: options.length > 0 ? "choice" : "text",
+            });
+          }
+          if (questions.length > 0) {
+            turn.onEvent?.({
+              kind: "user_questions",
+              data: {
+                ...(typeof item.id === "string" ? { itemId: item.id } : {}),
+                text: typeof item.text === "string" ? item.text : turn.text,
+                questions,
+              },
+            });
+          }
+        }
       }
       return;
     }
@@ -850,6 +935,159 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     params: Record<string, unknown>,
   ): Promise<void> {
     const reqKey = String(rpcId);
+
+    // 1. Codex native blocking structured user-input tool (`item/tool/requestUserInput`).
+    if (method === "item/tool/requestUserInput") {
+      const rawQuestions = Array.isArray(params.questions) ? params.questions : [];
+      const questions: RuntimeUserInputQuestion[] = [];
+      for (let idx = 0; idx < rawQuestions.length; idx += 1) {
+        const q = asObj(rawQuestions[idx]);
+        if (!q) continue;
+        const id = typeof q.id === "string" && q.id.trim() ? q.id.trim() : `q${idx + 1}`;
+        const header = typeof q.header === "string" && q.header.trim() ? q.header.trim() : undefined;
+        const question = typeof q.question === "string" ? q.question.trim() : "";
+        if (!question) continue;
+        const rawOpts = Array.isArray(q.options) ? q.options : [];
+        const options = rawOpts
+          .map((opt) => {
+            const o = asObj(opt);
+            const label = typeof o?.label === "string" ? o.label.trim() : "";
+            if (!label) return undefined;
+            const description =
+              typeof o?.description === "string" && o.description.trim()
+                ? o.description.trim()
+                : undefined;
+            return { label, ...(description ? { description } : {}) };
+          })
+          .filter((o): o is { label: string; description?: string } => Boolean(o));
+        questions.push({
+          id,
+          ...(header ? { header } : {}),
+          question,
+          ...(options.length > 0 ? { options } : {}),
+          allowOther: q.isOther === true || options.length === 0,
+          ...(q.isSecret === true ? { isSecret: true } : {}),
+          inputType: options.length > 0 ? "choice" : "text",
+        });
+      }
+
+      const title =
+        questions[0]?.header ||
+        questions[0]?.question?.slice(0, 96) ||
+        "Input requested by Codex";
+      const req: RuntimeUserInputRequest = {
+        requestId: reqKey,
+        sessionId: state.record.sessionId,
+        ...(state.record.parentSessionId ? { parentSessionId: state.record.parentSessionId } : {}),
+        ...(typeof params.turnId === "string" ? { turnId: params.turnId } : {}),
+        ...(typeof params.itemId === "string" ? { itemId: params.itemId } : {}),
+        title,
+        questions,
+        isBlocking: params.isBlocking !== false,
+        ...(typeof params.autoResolutionMs === "number"
+          ? { autoResolutionMs: params.autoResolutionMs }
+          : {}),
+      };
+
+      state.activeTurn?.onEvent?.({
+        kind: "runtime_request",
+        data: {
+          requestId: reqKey,
+          kind: "user_input",
+          title: req.title,
+          questions: req.questions,
+        },
+      });
+
+      let answers: Record<string, { answers: string[] }> = {};
+      if (this.onUserInputRequest && questions.length > 0) {
+        const ac = new AbortController();
+        state.pendingApprovals.set(reqKey, ac);
+        try {
+          const response = await this.onUserInputRequest(req, ac.signal);
+          if (ac.signal.aborted) return;
+          if (response.outcome === "answered") {
+            answers = response.answers;
+          }
+        } catch {
+          if (ac.signal.aborted) return;
+        } finally {
+          state.pendingApprovals.delete(reqKey);
+        }
+      }
+
+      if (state.closed) return;
+      try {
+        writeJsonRpc(state.child, {
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: { answers },
+        });
+      } catch {
+        // Ignore closed stdin.
+      }
+      return;
+    }
+
+    // 2. Codex MCP Server form elicitation (`mcpServer/elicitation/request`).
+    if (method === "mcpServer/elicitation/request") {
+      const mode = typeof params.mode === "string" ? params.mode : "form";
+      const message = typeof params.message === "string" ? params.message : "Input requested";
+      if (mode !== "form" || !this.onUserInputRequest) {
+        try {
+          writeJsonRpc(state.child, {
+            jsonrpc: "2.0",
+            id: rpcId,
+            result: { action: "decline" },
+          });
+        } catch {
+          // Ignore closed stdin.
+        }
+        return;
+      }
+      const questions = buildQuestionsFromElicitationSchema(message, params.requestedSchema);
+      const ac = new AbortController();
+      state.pendingApprovals.set(reqKey, ac);
+      let reply: Record<string, unknown> = { action: "cancel" };
+      try {
+        const response = await this.onUserInputRequest(
+          {
+            requestId: reqKey,
+            sessionId: state.record.sessionId,
+            ...(state.record.parentSessionId ? { parentSessionId: state.record.parentSessionId } : {}),
+            title: message.slice(0, 128) || "MCP elicitation",
+            prompt: message,
+            questions,
+            isBlocking: true,
+          },
+          ac.signal,
+        );
+        if (ac.signal.aborted) return;
+        if (response.outcome === "answered") {
+          reply = {
+            action: "accept",
+            content: buildElicitationContentFromAnswers(
+              params.requestedSchema,
+              response.answers,
+              questions,
+            ),
+          };
+        }
+      } catch {
+        if (ac.signal.aborted) return;
+      } finally {
+        state.pendingApprovals.delete(reqKey);
+      }
+      if (state.closed) return;
+      try {
+        writeJsonRpc(state.child, { jsonrpc: "2.0", id: rpcId, result: reply });
+      } catch {
+        // Ignore closed stdin.
+      }
+      return;
+    }
+
+    // 3. Codex tool/command/file/permission approval requests.
     const isApproval =
       method === "item/commandExecution/requestApproval" ||
       method === "item/fileChange/requestApproval" ||
@@ -860,7 +1098,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         writeJsonRpc(state.child, {
           jsonrpc: "2.0",
           id: rpcId,
-          result: { decision: "decline" },
+          error: { code: -32601, message: `Unsupported server request method "${method}"` },
         });
       } catch {
         // Ignore closed stdin.

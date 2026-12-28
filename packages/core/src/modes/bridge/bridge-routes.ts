@@ -175,15 +175,48 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
         return true;
       }
 
+      const taskForkMatch = /^\/api\/bridge\/tasks\/([^/]+)\/fork$/.exec(ctx.pathname);
+      if (taskForkMatch && ctx.method === "POST") {
+        const ref = decodeURIComponent(taskForkMatch[1]!);
+        const body = await ctx.readJsonBody();
+        const res = await service.fork(ref, body);
+        ctx.sendJson(201, { ok: true, ...res });
+        return true;
+      }
+
+      const taskWakeMatch = /^\/api\/bridge\/tasks\/([^/]+)\/wake$/.exec(ctx.pathname);
+      if (taskWakeMatch && ctx.method === "POST") {
+        const ref = decodeURIComponent(taskWakeMatch[1]!);
+        const body = await ctx.readJsonBody();
+        const res = await service.wake(ref, body);
+        ctx.sendJson(200, { ok: true, ...res });
+        return true;
+      }
+
       const replyMatch = /^\/api\/bridge\/questions\/([^/]+)\/reply$/.exec(ctx.pathname);
       if (replyMatch && ctx.method === "POST") {
         const qid = decodeURIComponent(replyMatch[1]!);
-        const body = await ctx.readJsonBody<{ answer?: string; caller?: string }>();
-        if (!body.answer?.trim()) {
-          ctx.sendJson(400, { ok: false, error: "answer is required" });
+        const body = await ctx.readJsonBody<{
+          answer?: string;
+          answers?: Record<string, string[]>;
+          cancel?: boolean;
+          caller?: string;
+        }>();
+        const hasAnswers =
+          body.answers && typeof body.answers === "object" && Object.keys(body.answers).length > 0;
+        if (!body.cancel && !body.answer?.trim() && !hasAnswers) {
+          ctx.sendJson(400, { ok: false, error: "answer or answers is required" });
           return true;
         }
-        const res = await service.reply(qid, body.answer.trim(), body.caller);
+        const res = await service.reply(
+          qid,
+          {
+            ...(body.answer?.trim() ? { answer: body.answer.trim() } : {}),
+            ...(hasAnswers ? { answers: body.answers } : {}),
+            ...(body.cancel ? { cancel: true } : {}),
+          },
+          body.caller,
+        );
         ctx.sendJson(200, res);
         return true;
       }

@@ -206,6 +206,7 @@ export function routeMessageAction(
     qid?: string;
     question?: string;
     answer?: string;
+    answers?: Record<string, string[]>;
     target?: string;
     afterSeq?: number;
     timeoutMs?: number;
@@ -297,6 +298,7 @@ export function routeMessageAction(
             ...(input.value ? { value: input.value } : {}),
             ...(input.reason ? { reason: input.reason } : {}),
             ...(input.answer ?? input.body ? { text: input.answer ?? input.body } : {}),
+            ...(input.answers && Object.keys(input.answers).length > 0 ? { answers: input.answers } : {}),
           },
           responderId: fromSessionId,
         },
@@ -391,6 +393,8 @@ export function routeBridgeAction(
       | "run"
       | "spawn"
       | "send"
+      | "fork"
+      | "wake"
       | "wait"
       | "inbox"
       | "merge"
@@ -415,7 +419,11 @@ export function routeBridgeAction(
     message?: string;
     question?: string;
     answer?: string;
+    answers?: Record<string, string[]>;
+    cancel?: boolean;
     context?: string;
+    upToTurn?: number;
+    upToSeq?: number;
     qid?: string;
     reqId?: string;
     reason?: string;
@@ -499,6 +507,36 @@ export function routeBridgeAction(
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
       ];
+    case "fork":
+      return [
+        "POST",
+        `/api/bridge/tasks/${taskRef}/fork`,
+        {
+          caller,
+          ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+          ...(input.name ? { name: input.name } : {}),
+          ...(input.role ? { role: input.role } : {}),
+          ...(input.prompt ?? input.message ? { prompt: input.prompt ?? input.message } : {}),
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
+          ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
+          ...(input.upToTurn !== undefined ? { upToTurn: input.upToTurn } : {}),
+          ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "wake":
+      return [
+        "POST",
+        `/api/bridge/tasks/${taskRef}/wake`,
+        {
+          caller,
+          ...(input.prompt ?? input.message ? { prompt: input.prompt ?? input.message } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
     case "wait": {
       const effectiveWaitMs = clampMcpWaitMs(input.timeoutMs);
       return [
@@ -569,7 +607,14 @@ export function routeBridgeAction(
       return [
         "POST",
         `/api/bridge/questions/${enc(input.qid)}/reply`,
-        { caller, answer: input.answer ?? input.prompt ?? input.message ?? "" },
+        {
+          caller,
+          ...(input.answer ?? input.prompt ?? input.message
+            ? { answer: input.answer ?? input.prompt ?? input.message }
+            : {}),
+          ...(input.answers && Object.keys(input.answers).length > 0 ? { answers: input.answers } : {}),
+          ...(input.cancel ? { cancel: true } : {}),
+        },
       ];
     case "tell":
       return [

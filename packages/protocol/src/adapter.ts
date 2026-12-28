@@ -180,6 +180,22 @@ export interface ResumeSessionInput {
   nativeUnrestricted?: boolean;
 }
 
+export interface ForkSessionInput {
+  sourceSessionId: string;
+  sourceNativeSessionId: string;
+  newSessionId: string;
+  cwd: string;
+  modelTarget?: ModelTarget;
+  permission?: PermissionCeiling;
+  permissionPolicy?: PermissionPolicy;
+  parentSessionId?: string;
+  role?: string;
+  /** Optional native turn identifier to fork through (inclusive) when supported by the runtime. */
+  lastTurnId?: string;
+  /** Additional sanitized environment variables injected into the forked child process. */
+  envOverrides?: Record<string, string>;
+}
+
 export interface SendTurnAttachmentFile {
   name: string;
   mimeType?: string;
@@ -218,6 +234,44 @@ export type RuntimePermissionDecision =
   | { outcome: "selected"; optionId: string }
   | { outcome: "cancelled" };
 
+export interface RuntimeUserInputOption {
+  label: string;
+  description?: string;
+  value?: string;
+}
+
+export interface RuntimeUserInputQuestion {
+  id: string;
+  header?: string;
+  question: string;
+  options?: RuntimeUserInputOption[];
+  allowOther?: boolean;
+  isSecret?: boolean;
+  multiSelect?: boolean;
+  inputType?: "text" | "choice" | "confirm" | "number" | "boolean";
+}
+
+export interface RuntimeUserInputRequest {
+  requestId: string;
+  sessionId: string;
+  parentSessionId?: string;
+  turnId?: string;
+  itemId?: string;
+  title: string;
+  prompt?: string;
+  questions: RuntimeUserInputQuestion[];
+  isBlocking: boolean;
+  autoResolutionMs?: number | null;
+}
+
+export interface RuntimeUserInputAnswerEntry {
+  answers: string[];
+}
+
+export type RuntimeUserInputResponse =
+  | { outcome: "answered"; answers: Record<string, RuntimeUserInputAnswerEntry> }
+  | { outcome: "cancelled" };
+
 export type RuntimeEvent =
   | { kind: "token"; data: Record<string, unknown> }
   | { kind: "reasoning"; data: Record<string, unknown> }
@@ -225,6 +279,7 @@ export type RuntimeEvent =
   | { kind: "tool_end"; data: Record<string, unknown> }
   | { kind: "usage"; data: Record<string, unknown> }
   | { kind: "runtime_request"; data: Record<string, unknown> }
+  | { kind: "user_questions"; data: Record<string, unknown> }
   | { kind: "status"; data: Record<string, unknown> };
 
 export interface TurnOutcome {
@@ -287,6 +342,12 @@ export interface RuntimeDriver {
   listModels?(opts?: { refresh?: boolean }): Promise<RuntimeCatalogModel[]>;
   spawnSession(input: SpawnSessionInput): Promise<SessionRecord>;
   resumeSession?(input: ResumeSessionInput): Promise<SessionRecord>;
+  /**
+   * Optional native lossless session fork (e.g. Codex `thread/fork`, ACP `session/fork`,
+   * Claude `--resume <id> --fork-session`, ZCode `session/fork`).
+   * Callers fall back cleanly to transcript copy + `ContextHandoff` when unimplemented or unsupported.
+   */
+  forkSession?(input: ForkSessionInput): Promise<SessionRecord>;
   sendTurn(
     input: SendTurnInput,
     onEvent?: (event: RuntimeEvent) => void,

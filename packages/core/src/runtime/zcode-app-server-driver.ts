@@ -16,6 +16,7 @@ import {
   classifyRuntimeError,
   extractStructuredJson,
   type AdapterCapabilities,
+  type ForkSessionInput,
   type HarnessAdapter,
   type HarnessProbeResult,
   type HarnessProfile,
@@ -28,6 +29,8 @@ import {
   type RuntimeEvent,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
+  type RuntimeUserInputQuestion,
+  type RuntimeUserInputRequest,
   type SendTurnInput,
   type SessionRecord,
   type SpawnSessionInput,
@@ -107,6 +110,7 @@ interface ActiveZCodeSession {
       timer: NodeJS.Timeout;
     }
   >;
+  pendingUserInputAborts: Map<string, AbortController>;
   activeTurn?: ActiveTurnWaiter;
   closed: boolean;
 }
@@ -727,6 +731,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
   private readonly harnessStateDir?: string;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
+  private readonly onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   private readonly onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly sessions = new Map<string, ActiveZCodeSession>();
@@ -748,6 +753,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       options.harnessStateDir ?? (options.dataDir ? join(options.dataDir, "harness-state") : undefined);
     this.getMcpServers = options.getMcpServers;
     this.onPermissionRequest = options.onPermissionRequest;
+    this.onUserInputRequest = options.onUserInputRequest;
     this.onSessionClosed = options.onSessionClosed;
     this.baseEnv = options.env ?? process.env;
 
@@ -759,6 +765,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       listModels: async () => this.listModelsImpl(),
       spawnSession: async (input) => this.spawnSessionImpl(input),
       resumeSession: async (input) => this.resumeSessionImpl(input),
+      forkSession: async (input) => this.forkSessionImpl(input),
       sendTurn: async (input, onEvent) => this.sendTurnImpl(input, onEvent),
       steerTurn: async (sessionId, prompt) => this.steerTurnImpl(sessionId, prompt),
       cancelSession: async (sessionId) => this.cancelSessionImpl(sessionId),
@@ -891,6 +898,89 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     return { decision: "deny", reason: "Permission handler unavailable" };
   }
 
+  private async handleUserInputRequest(
+    state: ActiveZCodeSession,
+    params: Record<string, unknown>,
+  ): Promise<{ value?: unknown; cancelled?: boolean }> {
+    const reqId =
+      typeof params.requestId === "string" && params.requestId.trim()
+        ? params.requestId.trim()
+        : `zc_input_${Date.now()}`;
+    const promptText = typeof params.prompt === "string" ? params.prompt.trim() : "Input requested";
+    const rawInputType = typeof params.inputType === "string" ? params.inputType : undefined;
+    const inputType: RuntimeUserInputQuestion["inputType"] =
+      rawInputType === "choice" || rawInputType === "confirm" || rawInputType === "text"
+        ? rawInputType
+        : "text";
+    const rawChoices = Array.isArray(params.choices) ? params.choices : [];
+    const options =
+      rawChoices.length > 0
+        ? rawChoices
+            .map((c) => (typeof c === "string" ? c.trim() : ""))
+            .filter(Boolean)
+            .map((label) => ({ label }))
+        : inputType === "confirm"
+          ? [{ label: "Yes", value: "true" }, { label: "No", value: "false" }]
+          : undefined;
+
+    const questions: RuntimeUserInputQuestion[] = [
+      {
+        id: "response",
+        question: promptText || "Input requested",
+        ...(options && options.length > 0 ? { options } : {}),
+        allowOther: inputType !== "confirm",
+        inputType,
+      },
+    ];
+
+    const req: RuntimeUserInputRequest = {
+      requestId: reqId,
+      sessionId: state.record.sessionId,
+      ...(state.record.parentSessionId ? { parentSessionId: state.record.parentSessionId } : {}),
+      title: promptText.slice(0, 128) || "Input requested by ZCode",
+      prompt: promptText,
+      questions,
+      isBlocking: true,
+    };
+
+    state.activeTurn?.onEvent?.({
+      kind: "runtime_request",
+      data: {
+        requestId: reqId,
+        kind: "user_input",
+        title: req.title,
+        questions: req.questions,
+      },
+    });
+
+    if (!this.onUserInputRequest) {
+      return { cancelled: true };
+    }
+
+    const ac = new AbortController();
+    state.pendingUserInputAborts.set(reqId, ac);
+    try {
+      const response = await this.onUserInputRequest(req, ac.signal);
+      if (ac.signal.aborted || response.outcome !== "answered") {
+        return { cancelled: true };
+      }
+      const firstAnswers = response.answers.response?.answers ?? Object.values(response.answers)[0]?.answers ?? [];
+      const firstVal = firstAnswers[0] ?? "";
+      if (inputType === "confirm") {
+        const lower = firstVal.toLowerCase();
+        return {
+          value: lower === "true" || lower === "yes" || lower === "y" || lower === "1",
+          cancelled: false,
+        };
+      }
+      return { value: firstAnswers.length > 1 ? firstAnswers.join(", ") : firstVal, cancelled: false };
+    } catch {
+      return { cancelled: true };
+    } finally {
+      state.pendingUserInputAborts.delete(reqId);
+    }
+  }
+
   private async handleServerRequest(state: ActiveZCodeSession, msg: ZCodeWireMessage): Promise<void> {
     const id = msg.id!;
     const method = msg.method!;
@@ -926,6 +1016,9 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
         case "interaction/requestPermission":
           result = await this.handlePermissionRequest(state, params);
           break;
+        case "interaction/requestUserInput":
+          result = await this.handleUserInputRequest(state, params);
+          break;
         default:
           writeZCodeMessage(state.child, {
             id,
@@ -947,8 +1040,6 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
   }
 
   private handleSessionEventNotification(state: ActiveZCodeSession, params: Record<string, unknown>): void {
-    const turn = state.activeTurn;
-    if (!turn) return;
     if (params.sessionId && params.sessionId !== state.nativeSessionId) return;
 
     const type = String(params.type ?? "");
@@ -956,6 +1047,19 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       params.payload && typeof params.payload === "object"
         ? (params.payload as Record<string, unknown>)
         : {};
+
+    if (type === "userInput.resolved") {
+      const reqId = typeof payload.requestId === "string" ? payload.requestId : "";
+      const ac = reqId ? state.pendingUserInputAborts.get(reqId) : undefined;
+      if (ac) {
+        ac.abort();
+        state.pendingUserInputAborts.delete(reqId);
+      }
+      return;
+    }
+
+    const turn = state.activeTurn;
+    if (!turn) return;
 
     if (type === "model.streaming") {
       const kind = String(payload.kind ?? "");
@@ -1150,6 +1254,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       buffer: "",
       nextRequestId: 0,
       pendingRequests: new Map(),
+      pendingUserInputAborts: new Map(),
       closed: false,
     };
 
@@ -1224,6 +1329,8 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
         pending.reject(new Error(errMsg));
         state.pendingRequests.delete(reqId);
       }
+      for (const ac of state.pendingUserInputAborts.values()) ac.abort();
+      state.pendingUserInputAborts.clear();
       if (state.activeTurn) {
         const turn = state.activeTurn;
         state.activeTurn = undefined;
@@ -1381,6 +1488,74 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
         updatedAt: Date.now(),
       };
       this.sessions.set(input.sessionId, state);
+      return state.record;
+    } catch (err) {
+      await this.terminateChildProcess(state);
+      throw err;
+    }
+  }
+
+  private async forkSessionImpl(input: ForkSessionInput): Promise<SessionRecord> {
+    const target: ModelTarget = input.modelTarget ?? {
+      harnessId: this.profile.id,
+      providerId: this.profile.id,
+      modelId: "default",
+    };
+
+    const effectivePolicy = input.permissionPolicy ?? this.profile.permissionPolicy;
+    const { state } = this.openChildProcess({
+      sessionId: input.newSessionId,
+      cwd: input.cwd,
+      modelTarget: target,
+      permission:
+        input.permission ?? (effectivePolicy === "full-auto" ? "workspace-exec" : "workspace-write"),
+      permissionPolicy: effectivePolicy,
+      parentSessionId: input.parentSessionId,
+      role: input.role,
+      envOverrides: input.envOverrides,
+    });
+
+    try {
+      const mcpResolved =
+        this.profile.injectPlexusMcp !== false && this.getMcpServers
+          ? await this.getMcpServers({
+              sessionId: input.newSessionId,
+              cwd: state.cwdRoot,
+              parentSessionId: input.parentSessionId,
+              role: input.role,
+            })
+          : [];
+      const rawMcpServers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
+      if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
+        state.mcpCleanup = mcpResolved.cleanup;
+      }
+
+      const res = (await requestZCodeRpc(state, "session/fork", {
+        sessionId: input.sourceNativeSessionId,
+        workspace: { workspacePath: state.cwdRoot, workspaceKey: state.cwdRoot },
+        mcpServers: toZCodeMcpServers(rawMcpServers),
+      })) as {
+        sessionId?: string;
+        session?: { sessionId?: string };
+        value?: { sessionId?: string };
+      };
+
+      const forkedNativeId = res?.session?.sessionId ?? res?.value?.sessionId ?? res?.sessionId;
+      if (!forkedNativeId) {
+        throw new Error(`ZCode harness "${this.profile.id}" session/fork returned no sessionId`);
+      }
+
+      state.nativeSessionId = forkedNativeId;
+      state.firstTurnSent = true;
+      state.record = {
+        ...state.record,
+        nativeSessionId: forkedNativeId,
+        ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+        ...(input.role ? { role: input.role } : {}),
+        status: "idle",
+        updatedAt: Date.now(),
+      };
+      this.sessions.set(input.newSessionId, state);
       return state.record;
     } catch (err) {
       await this.terminateChildProcess(state);

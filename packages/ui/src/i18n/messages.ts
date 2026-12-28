@@ -739,11 +739,16 @@ export interface PlexusMessages {
     kindLabels: {
       workflow_approval: string;
       acp_permission: string;
+      user_input: string;
       workflow_ask: string;
       workflow_hole: string;
       broker_escalation: string;
       teamwork_gate: string;
     };
+    otherAnswerPlaceholder: string;
+    secretAnswerPlaceholder: string;
+    multiSelectHint: string;
+    answerAllQuestionsHint: string;
     awaitingAgentBriefBadge: string;
     agentHandlingBadge: string;
     briefReadyBadge: string;
@@ -1514,11 +1519,16 @@ const ZH_CN: PlexusMessages = {
     kindLabels: {
       workflow_approval: "启动审批",
       acp_permission: "权限确认",
+      user_input: "结构化提问",
       workflow_ask: "流程决策",
       workflow_hole: "阶段决策",
       broker_escalation: "代理求助",
       teamwork_gate: "阶段闸口",
     },
+    otherAnswerPlaceholder: "输入自定义答复（可选）...",
+    secretAnswerPlaceholder: "输入敏感凭据（隐藏显示）...",
+    multiSelectHint: "可多选",
+    answerAllQuestionsHint: "请至少完成一项答复后再提交。",
     awaitingAgentBriefBadge: "整理中",
     agentHandlingBadge: "主代理处理中",
     briefReadyBadge: "待确认",
@@ -2289,11 +2299,16 @@ const EN: PlexusMessages = {
     kindLabels: {
       workflow_approval: "Launch Approval",
       acp_permission: "Permission",
+      user_input: "Question",
       workflow_ask: "Decision",
       workflow_hole: "Stage Decision",
       broker_escalation: "Escalation",
       teamwork_gate: "Stage Gate",
     },
+    otherAnswerPlaceholder: "Type a custom answer (optional)...",
+    secretAnswerPlaceholder: "Enter secret value (masked)...",
+    multiSelectHint: "Multi-select",
+    answerAllQuestionsHint: "Please answer at least one question before submitting.",
     awaitingAgentBriefBadge: "Preparing",
     agentHandlingBadge: "Agent handling",
     briefReadyBadge: "Ready for review",

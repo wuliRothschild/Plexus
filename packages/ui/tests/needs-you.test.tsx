@@ -433,4 +433,89 @@ describe("@plexus/ui NeedsYouView keyboard triage", () => {
     fireEvent.click(historyCard.querySelector("button.plexus-inbox-history-toggle")!);
     expect(historyCard).toHaveTextContent("loadCodeAssist: EOF");
   });
+
+  it("renders structured multi-question user_input cards with multi-select, secret masking, and structured answers submission", () => {
+    const onRespond = vi.fn();
+    const pendingUserInput: InteractionRequest = {
+      interactionId: "bq_codex_u1",
+      scope: "bridge:bt_codex_1",
+      sourceKind: "user_input",
+      sessionId: "sess_bt_codex_1",
+      parentSessionId: "agy:lead-1",
+      actorName: "codex-worker",
+      title: "Deployment configuration",
+      prompt: "Please specify target environments and secret deploy token.",
+      questions: [
+        {
+          id: "targets",
+          header: "Targets",
+          question: "Select deployment environments",
+          multiSelect: true,
+          allowOther: true,
+          options: [
+            { label: "Staging", description: "Pre-prod cluster" },
+            { label: "Production", description: "Live cluster" },
+          ],
+        },
+        {
+          id: "api_secret",
+          header: "Token",
+          question: "Enter deploy secret",
+          isSecret: true,
+        },
+      ],
+      status: "pending",
+      createdAt: 1_798_000_000_000,
+      updatedAt: 1_798_000_000_000,
+    };
+
+    const resolvedUserInput: InteractionRequest = {
+      ...pendingUserInput,
+      interactionId: "bq_codex_done",
+      status: "answered",
+      responderId: "human",
+      decision: {
+        outcome: "answered",
+        answers: { targets: ["Staging", "Production"], api_secret: ["***"] },
+      },
+      resolvedAt: 1_798_000_012_000,
+    };
+
+    expect(isInteractionActionableForHuman(pendingUserInput)).toBe(true);
+
+    render(
+      <NeedsYouView
+        interactions={[pendingUserInput, resolvedUserInput]}
+        locale="zh-CN"
+        onRespond={onRespond}
+      />,
+    );
+
+    expect(screen.getByTestId("inbox-structured-questions")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-question-targets")).toBeInTheDocument();
+    const secretInput = screen.getByLabelText("Token: Enter deploy secret") as HTMLInputElement;
+    expect(secretInput.type).toBe("password");
+
+    // Pick both options in multi-select question + fill secret
+    fireEvent.click(screen.getByRole("button", { name: /Staging/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Production/ }));
+    fireEvent.change(secretInput, { target: { value: "top-secret-42" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认提交" }));
+
+    expect(onRespond).toHaveBeenCalledWith(
+      "bq_codex_u1",
+      expect.objectContaining({
+        outcome: "answered",
+        answers: {
+          targets: ["Staging", "Production"],
+          api_secret: ["top-secret-42"],
+        },
+      }),
+    );
+
+    // Resolved history summarizes structured answers cleanly
+    fireEvent.click(screen.getByText("已处理记录"));
+    const historyCard = screen.getByTestId("inbox-history-item-bq_codex_done");
+    expect(historyCard).toHaveTextContent("Targets: Staging, Production");
+  });
 });

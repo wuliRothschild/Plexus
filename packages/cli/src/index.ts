@@ -627,47 +627,8 @@ export async function runCli(
         onBeforeFileWrite: (sessionId, absPath) => {
           daemon.turnRollback.recordBeforeWrite(sessionId, absPath);
         },
-        onPermissionRequest: (req, signal) => {
-          const meta = daemon.sessions.getWithMetadata(req.sessionId);
-          const bridgeTaskId =
-            typeof meta?.metadata?.bridgeTaskId === "string"
-              ? meta.metadata.bridgeTaskId
-              : undefined;
-          if (bridgeTaskId) {
-            return daemon.bridge.routePermissionRequest(bridgeTaskId, req, signal);
-          }
-          const raised = daemon.interactions.raise({
-            interactionId: req.requestId,
-            scope: meta?.scopeId ?? `session:${req.sessionId}`,
-            sourceKind: "acp_permission",
-            sessionId: req.sessionId,
-            parentSessionId: req.parentSessionId,
-            actorName: meta?.session.role ?? "antigravity",
-            title: req.title,
-            prompt: req.title,
-            context: req.toolCall ? JSON.stringify(req.toolCall, null, 2) : undefined,
-            options: req.options.map((opt) => ({
-              value: opt.optionId,
-              label: opt.name,
-              optionId: opt.optionId,
-              kind:
-                opt.kind === "allow_once" ||
-                opt.kind === "allow_always" ||
-                opt.kind === "reject_once" ||
-                opt.kind === "reject_always"
-                  ? opt.kind
-                  : undefined,
-            })),
-          });
-          return raised
-            .waitForDecision(signal)
-            .then((decision) =>
-              decision.outcome === "selected" || decision.outcome === "answered"
-                ? { outcome: "selected" as const, optionId: decision.optionId ?? decision.value ?? req.options[0]?.optionId ?? "" }
-                : { outcome: "cancelled" as const },
-            )
-            .catch(() => ({ outcome: "cancelled" as const }));
-        },
+        onPermissionRequest: (req, signal) => daemon.routeRuntimePermissionRequest(req, signal),
+        onUserInputRequest: (req, signal) => daemon.routeRuntimeUserInputRequest(req, signal),
       }),
       "antigravity",
     );
@@ -752,6 +713,9 @@ export async function runCli(
     "run",
     "spawn",
     "send",
+    "fork",
+    "branch",
+    "wake",
     "wait",
     "inbox",
     "merge",
@@ -911,6 +875,63 @@ export async function runCli(
         io.stdout(JSON.stringify(res, null, 2));
         return 0;
       }
+      case "fork":
+      case "branch": {
+        const ref = positional[1];
+        if (!ref) {
+          throw new Error(
+            `plexus ${group} requires <taskId|alias> [prompt] [--harness <id>] [--model <ref>] [--worktree] [--name <alias>]`,
+          );
+        }
+        const prompt = readPromptInput(positional.slice(2), flags);
+        const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const workspaceModeRaw =
+          flagStr(flags, "workspace-mode") ?? (flags.worktree === true ? "worktree" : undefined);
+        const upToTurnRaw = flagStr(flags, "up-to-turn");
+        const upToSeqRaw = flagStr(flags, "up-to-seq");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/fork`,
+          {
+            caller,
+            ...(flagStr(flags, "harness") ? { harnessId: flagStr(flags, "harness") } : {}),
+            ...(flagStr(flags, "name") ? { name: flagStr(flags, "name") } : {}),
+            ...(flagStr(flags, "role") ? { role: flagStr(flags, "role") } : {}),
+            ...(prompt ? { prompt } : {}),
+            ...(flagStr(flags, "model") ? { model: flagStr(flags, "model") } : {}),
+            ...(flagStr(flags, "effort") ? { effort: flagStr(flags, "effort") } : {}),
+            ...(flagStr(flags, "tier") ? { tier: flagStr(flags, "tier") as BridgePermissionTier } : {}),
+            ...(flagStr(flags, "cwd") ? { cwd: resolve(flagStr(flags, "cwd")!) } : {}),
+            ...(workspaceModeRaw ? { workspaceMode: workspaceModeRaw } : {}),
+            ...(upToTurnRaw !== undefined ? { upToTurn: Number(upToTurnRaw) } : {}),
+            ...(upToSeqRaw !== undefined ? { upToSeq: Number(upToSeqRaw) } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "wake": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus wake requires <taskId|alias> [prompt]");
+        const prompt = readPromptInput(positional.slice(2), flags);
+        const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/wake`,
+          {
+            caller,
+            ...(prompt ? { prompt } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
       case "inbox": {
         const maxTokensRaw = flagStr(flags, "max-tokens");
         const taskIds = parseTaskFilterFlags(multiFlags);
@@ -1000,14 +1021,23 @@ export async function runCli(
       }
       case "reply": {
         const qid = positional[1];
-        if (!qid) throw new Error("plexus reply requires <qid> <answer>");
+        if (!qid) throw new Error("plexus reply requires <qid> (<answer> | --answers <json> | --cancel)");
         const answer = readPromptInput(positional.slice(2), flags);
-        if (!answer) throw new Error("plexus reply requires an answer");
+        const answers = flagJson(flags, "answers") as Record<string, string[]> | undefined;
+        const cancel = flags.cancel === true;
+        if (!answer && !answers && !cancel) {
+          throw new Error("plexus reply requires an answer, --answers <json>, or --cancel");
+        }
         const res = await apiRequest(
           bridgeTarget,
           "POST",
           `/api/bridge/questions/${encodeURIComponent(qid)}/reply`,
-          { caller, answer },
+          {
+            caller,
+            ...(answer ? { answer } : {}),
+            ...(answers ? { answers } : {}),
+            ...(cancel ? { cancel: true } : {}),
+          },
           callerHeaders,
         );
         io.stdout(JSON.stringify(res, null, 2));

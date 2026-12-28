@@ -451,6 +451,55 @@ describe("@plexus/mcp thin MCP server contract", () => {
     expect(seenRequests.at(-1)!.url).toBe(
       "/api/bridge/tasks?caller=claude%3Asess-9&taskIds=bt_a%2Cbt_b&activeOnly=1&limit=10",
     );
+
+    const forkRes = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "fork",
+        caller: "claude:sess-9",
+        taskId: "bt_a",
+        name: "bt_a_alt",
+        workspaceMode: "worktree",
+        prompt: "Explore alt plan",
+      },
+    });
+    expect(forkRes.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.method).toBe("POST");
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/tasks/bt_a/fork");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      caller: "claude:sess-9",
+      name: "bt_a_alt",
+      workspaceMode: "worktree",
+      prompt: "Explore alt plan",
+    });
+
+    const wakeBridgeRes = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "wake",
+        caller: "claude:sess-9",
+        taskId: "bt_a_alt",
+        prompt: "Continue now",
+      },
+    });
+    expect(wakeBridgeRes.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/tasks/bt_a_alt/wake");
+
+    const structuredReplyRes = await client.callTool({
+      name: "plexus_bridge",
+      arguments: {
+        action: "reply",
+        caller: "claude:sess-9",
+        qid: "bq_1234",
+        answers: { env: ["Staging"], token: ["tok_1"] },
+      },
+    });
+    expect(structuredReplyRes.isError).toBeFalsy();
+    expect(seenRequests.at(-1)!.url).toBe("/api/bridge/questions/bq_1234/reply");
+    expect(JSON.parse(seenRequests.at(-1)!.body)).toMatchObject({
+      caller: "claude:sess-9",
+      answers: { env: ["Staging"], token: ["tok_1"] },
+    });
   });
 
   it("enforces MCP single-frame byte guard and structured HTTP transport diagnostics", async () => {

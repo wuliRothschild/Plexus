@@ -9,6 +9,7 @@ import {
   classifyRuntimeError,
   extractStructuredJson,
   type AdapterCapabilities,
+  type ForkSessionInput,
   type HarnessAdapter,
   type HarnessProbeResult,
   type HarnessProfile,
@@ -21,6 +22,9 @@ import {
   type RuntimeEvent,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
+  type RuntimeUserInputQuestion,
+  type RuntimeUserInputRequest,
+  type RuntimeUserInputResponse,
   type SendTurnInput,
   type SessionRecord,
   type SpawnSessionInput,
@@ -52,6 +56,10 @@ export interface ClaudeStreamJsonDriverOptions {
     req: RuntimePermissionRequest,
     signal: AbortSignal,
   ) => Promise<RuntimePermissionDecision>;
+  onUserInputRequest?: (
+    req: RuntimeUserInputRequest,
+    signal: AbortSignal,
+  ) => Promise<RuntimeUserInputResponse>;
   onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
   onSessionClosed?: (sessionId: string) => void;
   env?: NodeJS.ProcessEnv;
@@ -138,6 +146,7 @@ export function buildClaudeStreamJsonArgs(opts: {
   permissionPolicy: PermissionPolicy;
   modelId?: string;
   nativeSessionId?: string;
+  forkSession?: boolean;
   systemPrompt?: string;
   mcpConfigPath?: string;
   nativeUnrestricted?: boolean;
@@ -175,6 +184,9 @@ export function buildClaudeStreamJsonArgs(opts: {
   }
   if (opts.nativeSessionId) {
     args.push("--resume", opts.nativeSessionId);
+    if (opts.forkSession) {
+      args.push("--fork-session");
+    }
   }
   if (opts.systemPrompt?.trim()) {
     args.push("--append-system-prompt", opts.systemPrompt.trim());
@@ -254,6 +266,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
   private readonly harnessStateDir?: string;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: ClaudeStreamJsonDriverOptions["onPermissionRequest"];
+  private readonly onUserInputRequest?: ClaudeStreamJsonDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: ClaudeStreamJsonDriverOptions["onBeforeFileWrite"];
   private readonly onSessionClosed?: ClaudeStreamJsonDriverOptions["onSessionClosed"];
   private readonly baseEnv: NodeJS.ProcessEnv;
@@ -270,6 +283,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     this.harnessStateDir = opts.harnessStateDir;
     this.getMcpServers = opts.getMcpServers;
     this.onPermissionRequest = opts.onPermissionRequest;
+    this.onUserInputRequest = opts.onUserInputRequest;
     this.onBeforeFileWrite = opts.onBeforeFileWrite;
     this.onSessionClosed = opts.onSessionClosed;
     this.baseEnv = opts.env ?? process.env;
@@ -286,6 +300,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
       listModels: async () => [...this.cachedModels],
       spawnSession: (input) => this.startSession(input),
       resumeSession: (input) => this.resumeSessionImpl(input),
+      forkSession: (input) => this.forkSessionImpl(input),
       sendTurn: (input, onEvent) => this.sendTurnImpl(input, onEvent),
       steerTurn: (sessionId, prompt) => this.steerTurnImpl(sessionId, prompt),
       cancelSession: (sessionId) => this.cancelSessionImpl(sessionId),
@@ -311,6 +326,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     input: SpawnSessionInput,
     nativeSessionId?: string,
     nativeUnrestricted = false,
+    forkSession = false,
   ): Promise<SessionRecord> {
     const resolvedCmd = resolveExecutableOnPath(this.profile.command, this.baseEnv);
     if (!resolvedCmd) {
@@ -392,6 +408,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
       permissionPolicy,
       modelId: input.modelTarget.modelId,
       nativeSessionId,
+      forkSession,
       systemPrompt: input.systemPrompt,
       mcpConfigPath,
       nativeUnrestricted,
@@ -408,7 +425,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
       harnessId: this.profile.id,
       runtimeTier: "L1",
       modelTarget: input.modelTarget,
-      ...(nativeSessionId ? { nativeSessionId } : {}),
+      ...(nativeSessionId && !forkSession ? { nativeSessionId } : {}),
       cwd: input.cwd,
       workspaceMode: "inherit",
       status: "idle",
@@ -504,6 +521,28 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
       },
       input.nativeSessionId,
       input.nativeUnrestricted === true,
+    );
+  }
+
+  private async forkSessionImpl(input: ForkSessionInput): Promise<SessionRecord> {
+    return this.startSession(
+      {
+        sessionId: input.newSessionId,
+        cwd: input.cwd,
+        modelTarget: input.modelTarget ?? {
+          harnessId: this.profile.id,
+          providerId: this.profile.id,
+          modelId: "default",
+        },
+        permission: input.permission,
+        permissionPolicy: input.permissionPolicy,
+        parentSessionId: input.parentSessionId,
+        role: input.role,
+        envOverrides: input.envOverrides,
+      },
+      input.sourceNativeSessionId,
+      false,
+      true,
     );
   }
 
@@ -671,6 +710,108 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     const toolName = String(request.tool_name ?? "tool");
     const toolInput = asObj(request.input) ?? {};
     const target = extractToolTarget(toolInput);
+
+    // Bridge Claude's native structured `AskUserQuestion` control request through `onUserInputRequest`
+    // rather than collapsing it into a binary permission prompt.
+    if (toolName === "AskUserQuestion" && this.onUserInputRequest) {
+      const rawQuestions = Array.isArray(toolInput.questions) ? toolInput.questions : [];
+      const questions: RuntimeUserInputQuestion[] = [];
+      for (let idx = 0; idx < rawQuestions.length; idx += 1) {
+        const q = asObj(rawQuestions[idx]);
+        if (!q) continue;
+        const question = typeof q.question === "string" ? q.question.trim() : "";
+        if (!question) continue;
+        const header = typeof q.header === "string" && q.header.trim() ? q.header.trim() : undefined;
+        const rawOpts = Array.isArray(q.options) ? q.options : [];
+        const options = rawOpts
+          .map((opt) => {
+            const o = asObj(opt);
+            const label = typeof o?.label === "string" ? o.label.trim() : "";
+            if (!label) return undefined;
+            const description =
+              typeof o?.description === "string" && o.description.trim()
+                ? o.description.trim()
+                : undefined;
+            return { label, ...(description ? { description } : {}) };
+          })
+          .filter((o): o is { label: string; description?: string } => Boolean(o));
+        questions.push({
+          id: typeof q.id === "string" && q.id.trim() ? q.id.trim() : `q${idx + 1}`,
+          ...(header ? { header } : {}),
+          question,
+          ...(options.length > 0 ? { options } : {}),
+          allowOther: true,
+          multiSelect: q.multiSelect === true,
+          inputType: options.length > 0 ? "choice" : "text",
+        });
+      }
+
+      const ac = new AbortController();
+      state.pendingControlAborts.set(requestId, ac);
+      try {
+        const response = await this.onUserInputRequest(
+          {
+            requestId,
+            sessionId: state.record.sessionId,
+            ...(state.record.parentSessionId ? { parentSessionId: state.record.parentSessionId } : {}),
+            title: questions[0]?.header || questions[0]?.question?.slice(0, 96) || "Claude question",
+            questions,
+            isBlocking: true,
+          },
+          ac.signal,
+        );
+        if (ac.signal.aborted || state.closed) return;
+        if (response.outcome === "answered") {
+          const flatAnswers: Record<string, string> = {};
+          for (const q of questions) {
+            const vals = response.answers[q.id]?.answers ?? response.answers[q.question]?.answers ?? [];
+            if (vals.length > 0) {
+              flatAnswers[q.question] = vals.join(", ");
+            }
+          }
+          writeNdjson(state.child, {
+            type: "control_response",
+            response: {
+              subtype: "success",
+              request_id: requestId,
+              response: {
+                behavior: "allow",
+                updatedInput: { ...toolInput, answers: flatAnswers },
+              },
+            },
+          });
+        } else {
+          writeNdjson(state.child, {
+            type: "control_response",
+            response: {
+              subtype: "success",
+              request_id: requestId,
+              response: { behavior: "deny", message: "User cancelled question" },
+            },
+          });
+        }
+      } catch (err) {
+        if (ac.signal.aborted || state.closed) return;
+        try {
+          writeNdjson(state.child, {
+            type: "control_response",
+            response: {
+              subtype: "success",
+              request_id: requestId,
+              response: {
+                behavior: "deny",
+                message: err instanceof Error ? err.message : String(err),
+              },
+            },
+          });
+        } catch {
+          // Ignore closed stdin.
+        }
+      } finally {
+        state.pendingControlAborts.delete(requestId);
+      }
+      return;
+    }
 
     // Strictly deny mutating tools under read-only tier without delegating (never on native unrestricted sessions).
     if (!state.nativeUnrestricted && state.permissionPolicy === "read-only" && WRITE_TOOL_RE.test(toolName)) {

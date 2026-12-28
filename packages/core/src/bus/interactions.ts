@@ -4,11 +4,12 @@ import type {
   InteractionBriefState,
   InteractionDecision,
   InteractionOption,
+  InteractionQuestion,
   InteractionRequest,
   InteractionSourceKind,
   InteractionStatus,
 } from "@plexus/protocol";
-import { InteractionRequestSchema } from "@plexus/protocol";
+import { InteractionQuestionSchema, InteractionRequestSchema } from "@plexus/protocol";
 import type { Clock } from "../kernel/clock.js";
 import { systemClock } from "../kernel/clock.js";
 import type { SessionLaneRegistry } from "../kernel/session-lane.js";
@@ -27,6 +28,7 @@ export interface RaiseInteractionInput {
   prompt: string;
   context?: string;
   options?: InteractionOption[];
+  questions?: InteractionQuestion[];
   initialStatus?: "pending" | "escalated";
   runId?: string;
   holeSiteId?: string;
@@ -50,6 +52,7 @@ export interface PublishDecisionBriefInput {
   prompt: string;
   context?: string;
   options?: InteractionOption[];
+  questions?: InteractionQuestion[];
   summaryLabel?: string;
 }
 
@@ -65,6 +68,7 @@ interface InteractionMeta {
   holeSiteId?: string;
   briefState?: InteractionBriefState;
   summaryLabel?: string;
+  questions?: InteractionQuestion[];
 }
 
 interface RawInteractionRow {
@@ -103,6 +107,15 @@ function parseMetaJson(raw: string | null | undefined): InteractionMeta {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return {};
+    let questions: InteractionQuestion[] | undefined;
+    if (Array.isArray(parsed.questions) && parsed.questions.length > 0) {
+      const valid: InteractionQuestion[] = [];
+      for (const item of parsed.questions) {
+        const res = InteractionQuestionSchema.safeParse(item);
+        if (res.success) valid.push(res.data);
+      }
+      if (valid.length > 0) questions = valid;
+    }
     return {
       ...(typeof parsed.runId === "string" && parsed.runId ? { runId: parsed.runId } : {}),
       ...(typeof parsed.holeSiteId === "string" && parsed.holeSiteId
@@ -114,6 +127,7 @@ function parseMetaJson(raw: string | null | undefined): InteractionMeta {
       ...(typeof parsed.summaryLabel === "string" && parsed.summaryLabel
         ? { summaryLabel: parsed.summaryLabel }
         : {}),
+      ...(questions ? { questions } : {}),
     };
   } catch {
     return {};
@@ -126,6 +140,7 @@ function serializeMetaJson(input: InteractionMeta): string | null {
     ...(input.holeSiteId ? { holeSiteId: input.holeSiteId } : {}),
     ...(input.briefState ? { briefState: input.briefState } : {}),
     ...(input.summaryLabel ? { summaryLabel: input.summaryLabel } : {}),
+    ...(input.questions && input.questions.length > 0 ? { questions: input.questions } : {}),
   };
   return Object.keys(meta).length > 0 ? JSON.stringify(meta) : null;
 }
@@ -145,6 +160,7 @@ function decodeRow(row: RawInteractionRow): InteractionRequest {
     ...(row.options_json !== null
       ? { options: JSON.parse(row.options_json) as InteractionOption[] }
       : {}),
+    ...(meta.questions ? { questions: meta.questions } : {}),
     status: row.status,
     ...(row.decision_json !== null
       ? { decision: JSON.parse(row.decision_json) as InteractionDecision }
@@ -222,6 +238,7 @@ export class InteractionStore {
       prompt: input.prompt,
       ...(input.context !== undefined ? { context: input.context } : {}),
       ...(input.options ? { options: input.options } : {}),
+      ...(input.questions && input.questions.length > 0 ? { questions: input.questions } : {}),
       ...(input.runId ? { runId: input.runId } : {}),
       ...(input.holeSiteId ? { holeSiteId: input.holeSiteId } : {}),
       ...(input.briefState ? { briefState: input.briefState } : {}),
@@ -256,6 +273,7 @@ export class InteractionStore {
         title: record.title,
         prompt: record.prompt,
         ...(record.options ? { options: record.options } : {}),
+        ...(record.questions ? { questions: record.questions } : {}),
       },
     });
   }
@@ -811,6 +829,18 @@ function formatParentWakePrompt(interaction: InteractionRequest): string {
   if (interaction.context) {
     lines.push(`Context: ${interaction.context}`);
   }
+  if (interaction.questions && interaction.questions.length > 0) {
+    lines.push(
+      `Structured Questions: ${JSON.stringify(
+        interaction.questions.map((q) => ({
+          id: q.id,
+          ...(q.header ? { header: q.header } : {}),
+          question: q.question,
+          ...(q.options ? { options: q.options.map((o) => o.label) } : {}),
+        })),
+      )}`,
+    );
+  }
   if (interaction.options && interaction.options.length > 0) {
     lines.push(
       `Options: ${interaction.options
@@ -819,7 +849,9 @@ function formatParentWakePrompt(interaction: InteractionRequest): string {
     );
   }
   lines.push(
-    `If answerable from task instructions, call plexus_message(action="respond_interaction", interactionId="${interaction.interactionId}", ...). Otherwise call plexus_message(action="escalate_interaction", interactionId="${interaction.interactionId}") for the human inbox.`,
+    interaction.scope.startsWith("bridge:") && interaction.sourceKind === "user_input"
+      ? `Answer via plexus_bridge(action="reply", qid="${interaction.interactionId}", answer="..." | answers={...}) or plexus_message(action="respond_interaction", interactionId="${interaction.interactionId}", ...).`
+      : `If answerable from task instructions, call plexus_message(action="respond_interaction", interactionId="${interaction.interactionId}", ...). Otherwise call plexus_message(action="escalate_interaction", interactionId="${interaction.interactionId}") for the human inbox.`,
   );
   return lines.join("\n");
 }

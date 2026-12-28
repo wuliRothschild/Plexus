@@ -520,8 +520,8 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
   it("retries failed wakeups without prematurely advancing cursor, and drains unacked wakeups from read-only SQLite when daemon is offline", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "plexus-agy-retry-repo-"));
     const homeDir = mkdtempSync(join(tmpdir(), "plexus-agy-retry-home-"));
-    cleanups.push(() => rmSync(repoDir, { recursive: true, force: true }));
-    cleanups.push(() => rmSync(homeDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    cleanups.push(() => rmSync(homeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
     const cursorFilePath = join(homeDir, "sidecar-wakeup-cursor.json");
     const paths = resolvePlexusPaths({ plexusHome: homeDir, cwd: repoDir });

@@ -14,6 +14,7 @@ import {
 } from "@plexus/core";
 import type {
   AdapterCapabilities,
+  ForkSessionInput,
   HarnessAdapter,
   HarnessProfile,
   ModelTarget,
@@ -63,6 +64,7 @@ export interface AntigravityL1Options {
   nativeAcpAdapter?: HarnessAdapter;
   getMcpServers?: AcpDriverOptions["getMcpServers"];
   onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
+  onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
   cliRunner?: CliCommandRunner;
   agentApiRunner?: AgentApiCommandRunner;
@@ -365,6 +367,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
   private readonly explicitNativeAcp?: HarnessAdapter;
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
+  private readonly onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
   private readonly getRuntimeContext?: () => AntigravityRuntimeContext | undefined;
   private readonly cliRunner: CliCommandRunner;
@@ -395,6 +398,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     this.explicitNativeAcp = options.nativeAcpAdapter;
     this.getMcpServers = options.getMcpServers;
     this.onPermissionRequest = options.onPermissionRequest;
+    this.onUserInputRequest = options.onUserInputRequest;
     this.onBeforeFileWrite = options.onBeforeFileWrite;
     this.getRuntimeContext = options.getRuntimeContext;
     this.hasExplicitCliRunner = options.cliRunner !== undefined;
@@ -523,6 +527,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         harnessStateDir: this.harnessStateDir,
         getMcpServers: this.getMcpServers,
         onPermissionRequest: this.onPermissionRequest,
+        onUserInputRequest: this.onUserInputRequest,
         onBeforeFileWrite: this.onBeforeFileWrite,
         env: this.env,
       });
@@ -537,6 +542,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         profile: this.buildAcpProfile(["acp", "--app-data-dir", "antigravity"]),
         getMcpServers: this.getMcpServers,
         onPermissionRequest: this.onPermissionRequest,
+        onUserInputRequest: this.onUserInputRequest,
         onBeforeFileWrite: this.onBeforeFileWrite,
         env: this.env,
       });
@@ -925,6 +931,20 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       updatedAt: now,
     };
     this.sessions.set(input.sessionId, { record, transport });
+    return record;
+  }
+
+  async forkSession(input: ForkSessionInput): Promise<SessionRecord> {
+    if (!this.shouldUseAcp()) {
+      throw new Error("Antigravity native fork requires official 'agy acp' transport");
+    }
+    const delegate = this.getIsolatedAcpAdapter();
+    if (!delegate.runtime.forkSession) {
+      throw new Error("Antigravity ACP delegate does not support forkSession");
+    }
+    const rawRecord = await delegate.runtime.forkSession(input);
+    const record = withAntigravityDeepLink(rawRecord);
+    this.sessions.set(input.newSessionId, { record, transport: "acp-isolated" });
     return record;
   }
 

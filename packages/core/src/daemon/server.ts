@@ -12,12 +12,19 @@ import {
   HarnessProfileSchema,
   InteractionDecisionSchema,
   formatModelRef,
+  formatUserInputQuestionsPrompt,
+  normalizeUserInputAnswers,
   type BridgeRuntimeSettings,
   type DatabaseRetentionSettings,
   type GatewayTimeoutSettings,
   type HandoffPolicy,
+  type InteractionOption,
   type InteractionStatus,
   type PermissionPolicy,
+  type RuntimePermissionDecision,
+  type RuntimePermissionRequest,
+  type RuntimeUserInputRequest,
+  type RuntimeUserInputResponse,
   type SubagentRoutingPolicy,
   ProviderProfileSchema,
   type HarnessAdapter,
@@ -459,40 +466,8 @@ export class PlexusDaemon {
             },
           };
         },
-        onPermissionRequest: async (req, signal) => {
-          const meta = this.sessions.getWithMetadata(req.sessionId);
-          if (meta?.mode === "bridge" && typeof meta.metadata.bridgeTaskId === "string") {
-            return this.bridge.routePermissionRequest(meta.metadata.bridgeTaskId, req, signal);
-          }
-          const rec = meta?.session ?? this.sessions.get(req.sessionId);
-          const resolvedParent = req.parentSessionId ?? rec?.parentSessionId;
-          const scope = resolvedParent ? `session:${resolvedParent}` : `session:${req.sessionId}`;
-          const raised = this.interactions.raise({
-            scope,
-            sourceKind: "acp_permission",
-            sessionId: req.sessionId,
-            ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
-            ...(rec?.role ? { actorName: rec.role } : {}),
-            title: req.title,
-            prompt: `Permission requested for tool action: ${req.title}`,
-            ...(req.toolCall ? { context: JSON.stringify(req.toolCall, null, 2) } : {}),
-            options: req.options.map((o, idx) => ({
-              value: o.optionId,
-              label: o.name,
-              optionId: o.optionId,
-              kind: o.kind,
-              description: `${o.kind} (#${idx + 1})`,
-            })),
-          });
-          const decision = await raised.waitForDecision(signal);
-          if (decision.outcome === "selected" || decision.outcome === "answered") {
-            const optionId = decision.optionId ?? decision.value ?? req.options[0]?.optionId;
-            if (optionId) {
-              return { outcome: "selected", optionId };
-            }
-          }
-          return { outcome: "cancelled" };
-        },
+        onPermissionRequest: (req, signal) => this.routeRuntimePermissionRequest(req, signal),
+        onUserInputRequest: (req, signal) => this.routeRuntimeUserInputRequest(req, signal),
         onSessionClosed: (sessionId) => {
           if (this.db.isOpen) {
             this.interactions.cancelBySession(sessionId);
@@ -502,6 +477,94 @@ export class PlexusDaemon {
       this.adapters.set(profile.id, adapter);
       this.syncedHarnessIds.add(profile.id);
     }
+  }
+
+  /**
+   * Single Source of Truth routing runtime permission requests from any configured or built-in
+   * harness driver into either `BridgeService` (dual parent+human settlement) or `InteractionStore`.
+   */
+  async routeRuntimePermissionRequest(
+    req: RuntimePermissionRequest,
+    signal: AbortSignal,
+  ): Promise<RuntimePermissionDecision> {
+    const meta = this.sessions.getWithMetadata(req.sessionId);
+    if (meta?.mode === "bridge" && typeof meta.metadata.bridgeTaskId === "string") {
+      return this.bridge.routePermissionRequest(meta.metadata.bridgeTaskId, req, signal);
+    }
+    const rec = meta?.session ?? this.sessions.get(req.sessionId);
+    const resolvedParent = req.parentSessionId ?? rec?.parentSessionId;
+    const scope = resolvedParent ? `session:${resolvedParent}` : `session:${req.sessionId}`;
+    const raised = this.interactions.raise({
+      scope,
+      sourceKind: "acp_permission",
+      sessionId: req.sessionId,
+      ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+      ...(rec?.role ? { actorName: rec.role } : {}),
+      title: req.title,
+      prompt: `Permission requested for tool action: ${req.title}`,
+      ...(req.toolCall ? { context: JSON.stringify(req.toolCall, null, 2) } : {}),
+      options: req.options.map((o, idx) => ({
+        value: o.optionId,
+        label: o.name,
+        optionId: o.optionId,
+        kind: o.kind,
+        description: `${o.kind} (#${idx + 1})`,
+      })),
+    });
+    const decision = await raised.waitForDecision(signal);
+    if (decision.outcome === "selected" || decision.outcome === "answered") {
+      const optionId = decision.optionId ?? decision.value ?? req.options[0]?.optionId;
+      if (optionId) {
+        return { outcome: "selected", optionId };
+      }
+    }
+    return { outcome: "cancelled" };
+  }
+
+  /**
+   * Single Source of Truth routing structured runtime user-input / elicitation requests from any
+   * harness driver (Codex `item/tool/requestUserInput`, Claude `AskUserQuestion`, ACP `elicitation/create`,
+   * ZCode `interaction/requestUserInput`) into `BridgeService` or `InteractionStore`.
+   */
+  async routeRuntimeUserInputRequest(
+    req: RuntimeUserInputRequest,
+    signal: AbortSignal,
+  ): Promise<RuntimeUserInputResponse> {
+    const meta = this.sessions.getWithMetadata(req.sessionId);
+    if (meta?.mode === "bridge" && typeof meta.metadata.bridgeTaskId === "string") {
+      return this.bridge.routeUserInputRequest(meta.metadata.bridgeTaskId, req, signal);
+    }
+    const rec = meta?.session ?? this.sessions.get(req.sessionId);
+    const resolvedParent = req.parentSessionId ?? rec?.parentSessionId;
+    const scope =
+      meta?.scopeId?.trim() ||
+      (resolvedParent ? `session:${resolvedParent}` : `session:${req.sessionId}`);
+    const singleQuestion = req.questions.length === 1 ? req.questions[0] : undefined;
+    const synthesizedOptions: InteractionOption[] | undefined =
+      singleQuestion?.options && singleQuestion.options.length > 0 && !singleQuestion.multiSelect
+        ? singleQuestion.options.map((o) => ({
+            value: o.value ?? o.label,
+            label: o.label,
+            ...(o.description ? { description: o.description } : {}),
+          }))
+        : undefined;
+    const raised = this.interactions.raise({
+      scope,
+      sourceKind: "user_input",
+      sessionId: req.sessionId,
+      ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+      ...(rec?.role ? { actorName: rec.role } : {}),
+      title: req.title,
+      prompt: formatUserInputQuestionsPrompt(req.questions, req.prompt),
+      questions: req.questions,
+      ...(synthesizedOptions ? { options: synthesizedOptions } : {}),
+    });
+    const decision = await raised.waitForDecision(signal);
+    if (decision.outcome === "cancelled") {
+      return { outcome: "cancelled" };
+    }
+    const answers = normalizeUserInputAnswers(req.questions, decision);
+    return { outcome: "answered", answers };
   }
 
   /** Registers an external/native HarnessAdapter without modifying the adapter driver contract. */

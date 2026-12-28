@@ -1,5 +1,11 @@
-import type { SendTurnAttachmentFile, SessionTranscriptEntry } from "@plexus/protocol";
-import type { RuntimeEvent } from "@plexus/protocol";
+import type {
+  RuntimeEvent,
+  RuntimeUserInputAnswerEntry,
+  RuntimeUserInputOption,
+  RuntimeUserInputQuestion,
+  SendTurnAttachmentFile,
+  SessionTranscriptEntry,
+} from "@plexus/protocol";
 import type { SessionTranscriptStore } from "../daemon/session-transcript-store.js";
 
 const DEFAULT_OUTPUT_LIMIT = 8_000;
@@ -237,4 +243,146 @@ export function recordTurnRuntimeEvent(opts: {
   }
 
   return undefined;
+}
+
+/**
+ * Converts a JSON Schema elicitation form (`ACP elicitation/create` or `Codex mcpServer/elicitation/request`)
+ * into canonical {@link RuntimeUserInputQuestion} entries.
+ */
+export function buildQuestionsFromElicitationSchema(
+  message: string,
+  requestedSchema: unknown,
+): RuntimeUserInputQuestion[] {
+  const schema = asRecord(requestedSchema);
+  const props = asRecord(schema?.properties);
+  if (!props || Object.keys(props).length === 0) {
+    return [
+      {
+        id: "response",
+        question: message.trim() || "Input requested",
+        allowOther: true,
+        inputType: "text",
+      },
+    ];
+  }
+
+  const questions: RuntimeUserInputQuestion[] = [];
+  for (const [key, rawProp] of Object.entries(props)) {
+    const prop = asRecord(rawProp) ?? {};
+    const propType = typeof prop.type === "string" ? prop.type : "string";
+    const header = typeof prop.title === "string" && prop.title.trim() ? prop.title.trim() : key;
+    const desc =
+      typeof prop.description === "string" && prop.description.trim()
+        ? prop.description.trim()
+        : message.trim() || header;
+
+    const options: RuntimeUserInputOption[] = [];
+    const pushEnumValues = (rawEnum: unknown, rawNames?: unknown) => {
+      if (!Array.isArray(rawEnum)) return;
+      const names = Array.isArray(rawNames) ? rawNames : [];
+      for (let i = 0; i < rawEnum.length; i += 1) {
+        const val = rawEnum[i];
+        if (typeof val !== "string" && typeof val !== "number") continue;
+        const valueStr = String(val);
+        const labelStr = typeof names[i] === "string" && names[i] ? String(names[i]) : valueStr;
+        options.push({ label: labelStr, value: valueStr });
+      }
+    };
+    const pushTitledOptions = (rawList: unknown) => {
+      if (!Array.isArray(rawList)) return;
+      for (const entry of rawList) {
+        const obj = asRecord(entry);
+        if (!obj || obj.const === undefined) continue;
+        const valueStr = String(obj.const);
+        const labelStr =
+          typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : valueStr;
+        const optDesc =
+          typeof obj.description === "string" && obj.description.trim()
+            ? obj.description.trim()
+            : undefined;
+        options.push({
+          label: labelStr,
+          value: valueStr,
+          ...(optDesc ? { description: optDesc } : {}),
+        });
+      }
+    };
+
+    if (propType === "array") {
+      const items = asRecord(prop.items);
+      pushTitledOptions(items?.anyOf ?? items?.oneOf);
+      if (options.length === 0) pushEnumValues(items?.enum, items?.enumNames);
+    } else if (propType === "boolean") {
+      options.push({ label: "Yes", value: "true" }, { label: "No", value: "false" });
+    } else {
+      pushTitledOptions(prop.oneOf ?? prop.anyOf);
+      if (options.length === 0) pushEnumValues(prop.enum, prop.enumNames);
+    }
+
+    const inputType: RuntimeUserInputQuestion["inputType"] =
+      propType === "boolean"
+        ? "boolean"
+        : propType === "number" || propType === "integer"
+          ? "number"
+          : options.length > 0
+            ? "choice"
+            : "text";
+
+    questions.push({
+      id: key,
+      header,
+      question: desc,
+      ...(options.length > 0 ? { options } : {}),
+      allowOther: options.length === 0 || propType === "string",
+      multiSelect: propType === "array",
+      inputType,
+    });
+  }
+  return questions;
+}
+
+/**
+ * Coerces canonical {@link RuntimeUserInputAnswerEntry} answers back into the primitive value types
+ * declared by an elicitation JSON Schema (`string | number | boolean | string[]`).
+ */
+export function buildElicitationContentFromAnswers(
+  requestedSchema: unknown,
+  answers: Record<string, RuntimeUserInputAnswerEntry>,
+  questions: readonly RuntimeUserInputQuestion[],
+): Record<string, string | number | boolean | string[]> {
+  const schema = asRecord(requestedSchema);
+  const props = asRecord(schema?.properties) ?? {};
+  const qById = new Map(questions.map((q) => [q.id, q]));
+  const content: Record<string, string | number | boolean | string[]> = {};
+
+  const resolveOptionValue = (qid: string, raw: string): string => {
+    const q = qById.get(qid);
+    const matched = q?.options?.find(
+      (o) => o.label.toLowerCase() === raw.toLowerCase() || o.value?.toLowerCase() === raw.toLowerCase(),
+    );
+    return matched?.value ?? raw;
+  };
+
+  for (const [key, entry] of Object.entries(answers)) {
+    const vals = entry.answers.map((v) => resolveOptionValue(key, v)).filter(Boolean);
+    if (vals.length === 0) continue;
+    const prop = asRecord(props[key]);
+    const propType = typeof prop?.type === "string" ? prop.type : "string";
+    if (propType === "array") {
+      content[key] = vals;
+    } else if (propType === "boolean") {
+      const lower = vals[0]!.toLowerCase();
+      content[key] = lower === "true" || lower === "yes" || lower === "1" || lower === "y";
+    } else if (propType === "number" || propType === "integer") {
+      const num = Number(vals[0]);
+      content[key] = Number.isFinite(num)
+        ? propType === "integer"
+          ? Math.round(num)
+          : num
+        : vals[0]!;
+    } else {
+      content[key] = vals.join(", ");
+    }
+  }
+  return content;
 }
