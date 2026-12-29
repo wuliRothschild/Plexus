@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { OwnerHostKindSchema } from "./host-bridge.js";
 
 export const InteractionSourceKindSchema = z.enum([
   "acp_permission",
@@ -80,6 +81,7 @@ export const InteractionRequestSchema = z
     scope: z.string().min(1).max(256),
     sourceKind: InteractionSourceKindSchema,
     sessionId: z.string().min(1).max(256),
+    ownerHost: OwnerHostKindSchema.optional(),
     parentSessionId: z.string().max(256).optional(),
     actorName: z.string().max(128).optional(),
     title: z.string().min(1).max(256),

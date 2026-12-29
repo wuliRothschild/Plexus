@@ -16,6 +16,9 @@ export function resolvePlexusHomeDir(env: NodeJS.ProcessEnv = process.env): stri
   if (process.platform === "win32") {
     return join(env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"), "Plexus");
   }
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Application Support", "Plexus");
+  }
   return join(env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"), "plexus");
 }
 

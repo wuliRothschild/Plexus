@@ -41,6 +41,9 @@ import type { ModelGateway } from "../gateway/model-gateway.js";
 import { evaluateEditPermission } from "../kernel/path-policy.js";
 import { TYPED_ASK_SCHEMA_EPILOGUE_MARKER, buildTypedAskSchemaEpilogue } from "../modes/workflow/prompts.js";
 import {
+  buildIsolatedChildEnv,
+} from "./process-isolation.js";
+import {
   injectModelGatewayEnv,
   killChildCleanly,
   waitForChildTreeTermination,
@@ -605,7 +608,11 @@ export async function probeZCodeAppServerHarness(
   });
   const cwd = profile.cwd ? resolve(profile.cwd) : process.cwd();
   const env = resolveZCodeProviderConfigEnv({
-    env: { ...baseEnv, ...(profile.env ?? {}), ...isolation.envOverrides },
+    env: buildIsolatedChildEnv({
+      baseEnv,
+      profileEnv: profile.env,
+      overrides: isolation.envOverrides,
+    }),
     command: resolved,
     args: isolation.args,
     dataDir: opts.dataDir,
@@ -773,6 +780,16 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       getSessionStatus: async (sessionId) => this.sessions.get(sessionId)?.record,
       dispose: async () => this.dispose(),
       [Symbol.asyncDispose]: async () => this.dispose(),
+    };
+  }
+
+  staticDescriptor() {
+    return {
+      harnessId: this.profile.id,
+      displayName: this.profile.displayName,
+      enabled: this.profile.enabled,
+      ownedModelPrefixes: [this.profile.id],
+      ownsModel: (target: ModelTarget) => this.ownsModelImpl(target),
     };
   }
 

@@ -52,6 +52,15 @@ interface ActiveStandaloneTurn {
  */
 export function registerSessionRoutes(daemon: PlexusDaemon): void {
   const activeTurns = new Map<string, ActiveStandaloneTurn>();
+  // Track in-flight async turn preparations, executing turns (including post-cancel teardown),
+  // session creation requests, and cancelSession calls synchronously so `POST /api/shutdown?ifIdle=1`
+  // NEVER observes idle=0 while any session mutation or teardown is still in flight (P1-22).
+  let preparingTurnCount = 0;
+  let inFlightTurnExecutions = 0;
+  let cancellingTurnCount = 0;
+  daemon.registerActiveWorkCounter(
+    () => activeTurns.size + preparingTurnCount + inFlightTurnExecutions + cancellingTurnCount,
+  );
 
   const buildTranscriptHandoffPrompt = (
     sourceSession: SessionRecord,
@@ -169,496 +178,606 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
   const runTurnOnSession = async (
     sessionId: string,
     reqBody: SessionTurnRequest,
-    opts?: { skipUserMessageAppend?: boolean },
+    opts?: { skipUserMessageAppend?: boolean; onPreparingAcquired?: () => void },
   ) => {
-    const metaRow = daemon.sessions.getWithMetadata(sessionId);
-    if (!metaRow) {
-      throw Object.assign(new Error(`Session "${sessionId}" not found`), { status: 404 });
-    }
-
-    if (metaRow.mode === "workflow") {
-      const ownerRunId =
-        metaRow.session.parentSessionId ??
-        (metaRow.scopeId.startsWith("run:") ? metaRow.scopeId.slice(4) : undefined);
-      const ownerRun = ownerRunId ? daemon.journal.getRun(ownerRunId) : undefined;
-      const runStatus = ownerRun?.status ?? "managed";
-      throw Object.assign(
-        new Error(
-          `Session "${sessionId}" is owned by workflow "${ownerRunId ?? "unknown"}" (${runStatus}). Direct messages here will not flow back into the workflow engine — resume or switch models on the workflow instead, or duplicate this session into a standalone chat.`,
-        ),
-        {
-          status: 409,
-          code: "workflow_session_detached",
-          runId: ownerRunId,
-          runStatus,
-        },
-      );
-    }
-
-    const session = metaRow.session;
-    const adapter = daemon.getAdapter(session.harnessId);
-    if (!adapter || !(await adapter.runtime.isAvailable())) {
-      throw Object.assign(
-        new Error(`Harness "${session.harnessId}" is unavailable for session "${sessionId}"`),
-        { status: 400 },
-      );
-    }
-
-    const { requestedSkills, skillPromptPrefix } = prepareMultimodalTurnSkills(
-      reqBody.prompt,
-      reqBody.skills,
-      session.cwd,
-    );
-    const fullPrompt = `${skillPromptPrefix}${reqBody.prompt}`;
-    const attachmentBatchId = `sturn_${randomUUID()}`;
-    const staged = stageManagedAttachments({
-      baseDir: daemon.paths.sessionAttachmentsDir,
-      scopeId: sessionId,
-      messageId: attachmentBatchId,
-      images: reqBody.images,
-      files: reqBody.files,
-      buildAttachmentUrl: (fileName) =>
-        `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentBatchId)}/${encodeURIComponent(fileName)}`,
-    });
-
-    let turnIndex: number;
-    let isRetryTurn = false;
-    let wirePrompt = fullPrompt;
-    if (!opts?.skipUserMessageAppend) {
-      const retried =
-        !reqBody.steer
-          ? daemon.transcripts.prepareRetryTurn(sessionId, {
-              scopeId: metaRow.scopeId,
-              matchPredicate: (prevText, prevEntry) => {
-                if (prevText.trim() !== reqBody.prompt.trim()) return false;
-                const prevSkills = [...(prevEntry.skills ?? [])].sort().join("\0");
-                const nextSkills = [...requestedSkills].sort().join("\0");
-                if (prevSkills !== nextSkills) return false;
-                return (
-                  (prevEntry.images?.length ?? 0) === (reqBody.images?.length ?? 0) &&
-                  (prevEntry.files?.length ?? 0) === (reqBody.files?.length ?? 0)
-                );
-              },
-            })
-          : undefined;
-      if (retried) {
-        turnIndex = retried.turnIndex;
-        isRetryTurn = true;
-        if (session.nativeSessionId && (retried.entry.retryCount ?? 0) >= 2) {
-          wirePrompt =
-            "[Retry] The previous prompt produced no response due to an interruption or provider error. Continue directly from your pending instruction above.";
-        }
-      } else {
-        turnIndex = daemon.transcripts.nextTurnIndex(sessionId);
-        daemon.transcripts.append(
-          {
-            sessionId,
-            turnIndex,
-            timestamp: Date.now(),
-            kind: "user_message",
-            text: reqBody.prompt,
-            ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
-            ...(staged.persistedImages.length > 0 ? { images: staged.persistedImages } : {}),
-            ...(staged.persistedFiles.length > 0 ? { files: staged.persistedFiles } : {}),
-          },
-          { scopeId: metaRow.scopeId },
-        );
+    preparingTurnCount += 1;
+    let preparingHeld = true;
+    const releasePreparing = () => {
+      if (preparingHeld) {
+        preparingHeld = false;
+        preparingTurnCount = Math.max(0, preparingTurnCount - 1);
       }
-    } else {
-      turnIndex = daemon.transcripts.nextTurnIndex(sessionId);
-    }
-
-    // Steer active turn if explicitly requested and runtime supports steerTurn.
-    const inflight = activeTurns.get(sessionId);
-    if (reqBody.steer && inflight && adapter.runtime.steerTurn) {
-      await adapter.runtime.steerTurn(sessionId, fullPrompt);
-      return {
-        ok: true,
-        steered: true,
-        entries: daemon.transcripts.list(sessionId),
-      };
-    }
-
-    const pendingHandoffContext =
-      typeof metaRow.metadata.pendingHandoffContext === "string" &&
-      metaRow.metadata.pendingHandoffContext.trim()
-        ? metaRow.metadata.pendingHandoffContext.trim()
-        : undefined;
-    const handoffFallbackOnly = metaRow.metadata.handoffFallbackOnly === true;
-    const pendingSystemPrompt =
-      typeof metaRow.metadata.systemPrompt === "string" && metaRow.metadata.systemPrompt.trim()
-        ? metaRow.metadata.systemPrompt.trim()
-        : undefined;
-
-    // Ensure runtime session exists in adapter memory before dispatching turn.
-    let shouldInjectHandoff = Boolean(pendingHandoffContext && !handoffFallbackOnly && !isRetryTurn);
-    const liveStatus = await adapter.runtime.getSessionStatus(sessionId);
-    if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
-      let resumedRecord: SessionRecord | undefined;
-      if (session.nativeSessionId && adapter.runtime.resumeSession) {
-        const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
-        try {
-          resumedRecord = await adapter.runtime.resumeSession({
-            sessionId,
-            nativeSessionId: session.nativeSessionId,
-            cwd: session.cwd,
-            modelTarget: session.modelTarget,
-            ...(!isNativeUnrestricted
-              ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
-              : { nativeUnrestricted: true }),
-            parentSessionId: session.parentSessionId,
-            role: session.role,
-          });
-        } catch (resumeErr) {
-          // If same-harness native resume fails (e.g. expired native thread or incompatible model),
-          // seamlessly fall back to a fresh native session seeded with `pendingHandoffContext`.
-          if (!pendingHandoffContext) {
-            throw resumeErr;
-          }
-          resumedRecord = undefined;
-          shouldInjectHandoff = !isRetryTurn;
-        }
-      }
-      if (resumedRecord) {
-        const nextMeta = { ...metaRow.metadata };
-        if (pendingHandoffContext) {
-          delete nextMeta.pendingHandoffContext;
-          delete nextMeta.handoffFallbackOnly;
-        }
-        daemon.sessions.upsert(resumedRecord, {
-          mode: metaRow.mode,
-          scopeId: metaRow.scopeId,
-          metadata: {
-            ...nextMeta,
-            plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
-          },
-        });
-      } else {
-        const spawned = await adapter.runtime.spawnSession({
-          sessionId,
-          cwd: session.cwd,
-          modelTarget: session.modelTarget,
-          ...(pendingSystemPrompt ? { systemPrompt: pendingSystemPrompt } : {}),
-          permissionPolicy: daemon.getInheritedHostPermissionPolicy(),
-          parentSessionId: session.parentSessionId,
-          role: session.role,
-        });
-        if (pendingHandoffContext && !isRetryTurn) {
-          shouldInjectHandoff = true;
-        }
-        const nextMeta = { ...metaRow.metadata };
-        if (pendingHandoffContext) {
-          delete nextMeta.pendingHandoffContext;
-          delete nextMeta.handoffFallbackOnly;
-        }
-        daemon.sessions.upsert(spawned, {
-          mode: metaRow.mode,
-          scopeId: metaRow.scopeId,
-          metadata: {
-            ...nextMeta,
-            plexusOwnedNativeSession: true,
-          },
-        });
-      }
-    } else if (pendingHandoffContext) {
-      const nextMeta = { ...metaRow.metadata };
-      delete nextMeta.pendingHandoffContext;
-      delete nextMeta.handoffFallbackOnly;
-      daemon.sessions.upsert(session, {
-        mode: metaRow.mode,
-        scopeId: metaRow.scopeId,
-        metadata: nextMeta,
-      });
-    }
-
-    if (shouldInjectHandoff && pendingHandoffContext) {
-      wirePrompt = `${pendingHandoffContext}\n\n---\n${wirePrompt}`;
-    }
-
-    const abortController = new AbortController();
-    const activeEntry: ActiveStandaloneTurn = {
-      abortController,
-      turnIndex,
-      request: reqBody,
     };
-    activeTurns.set(sessionId, activeEntry);
-
-    daemon.sessions.updateStatus(sessionId, "running");
-    daemon.bus.publish({
-      scope: metaRow.scopeId,
-      type: "session.updated",
-      senderId: sessionId,
-      payload: { session: { ...session, status: "running", updatedAt: Date.now() } },
-    });
-
-    await daemon.turnRollback.beginTurn({
-      sessionId,
-      cwd: session.cwd,
-      workspaceMode: session.workspaceMode,
-      turnIndex,
-    });
-    const startedAt = Date.now();
+    // Hand off seamlessly from route-level preparing slot so activeWorkCount never dips to 0 (P1-22).
+    opts?.onPreparingAcquired?.();
 
     try {
-      const dispatchTurnFn =
-        isRetryTurn && adapter.runtime.retryLastTurn
-          ? adapter.runtime.retryLastTurn.bind(adapter.runtime)
-          : adapter.runtime.sendTurn.bind(adapter.runtime);
-      let turnToolCalls = 0;
-      let turnReasoningLen = 0;
-      let turnStreamedToken = false;
-      const onTurnEvent = (
-        evt: Parameters<NonNullable<Parameters<typeof adapter.runtime.sendTurn>[1]>>[0],
-      ) => {
-        if (evt.kind === "token") {
-          turnStreamedToken = true;
-        } else if (evt.kind === "tool_start") {
-          turnToolCalls += 1;
-          const toolName = String(evt.data.toolName ?? "tool");
-          const target = typeof evt.data.target === "string" ? evt.data.target : undefined;
-          if (
-            target &&
-            /write|edit|patch|create|save|append|delete|remove|rm|move/i.test(toolName)
-          ) {
-            daemon.turnRollback.recordBeforeWrite(sessionId, target);
-          }
-        } else if (evt.kind === "reasoning") {
-          const delta =
-            typeof evt.data.delta === "string"
-              ? evt.data.delta
-              : typeof evt.data.text === "string"
-                ? evt.data.text
-                : "";
-          turnReasoningLen += delta.length;
-        }
-        recordTurnRuntimeEvent({
-          transcripts: daemon.transcripts,
-          sessionId,
-          turnIndex,
-          scopeId: metaRow.scopeId,
-          event: evt,
-        });
-        daemon.bus.publish({
-          scope: metaRow.scopeId,
-          type: `session.${evt.kind}`,
-          senderId: sessionId,
-          payload: { sessionId, ...evt.data },
-        });
-      };
+      const initialMetaRow = daemon.sessions.getWithMetadata(sessionId);
+      if (!initialMetaRow) {
+        throw Object.assign(new Error(`Session "${sessionId}" not found`), { status: 404 });
+      }
 
-      let outcome = await daemon.lanes.enqueue(`session:${sessionId}`, async () => {
-        let current = await dispatchTurnFn(
+      if (initialMetaRow.mode === "workflow") {
+        const ownerRunId =
+          initialMetaRow.session.parentSessionId ??
+          (initialMetaRow.scopeId.startsWith("run:") ? initialMetaRow.scopeId.slice(4) : undefined);
+        const ownerRun = ownerRunId ? daemon.journal.getRun(ownerRunId) : undefined;
+        const runStatus = ownerRun?.status ?? "managed";
+        throw Object.assign(
+          new Error(
+            `Session "${sessionId}" is owned by workflow "${ownerRunId ?? "unknown"}" (${runStatus}). Direct messages here will not flow back into the workflow engine — resume or switch models on the workflow instead, or duplicate this session into a standalone chat.`,
+          ),
           {
-            sessionId,
-            prompt: wirePrompt,
-            ...(staged.runtimeImages.length > 0 ? { images: staged.runtimeImages } : {}),
-            ...(staged.runtimeFiles.length > 0 ? { files: staged.runtimeFiles } : {}),
-            ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
-            signal: abortController.signal,
+            status: 409,
+            code: "workflow_session_detached",
+            runId: ownerRunId,
+            runStatus,
           },
-          onTurnEvent,
         );
+      }
 
-        // Bounded 1-shot recovery on mid-turn transient transport/ACP failure (`ECONNRESET`, `502`/`503`/`504`, child exit)
-        // once tool calls, reasoning, or streamed tokens have already begun (pre-first-byte failures are handled by
-        // ModelGateway retries and Plexus's idempotent zero-output prompt retry contract).
-        const hadInFlightProgress =
-          turnToolCalls > 0 ||
-          turnReasoningLen > 0 ||
-          turnStreamedToken ||
-          (current.toolCallCount ?? 0) > 0 ||
-          Boolean(current.lastReasoning?.trim());
-        if (
-          !abortController.signal.aborted &&
-          hadInFlightProgress &&
-          current.status === "failed" &&
-          isTransientRecoverableTurnError(current.error, current.errorClass)
-        ) {
-          const latestRec = daemon.sessions.get(sessionId);
-          if (latestRec?.nativeSessionId && adapter.runtime.resumeSession) {
-            await new Promise<void>((r) => {
-              const t = setTimeout(r, 1_500);
-              t.unref?.();
+      // Fast-path steer for an already-running turn (must bypass the busy session lane).
+      // Re-verifies exact captured `inflightForSteer` identity AFTER `await isAvailable()` so a
+      // steer targeting a completed turn A can NEVER leak into a subsequent queued turn B (Item 8).
+      const inflightForSteer = activeTurns.get(sessionId);
+      if (reqBody.steer && inflightForSteer) {
+        return await daemon.withSessionAdapter(
+          sessionId,
+          initialMetaRow.session.harnessId,
+          async (steerAdapter) => {
+            if (!steerAdapter || !(await steerAdapter.runtime.isAvailable())) {
+              throw Object.assign(
+                new Error(
+                  `Harness "${initialMetaRow.session.harnessId}" is unavailable for session "${sessionId}"`,
+                ),
+                { status: 400 },
+              );
+            }
+            if (activeTurns.get(sessionId) !== inflightForSteer) {
+              throw Object.assign(
+                new Error(
+                  `Target turn for session "${sessionId}" already finished before steer could be delivered`,
+                ),
+                { status: 409, code: "turn_already_finished" },
+              );
+            }
+            if (!steerAdapter.runtime.steerTurn) {
+              throw Object.assign(
+                new Error(
+                  `Harness "${initialMetaRow.session.harnessId}" does not support live steer`,
+                ),
+                { status: 409, code: "steer_unsupported" },
+              );
+            }
+            const { requestedSkills, skillPromptPrefix } = prepareMultimodalTurnSkills(
+              reqBody.prompt,
+              reqBody.skills,
+              initialMetaRow.session.cwd,
+            );
+            const fullPrompt = `${skillPromptPrefix}${reqBody.prompt}`;
+            const attachmentBatchId = `sturn_${randomUUID()}`;
+            const staged = stageManagedAttachments({
+              baseDir: daemon.paths.sessionAttachmentsDir,
+              scopeId: sessionId,
+              messageId: attachmentBatchId,
+              images: reqBody.images,
+              files: reqBody.files,
+              buildAttachmentUrl: (fileName) =>
+                `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentBatchId)}/${encodeURIComponent(fileName)}`,
             });
-            if (!abortController.signal.aborted) {
-              try {
-                const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
-                await adapter.runtime.resumeSession({
+            if (activeTurns.get(sessionId) !== inflightForSteer) {
+              throw Object.assign(
+                new Error(
+                  `Target turn for session "${sessionId}" already finished before steer could be delivered`,
+                ),
+                { status: 409, code: "turn_already_finished" },
+              );
+            }
+            if (!opts?.skipUserMessageAppend) {
+              const steerTurnIndex = daemon.transcripts.nextTurnIndex(sessionId);
+              daemon.transcripts.append(
+                {
                   sessionId,
-                  nativeSessionId: latestRec.nativeSessionId,
-                  cwd: latestRec.cwd,
-                  modelTarget: latestRec.modelTarget,
-                  ...(!isNativeUnrestricted
-                    ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
-                    : { nativeUnrestricted: true }),
-                  parentSessionId: latestRec.parentSessionId,
-                  role: latestRec.role,
-                });
-                current = await adapter.runtime.sendTurn(
+                  turnIndex: steerTurnIndex,
+                  timestamp: Date.now(),
+                  kind: "user_message",
+                  text: reqBody.prompt,
+                  ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
+                  ...(staged.persistedImages.length > 0 ? { images: staged.persistedImages } : {}),
+                  ...(staged.persistedFiles.length > 0 ? { files: staged.persistedFiles } : {}),
+                },
+                { scopeId: initialMetaRow.scopeId },
+              );
+            }
+            await steerAdapter.runtime.steerTurn(sessionId, fullPrompt);
+            return {
+              ok: true,
+              steered: true,
+              entries: daemon.transcripts.list(sessionId),
+            };
+          },
+        );
+      }
+
+      // Serialize runtime session opening (`isAvailable`/`getSessionStatus`/`resumeSession`/`spawnSession`)
+      // AND turn dispatch inside the per-session lane while holding an `inFlightAdapterOps` reference
+      // across the entire adapter lifecycle so a concurrent hot reload NEVER disposes the adapter mid-check (P0-10).
+      return await daemon.lanes.enqueue(`session:${sessionId}`, async () => {
+        const metaRow = daemon.sessions.getWithMetadata(sessionId);
+        if (!metaRow) {
+          throw Object.assign(new Error(`Session "${sessionId}" not found`), { status: 404 });
+        }
+        const session = metaRow.session;
+        return await daemon.withSessionAdapter(sessionId, session.harnessId, async (adapter) => {
+          if (!adapter || !(await adapter.runtime.isAvailable())) {
+            throw Object.assign(
+              new Error(`Harness "${session.harnessId}" is unavailable for session "${sessionId}"`),
+              { status: 400 },
+            );
+          }
+
+        const { requestedSkills, skillPromptPrefix } = prepareMultimodalTurnSkills(
+          reqBody.prompt,
+          reqBody.skills,
+          session.cwd,
+        );
+        const fullPrompt = `${skillPromptPrefix}${reqBody.prompt}`;
+        const attachmentBatchId = `sturn_${randomUUID()}`;
+        const staged = stageManagedAttachments({
+          baseDir: daemon.paths.sessionAttachmentsDir,
+          scopeId: sessionId,
+          messageId: attachmentBatchId,
+          images: reqBody.images,
+          files: reqBody.files,
+          buildAttachmentUrl: (fileName) =>
+            `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentBatchId)}/${encodeURIComponent(fileName)}`,
+        });
+
+        let turnIndex: number;
+        let isRetryTurn = false;
+        let wirePrompt = fullPrompt;
+        if (!opts?.skipUserMessageAppend) {
+          const retried =
+            !reqBody.steer
+              ? daemon.transcripts.prepareRetryTurn(sessionId, {
+                  scopeId: metaRow.scopeId,
+                  matchPredicate: (prevText, prevEntry) => {
+                    if (prevText.trim() !== reqBody.prompt.trim()) return false;
+                    const prevSkills = [...(prevEntry.skills ?? [])].sort().join("\0");
+                    const nextSkills = [...requestedSkills].sort().join("\0");
+                    if (prevSkills !== nextSkills) return false;
+                    return (
+                      (prevEntry.images?.length ?? 0) === (reqBody.images?.length ?? 0) &&
+                      (prevEntry.files?.length ?? 0) === (reqBody.files?.length ?? 0)
+                    );
+                  },
+                })
+              : undefined;
+          if (retried) {
+            turnIndex = retried.turnIndex;
+            isRetryTurn = true;
+            if (session.nativeSessionId && (retried.entry.retryCount ?? 0) >= 2) {
+              wirePrompt =
+                "[Retry] The previous prompt produced no response due to an interruption or provider error. Continue directly from your pending instruction above.";
+            }
+          } else {
+            turnIndex = daemon.transcripts.nextTurnIndex(sessionId);
+            daemon.transcripts.append(
+              {
+                sessionId,
+                turnIndex,
+                timestamp: Date.now(),
+                kind: "user_message",
+                text: reqBody.prompt,
+                ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
+                ...(staged.persistedImages.length > 0 ? { images: staged.persistedImages } : {}),
+                ...(staged.persistedFiles.length > 0 ? { files: staged.persistedFiles } : {}),
+              },
+              { scopeId: metaRow.scopeId },
+            );
+          }
+        } else {
+          turnIndex = daemon.transcripts.nextTurnIndex(sessionId);
+        }
+
+        const pendingHandoffContext =
+          typeof metaRow.metadata.pendingHandoffContext === "string" &&
+          metaRow.metadata.pendingHandoffContext.trim()
+            ? metaRow.metadata.pendingHandoffContext.trim()
+            : undefined;
+        const handoffFallbackOnly = metaRow.metadata.handoffFallbackOnly === true;
+        const pendingSystemPrompt =
+          typeof metaRow.metadata.systemPrompt === "string" &&
+          metaRow.metadata.systemPrompt.trim()
+            ? metaRow.metadata.systemPrompt.trim()
+            : undefined;
+
+        // Ensure runtime session exists in adapter memory before dispatching turn.
+        let shouldInjectHandoff = Boolean(
+          pendingHandoffContext && !handoffFallbackOnly && !isRetryTurn,
+        );
+        const liveStatus = await adapter.runtime.getSessionStatus(sessionId);
+        if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
+          let resumedRecord: SessionRecord | undefined;
+          if (session.nativeSessionId && adapter.runtime.resumeSession) {
+            const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
+            try {
+              resumedRecord = await adapter.runtime.resumeSession({
+                sessionId,
+                nativeSessionId: session.nativeSessionId,
+                cwd: session.cwd,
+                modelTarget: session.modelTarget,
+                ...(!isNativeUnrestricted
+                  ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
+                  : { nativeUnrestricted: true }),
+                parentSessionId: session.parentSessionId,
+                role: session.role,
+              });
+            } catch (resumeErr) {
+              // If same-harness native resume fails (e.g. expired native thread or incompatible model),
+              // seamlessly fall back to a fresh native session seeded with `pendingHandoffContext`.
+              if (!pendingHandoffContext) {
+                throw resumeErr;
+              }
+              resumedRecord = undefined;
+              shouldInjectHandoff = !isRetryTurn;
+            }
+          }
+          if (resumedRecord) {
+            const nextMeta = { ...metaRow.metadata };
+            if (pendingHandoffContext) {
+              delete nextMeta.pendingHandoffContext;
+              delete nextMeta.handoffFallbackOnly;
+            }
+            daemon.sessions.upsert(resumedRecord, {
+              mode: metaRow.mode,
+              scopeId: metaRow.scopeId,
+              metadata: {
+                ...nextMeta,
+                plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
+              },
+            });
+          } else {
+            const spawned = await adapter.runtime.spawnSession({
+              sessionId,
+              cwd: session.cwd,
+              modelTarget: session.modelTarget,
+              ...(pendingSystemPrompt ? { systemPrompt: pendingSystemPrompt } : {}),
+              permissionPolicy: daemon.getInheritedHostPermissionPolicy(),
+              parentSessionId: session.parentSessionId,
+              role: session.role,
+            });
+            if (pendingHandoffContext && !isRetryTurn) {
+              shouldInjectHandoff = true;
+            }
+            const nextMeta = { ...metaRow.metadata };
+            if (pendingHandoffContext) {
+              delete nextMeta.pendingHandoffContext;
+              delete nextMeta.handoffFallbackOnly;
+            }
+            daemon.sessions.upsert(spawned, {
+              mode: metaRow.mode,
+              scopeId: metaRow.scopeId,
+              metadata: {
+                ...nextMeta,
+                plexusOwnedNativeSession: true,
+              },
+            });
+          }
+        } else if (pendingHandoffContext) {
+          const nextMeta = { ...metaRow.metadata };
+          delete nextMeta.pendingHandoffContext;
+          delete nextMeta.handoffFallbackOnly;
+          daemon.sessions.upsert(session, {
+            mode: metaRow.mode,
+            scopeId: metaRow.scopeId,
+            metadata: nextMeta,
+          });
+        }
+
+        if (shouldInjectHandoff && pendingHandoffContext) {
+          wirePrompt = `${pendingHandoffContext}\n\n---\n${wirePrompt}`;
+        }
+
+        const abortController = new AbortController();
+        const activeEntry: ActiveStandaloneTurn = {
+          abortController,
+          turnIndex,
+          request: reqBody,
+        };
+        activeTurns.set(sessionId, activeEntry);
+        inFlightTurnExecutions += 1;
+        releasePreparing();
+
+        const startedAt = Date.now();
+        // Wrap EVERYTHING after `activeTurns.set()` in `try/finally` so a SQLITE_BUSY on status write,
+        // `session.updated` publish, or `beginTurn()` can NEVER leak `activeTurns` (P1-22), AND
+        // `inFlightTurnExecutions` stays > 0 until `dispatchTurnFn` actually unwinds even after cancel!
+        try {
+          daemon.sessions.updateStatus(sessionId, "running");
+          daemon.bus.publish({
+            scope: metaRow.scopeId,
+            type: "session.updated",
+            senderId: sessionId,
+            payload: { session: { ...session, status: "running", updatedAt: Date.now() } },
+          });
+
+          await daemon.turnRollback.beginTurn({
+            sessionId,
+            cwd: session.cwd,
+            workspaceMode: session.workspaceMode,
+            turnIndex,
+          });
+
+          const dispatchTurnFn =
+            isRetryTurn && adapter.runtime.retryLastTurn
+              ? adapter.runtime.retryLastTurn.bind(adapter.runtime)
+              : adapter.runtime.sendTurn.bind(adapter.runtime);
+          let turnToolCalls = 0;
+          let turnReasoningLen = 0;
+          let turnStreamedToken = false;
+          const onTurnEvent = (
+            evt: Parameters<NonNullable<Parameters<typeof adapter.runtime.sendTurn>[1]>>[0],
+          ) => {
+            if (evt.kind === "token") {
+              turnStreamedToken = true;
+            } else if (evt.kind === "tool_start") {
+              turnToolCalls += 1;
+              const toolName = String(evt.data.toolName ?? "tool");
+              const target = typeof evt.data.target === "string" ? evt.data.target : undefined;
+              if (
+                target &&
+                /write|edit|patch|create|save|append|delete|remove|rm|move/i.test(toolName)
+              ) {
+                daemon.turnRollback.recordBeforeWrite(sessionId, target);
+              }
+            } else if (evt.kind === "reasoning") {
+              const delta =
+                typeof evt.data.delta === "string"
+                  ? evt.data.delta
+                  : typeof evt.data.text === "string"
+                    ? evt.data.text
+                    : "";
+              turnReasoningLen += delta.length;
+            }
+            recordTurnRuntimeEvent({
+              transcripts: daemon.transcripts,
+              sessionId,
+              turnIndex,
+              scopeId: metaRow.scopeId,
+              event: evt,
+            });
+            daemon.bus.publish({
+              scope: metaRow.scopeId,
+              type: `session.${evt.kind}`,
+              senderId: sessionId,
+              payload: { sessionId, ...evt.data },
+            });
+          };
+
+          let outcome = await dispatchTurnFn(
+            {
+              sessionId,
+              prompt: wirePrompt,
+              ...(staged.runtimeImages.length > 0 ? { images: staged.runtimeImages } : {}),
+              ...(staged.runtimeFiles.length > 0 ? { files: staged.runtimeFiles } : {}),
+              ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
+              signal: abortController.signal,
+            },
+            onTurnEvent,
+          );
+
+          // Bounded 1-shot recovery on mid-turn transient transport/ACP failure (`ECONNRESET`, `502`/`503`/`504`, child exit)
+          // once tool calls, reasoning, or streamed tokens have already begun (pre-first-byte failures are handled by
+          // ModelGateway retries and Plexus's idempotent zero-output prompt retry contract).
+          const hadInFlightProgress =
+            turnToolCalls > 0 ||
+            turnReasoningLen > 0 ||
+            turnStreamedToken ||
+            (outcome.toolCallCount ?? 0) > 0 ||
+            Boolean(outcome.lastReasoning?.trim());
+          if (
+            !abortController.signal.aborted &&
+            hadInFlightProgress &&
+            outcome.status === "failed" &&
+            isTransientRecoverableTurnError(outcome.error, outcome.errorClass)
+          ) {
+            const latestRec = daemon.sessions.get(sessionId);
+            if (latestRec?.nativeSessionId && adapter.runtime.resumeSession) {
+              await new Promise<void>((r) => {
+                const t = setTimeout(r, 1_500);
+                t.unref?.();
+              });
+              if (!abortController.signal.aborted) {
+                try {
+                  const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
+                  await adapter.runtime.resumeSession({
+                    sessionId,
+                    nativeSessionId: latestRec.nativeSessionId,
+                    cwd: latestRec.cwd,
+                    modelTarget: latestRec.modelTarget,
+                    ...(!isNativeUnrestricted
+                      ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
+                      : { nativeUnrestricted: true }),
+                    parentSessionId: latestRec.parentSessionId,
+                    role: latestRec.role,
+                  });
+                  outcome = await adapter.runtime.sendTurn(
+                    {
+                      sessionId,
+                      prompt: TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
+                      signal: abortController.signal,
+                    },
+                    onTurnEvent,
+                  );
+                } catch {
+                  // Keep original failure outcome if recovery resume fails.
+                }
+              }
+            }
+          }
+
+          // Bounded 1-shot continuation when a turn stops with empty output or leaked DSML/tool markup.
+          if (!abortController.signal.aborted && outcome.status === "completed") {
+            const check = detectIncompleteOrDegenerateTurnOutput({
+              text: outcome.text,
+              toolCallCount: Math.max(turnToolCalls, outcome.toolCallCount ?? 0),
+              reasoningLength: Math.max(turnReasoningLen, (outcome.lastReasoning ?? "").length),
+            });
+            if (check.incomplete && check.continuationPrompt) {
+              try {
+                const cont = await adapter.runtime.sendTurn(
                   {
                     sessionId,
-                    prompt: TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
+                    prompt: check.continuationPrompt,
                     signal: abortController.signal,
                   },
                   onTurnEvent,
                 );
+                if (cont.status === "completed" && cont.text.trim().length > 0) {
+                  outcome = cont;
+                }
               } catch {
-                // Keep original failure outcome if recovery resume fails.
+                // Preserve original completed turn if continuation errors.
               }
             }
           }
-        }
 
-        // Bounded 1-shot continuation when a turn stops with empty output or leaked DSML/tool markup.
-        if (!abortController.signal.aborted && current.status === "completed") {
-          const check = detectIncompleteOrDegenerateTurnOutput({
-            text: current.text,
-            toolCallCount: Math.max(turnToolCalls, current.toolCallCount ?? 0),
-            reasoningLength: Math.max(turnReasoningLen, (current.lastReasoning ?? "").length),
-          });
-          if (check.incomplete && check.continuationPrompt) {
-            try {
-              const cont = await adapter.runtime.sendTurn(
-                {
-                  sessionId,
-                  prompt: check.continuationPrompt,
-                  signal: abortController.signal,
-                },
-                onTurnEvent,
-              );
-              if (cont.status === "completed" && cont.text.trim().length > 0) {
-                current = cont;
-              }
-            } catch {
-              // Preserve original completed turn if continuation errors.
+          if (activeTurns.get(sessionId) === activeEntry) {
+            activeTurns.delete(sessionId);
+          }
+
+          if (abortController.signal.aborted && abortController.signal.reason === "model_switch") {
+            return {
+              ok: true,
+              entries: daemon.transcripts.list(sessionId),
+            };
+          }
+
+          if (
+            outcome.status === "completed" &&
+            ((outcome.toolCallCount ?? 0) === 0 || /^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(outcome.text))
+          ) {
+            const bannerErr = detectProviderErrorBannerInText(outcome.text);
+            if (bannerErr) {
+              outcome = {
+                ...outcome,
+                status: "failed",
+                error: outcome.text.trim(),
+                errorClass: bannerErr.kind,
+                runtimeError: bannerErr,
+              };
             }
           }
-        }
 
-        return current;
-      });
+          if (outcome.status === "completed") {
+            daemon.turnRollback.commitTurn(sessionId);
+            daemon.sessions.updateStatus(sessionId, "idle");
+            daemon.transcripts.append(
+              {
+                sessionId,
+                turnIndex,
+                timestamp: Date.now(),
+                kind: "turn_status",
+                status: "completed",
+                durationMs: Math.max(0, Date.now() - startedAt),
+              },
+              { scopeId: metaRow.scopeId },
+            );
+          } else if (outcome.status === "cancelled" || abortController.signal.aborted) {
+            daemon.turnRollback.commitTurn(sessionId);
+            daemon.sessions.updateStatus(sessionId, "cancelled");
+            daemon.transcripts.append(
+              {
+                sessionId,
+                turnIndex,
+                timestamp: Date.now(),
+                kind: "turn_status",
+                status: "cancelled",
+                durationMs: Math.max(0, Date.now() - startedAt),
+              },
+              { scopeId: metaRow.scopeId },
+            );
+          } else {
+            daemon.turnRollback.commitTurn(sessionId);
+            daemon.sessions.updateStatus(sessionId, "failed");
+            daemon.transcripts.append(
+              {
+                sessionId,
+                turnIndex,
+                timestamp: Date.now(),
+                kind: "turn_status",
+                status: "failed",
+                ...(outcome.error ? { error: outcome.error } : {}),
+                durationMs: Math.max(0, Date.now() - startedAt),
+              },
+              { scopeId: metaRow.scopeId },
+            );
+          }
 
-      if (activeTurns.get(sessionId) === activeEntry) {
-        activeTurns.delete(sessionId);
-      }
+          const latest = daemon.sessions.get(sessionId);
+          if (latest) {
+            daemon.bus.publish({
+              scope: metaRow.scopeId,
+              type: "session.updated",
+              senderId: sessionId,
+              payload: { session: latest },
+            });
+          }
 
-      if (abortController.signal.aborted && abortController.signal.reason === "model_switch") {
-        return {
-          ok: true,
-          entries: daemon.transcripts.list(sessionId),
-        };
-      }
-
-      if (
-        outcome.status === "completed" &&
-        ((outcome.toolCallCount ?? 0) === 0 || /^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(outcome.text))
-      ) {
-        const bannerErr = detectProviderErrorBannerInText(outcome.text);
-        if (bannerErr) {
-          outcome = {
-            ...outcome,
-            status: "failed",
-            error: outcome.text.trim(),
-            errorClass: bannerErr.kind,
-            runtimeError: bannerErr,
+          return {
+            ok: true,
+            outcome,
+            entries: daemon.transcripts.list(sessionId),
           };
+        } catch (err) {
+          if (activeTurns.get(sessionId) === activeEntry) {
+            activeTurns.delete(sessionId);
+          }
+          if (abortController.signal.aborted && abortController.signal.reason === "model_switch") {
+            return {
+              ok: true,
+              entries: daemon.transcripts.list(sessionId),
+            };
+          }
+          const errMsg = err instanceof Error ? err.message : String(err);
+          try {
+            daemon.sessions.updateStatus(sessionId, "failed");
+            daemon.transcripts.append(
+              {
+                sessionId,
+                turnIndex,
+                timestamp: Date.now(),
+                kind: "turn_status",
+                status: "failed",
+                error: errMsg,
+                durationMs: Math.max(0, Date.now() - startedAt),
+              },
+              { scopeId: metaRow.scopeId },
+            );
+            const failedLatest = daemon.sessions.get(sessionId);
+            if (failedLatest) {
+              daemon.bus.publish({
+                scope: metaRow.scopeId,
+                type: "session.updated",
+                senderId: sessionId,
+                payload: { session: failedLatest },
+              });
+            }
+          } catch {
+            // Preserve original error and guaranteed finally cleanup even under SQLITE_BUSY (P1-22).
+          }
+          throw err;
+        } finally {
+          inFlightTurnExecutions = Math.max(0, inFlightTurnExecutions - 1);
+          if (activeTurns.get(sessionId) === activeEntry) {
+            activeTurns.delete(sessionId);
+          }
         }
-      }
-
-      if (outcome.status === "completed") {
-        daemon.turnRollback.commitTurn(sessionId);
-        daemon.sessions.updateStatus(sessionId, "idle");
-        daemon.transcripts.append(
-          {
-            sessionId,
-            turnIndex,
-            timestamp: Date.now(),
-            kind: "turn_status",
-            status: "completed",
-            durationMs: Math.max(0, Date.now() - startedAt),
-          },
-          { scopeId: metaRow.scopeId },
-        );
-      } else if (outcome.status === "cancelled" || abortController.signal.aborted) {
-        daemon.turnRollback.commitTurn(sessionId);
-        daemon.sessions.updateStatus(sessionId, "cancelled");
-        daemon.transcripts.append(
-          {
-            sessionId,
-            turnIndex,
-            timestamp: Date.now(),
-            kind: "turn_status",
-            status: "cancelled",
-            durationMs: Math.max(0, Date.now() - startedAt),
-          },
-          { scopeId: metaRow.scopeId },
-        );
-      } else {
-        daemon.turnRollback.commitTurn(sessionId);
-        daemon.sessions.updateStatus(sessionId, "failed");
-        daemon.transcripts.append(
-          {
-            sessionId,
-            turnIndex,
-            timestamp: Date.now(),
-            kind: "turn_status",
-            status: "failed",
-            ...(outcome.error ? { error: outcome.error } : {}),
-            durationMs: Math.max(0, Date.now() - startedAt),
-          },
-          { scopeId: metaRow.scopeId },
-        );
-      }
-
-      const latest = daemon.sessions.get(sessionId);
-      if (latest) {
-        daemon.bus.publish({
-          scope: metaRow.scopeId,
-          type: "session.updated",
-          senderId: sessionId,
-          payload: { session: latest },
         });
-      }
-
-      return {
-        ok: true,
-        outcome,
-        entries: daemon.transcripts.list(sessionId),
-      };
-    } catch (err) {
-      if (activeTurns.get(sessionId) === activeEntry) {
-        activeTurns.delete(sessionId);
-      }
-      if (abortController.signal.aborted && abortController.signal.reason === "model_switch") {
-        return {
-          ok: true,
-          entries: daemon.transcripts.list(sessionId),
-        };
-      }
-      const errMsg = err instanceof Error ? err.message : String(err);
-      daemon.sessions.updateStatus(sessionId, "failed");
-      daemon.transcripts.append(
-        {
-          sessionId,
-          turnIndex,
-          timestamp: Date.now(),
-          kind: "turn_status",
-          status: "failed",
-          error: errMsg,
-          durationMs: Math.max(0, Date.now() - startedAt),
-        },
-        { scopeId: metaRow.scopeId },
-      );
-      const failedLatest = daemon.sessions.get(sessionId);
-      if (failedLatest) {
-        daemon.bus.publish({
-          scope: metaRow.scopeId,
-          type: "session.updated",
-          senderId: sessionId,
-          payload: { session: failedLatest },
-        });
-      }
-      throw err;
+      });
+    } finally {
+      releasePreparing();
     }
   };
 
@@ -676,44 +795,52 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     }
 
     if (ctx.pathname === "/api/sessions" && ctx.method === "POST") {
-      const body = await ctx.readJsonBody<{
-        session?: SessionRecord;
-        mode?: string;
-        scopeId?: string;
-        title?: string;
-        role?: string;
-        harnessId?: string;
-        model?: string;
-        cwd?: string;
-        systemPrompt?: string;
-      }>();
-      if (body.session) {
-        daemon.sessions.upsert(body.session, { mode: body.mode, scopeId: body.scopeId });
-        daemon.bus.publish({
-          scope: body.scopeId ?? body.session.sessionId,
-          type: "session.updated",
-          senderId: body.session.sessionId,
-          payload: { session: body.session },
-        });
-        ctx.sendJson(200, { session: body.session });
-        return true;
-      }
-      // Fall through cleanly to standalone session creation when `{ session }` is omitted.
+      preparingTurnCount += 1;
       try {
-        const created = await createStandaloneSession(body);
-        ctx.sendJson(201, { ok: true, session: created });
-      } catch (err) {
-        ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        const body = await ctx.readJsonBody<{
+          session?: SessionRecord;
+          mode?: string;
+          scopeId?: string;
+          title?: string;
+          role?: string;
+          harnessId?: string;
+          model?: string;
+          cwd?: string;
+          systemPrompt?: string;
+        }>();
+        if (body.session) {
+          daemon.sessions.upsert(body.session, { mode: body.mode, scopeId: body.scopeId });
+          daemon.bus.publish({
+            scope: body.scopeId ?? body.session.sessionId,
+            type: "session.updated",
+            senderId: body.session.sessionId,
+            payload: { session: body.session },
+          });
+          ctx.sendJson(200, { session: body.session });
+          return true;
+        }
+        // Fall through cleanly to standalone session creation when `{ session }` is omitted.
+        try {
+          const created = await createStandaloneSession(body);
+          ctx.sendJson(201, { ok: true, session: created });
+        } catch (err) {
+          ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+        return true;
+      } finally {
+        preparingTurnCount = Math.max(0, preparingTurnCount - 1);
       }
-      return true;
     }
 
     if (ctx.pathname === "/api/sessions/create" && ctx.method === "POST") {
+      preparingTurnCount += 1;
       try {
         const created = await createStandaloneSession(await ctx.readJsonBody());
         ctx.sendJson(201, { ok: true, session: created });
       } catch (err) {
         ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        preparingTurnCount = Math.max(0, preparingTurnCount - 1);
       }
       return true;
     }
@@ -796,7 +923,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           parsed.upToSeq === undefined &&
           Boolean(sourceRow.session.nativeSessionId);
         if (canTryNativeFork) {
-          const adapter = daemon.getAdapter(nextHarnessId);
+          const adapter = daemon.getAdapterForSession(sourceSessionId, nextHarnessId);
           if (adapter?.runtime.forkSession) {
             try {
               nativeForkedRecord = await adapter.runtime.forkSession({
@@ -989,9 +1116,21 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const turnMatch = /^\/api\/sessions\/([^/]+)\/turn$/.exec(ctx.pathname);
     if (turnMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(turnMatch[1]!);
+      // Count in-flight HTTP turn requests synchronously BEFORE reading body so `/api/shutdown?ifIdle=1`
+      // never observes idle=0 while a turn request body is still streaming (P1-22).
+      preparingTurnCount += 1;
+      let routePreparingHeld = true;
+      const releaseRoutePreparing = () => {
+        if (routePreparingHeld) {
+          routePreparingHeld = false;
+          preparingTurnCount = Math.max(0, preparingTurnCount - 1);
+        }
+      };
       try {
         const parsed = SessionTurnRequestSchema.parse(await ctx.readJsonBody());
-        const res = await runTurnOnSession(sessionId, parsed);
+        const res = await runTurnOnSession(sessionId, parsed, {
+          onPreparingAcquired: releaseRoutePreparing,
+        });
         ctx.sendJson(200, res);
       } catch (err) {
         const errObj = err as {
@@ -1008,6 +1147,8 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           ...(typeof errObj?.runStatus === "string" ? { runStatus: errObj.runStatus } : {}),
           error: err instanceof Error ? err.message : String(err),
         });
+      } finally {
+        releaseRoutePreparing();
       }
       return true;
     }
@@ -1015,30 +1156,37 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const cancelMatch = /^\/api\/sessions\/([^/]+)\/cancel$/.exec(ctx.pathname);
     if (cancelMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(cancelMatch[1]!);
-      const metaRow = daemon.sessions.getWithMetadata(sessionId);
-      if (!metaRow) {
-        ctx.sendJson(404, { error: `Session "${sessionId}" not found` });
+      cancellingTurnCount += 1;
+      try {
+        const metaRow = daemon.sessions.getWithMetadata(sessionId);
+        if (!metaRow) {
+          ctx.sendJson(404, { error: `Session "${sessionId}" not found` });
+          return true;
+        }
+        const inflight = activeTurns.get(sessionId);
+        if (inflight) {
+          inflight.abortController.abort("cancelled");
+          activeTurns.delete(sessionId);
+        }
+        await daemon.withSessionAdapter(sessionId, metaRow.session.harnessId, async (adapter) => {
+          if (adapter) {
+            await adapter.runtime.cancelSession(sessionId).catch(() => {});
+          }
+        });
+        daemon.sessions.updateStatus(sessionId, "cancelled");
+        const updated =
+          daemon.sessions.get(sessionId) ?? { ...metaRow.session, status: "cancelled" as const };
+        daemon.bus.publish({
+          scope: metaRow.scopeId,
+          type: "session.updated",
+          senderId: sessionId,
+          payload: { session: updated },
+        });
+        ctx.sendJson(200, { ok: true, session: updated });
         return true;
+      } finally {
+        cancellingTurnCount = Math.max(0, cancellingTurnCount - 1);
       }
-      const inflight = activeTurns.get(sessionId);
-      if (inflight) {
-        inflight.abortController.abort("cancelled");
-        activeTurns.delete(sessionId);
-      }
-      const adapter = daemon.getAdapter(metaRow.session.harnessId);
-      if (adapter) {
-        await adapter.runtime.cancelSession(sessionId).catch(() => {});
-      }
-      daemon.sessions.updateStatus(sessionId, "cancelled");
-      const updated = daemon.sessions.get(sessionId) ?? { ...metaRow.session, status: "cancelled" as const };
-      daemon.bus.publish({
-        scope: metaRow.scopeId,
-        type: "session.updated",
-        senderId: sessionId,
-        payload: { session: updated },
-      });
-      ctx.sendJson(200, { ok: true, session: updated });
-      return true;
     }
 
     const switchMatch = /^\/api\/sessions\/([^/]+)\/switch-model$/.exec(ctx.pathname);
@@ -1109,17 +1257,22 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const sessionWakeMatch = /^\/api\/sessions\/([^/]+)\/wake$/.exec(ctx.pathname);
     if (sessionWakeMatch && ctx.method === "POST") {
       const id = decodeURIComponent(sessionWakeMatch[1]!);
-      const body = await ctx.readJsonBody<{ prompt?: string }>();
-      const promptText = String(body.prompt ?? "").trim();
-      if (!promptText) {
-        ctx.sendJson(400, { error: "Wake prompt is required" });
+      preparingTurnCount += 1;
+      try {
+        const body = await ctx.readJsonBody<{ prompt?: string }>();
+        const promptText = String(body.prompt ?? "").trim();
+        if (!promptText) {
+          ctx.sendJson(400, { error: "Wake prompt is required" });
+          return true;
+        }
+        const ok = await daemon.lanes.enqueue(`session:${id}`, () =>
+          daemon.wakeSession(id, promptText),
+        );
+        ctx.sendJson(ok ? 200 : 404, { ok, sessionId: id });
         return true;
+      } finally {
+        preparingTurnCount = Math.max(0, preparingTurnCount - 1);
       }
-      const ok = await daemon.lanes.enqueue(`session:${id}`, () =>
-        daemon.wakeSession(id, promptText),
-      );
-      ctx.sendJson(ok ? 200 : 404, { ok, sessionId: id });
-      return true;
     }
 
     const handoffMatch = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(ctx.pathname);
@@ -1299,10 +1452,14 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         activeTurns.delete(sessionId);
       }
 
-      const adapter = daemon.getAdapter(metaRow.session.harnessId);
+      const adapter = daemon.getAdapterForSession(sessionId, metaRow.session.harnessId);
       if (adapter) {
         await adapter.runtime.cancelSession(sessionId).catch(() => {});
+        if (adapter.runtime.terminateSession) {
+          await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
+        }
       }
+      daemon.unpinSessionAdapter(sessionId);
 
       daemon.interactions.cancelBySession(sessionId);
       daemon.gateway.revokeSessionById(sessionId);

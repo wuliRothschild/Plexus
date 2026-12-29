@@ -114,6 +114,12 @@ export {
   type WorkflowRunSettingsPopoverProps,
 } from "./components/workflow/WorkflowRunSettingsPopover.js";
 export {
+  WorkflowOwnerRebindModal,
+  formatOwnerHostDisplay,
+  shortSessionId,
+  type WorkflowOwnerRebindModalProps,
+} from "./components/workflow/WorkflowOwnerRebindModal.js";
+export {
   WorkflowPauseButton,
   type WorkflowPauseButtonProps,
   type WorkflowPauseButtonVariant,

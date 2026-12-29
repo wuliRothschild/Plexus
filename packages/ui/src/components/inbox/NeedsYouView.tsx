@@ -18,9 +18,12 @@ import {
   formatUserInputAnswersSummary,
   isInteractionActionableForHuman,
   isTerminalInteractionStatus,
+  type HostBridgeSummary,
+  type HostSessionDescriptor,
   type InteractionDecision,
   type InteractionOption,
   type InteractionRequest,
+  type RebindWorkflowOwnerRequest,
   type RuntimeModelCatalogEntry,
 } from "@plexus/protocol";
 import { getMessages, type Locale, type PlexusMessages } from "../../i18n/messages.js";
@@ -51,6 +54,14 @@ export interface NeedsYouViewProps {
     opts: { subagentModel?: string; maxConcurrency: number },
   ) => void;
   onRejectWorkflow?: (approval: PendingConfirmWorkflow, reason?: string) => void;
+  onLoadHostSessions?: (opts?: {
+    host?: string;
+    cwd?: string;
+  }) => Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  onRebindApprovalOwner?: (
+    approvalId: string,
+    req: RebindWorkflowOwnerRequest,
+  ) => Promise<void> | void;
 }
 
 type CombinedPendingEntry =
@@ -242,6 +253,8 @@ export function NeedsYouView({
   onOpenSession,
   onApproveWorkflow,
   onRejectWorkflow,
+  onLoadHostSessions,
+  onRebindApprovalOwner,
 }: NeedsYouViewProps) {
   const allMsg = getMessages(locale);
   const msg = allMsg.inbox;
@@ -643,6 +656,9 @@ export function NeedsYouView({
                 scriptHash={activeEntry.approval.scriptHash}
                 scriptText={activeEntry.approval.scriptText}
                 cwd={activeEntry.approval.cwd}
+                ownerHost={activeEntry.approval.ownerHost}
+                ownerLabel={activeEntry.approval.ownerLabel}
+                parentSessionId={activeEntry.approval.parentSessionId}
                 graph={activeEntry.approval.graph}
                 phaseNames={activeEntry.approval.phaseNames}
                 modelBindings={activeEntry.approval.modelBindings}
@@ -652,6 +668,12 @@ export function NeedsYouView({
                 availableModels={availableModels}
                 catalogLoading={catalogLoading}
                 onRefreshCatalog={onRefreshCatalog}
+                onLoadHostSessions={onLoadHostSessions}
+                onRebindOwner={
+                  activeEntry.approval.approvalId && onRebindApprovalOwner
+                    ? (req) => onRebindApprovalOwner(activeEntry.approval.approvalId!, req)
+                    : undefined
+                }
                 variant="inline"
                 onConfirm={(opts) => onApproveWorkflow?.(activeEntry.approval, opts)}
                 onCancel={(reason) => onRejectWorkflow?.(activeEntry.approval, reason)}

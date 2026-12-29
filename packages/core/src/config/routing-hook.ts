@@ -56,10 +56,9 @@ const HOST_NATIVE_SIGNALS: Record<string, readonly RegExp[]> = {
   antigravity: [
     /\b(antigravity|agy)\b/i,
     /\bgemini[\s_-]*[0-9]/i,
-    /\b(hydrogen|neon)\b/i,
     /原生\s*(antigravity|agy|子代理)/i,
   ],
-  codex: [/\bcodex\b/i, /\bgpt-\d/i, /\bo[34]-/i, /\bastra[\s_-]*[0-9]/i],
+  codex: [/\bcodex\b/i, /\bgpt-\d/i, /\bo[34]-/i],
   claude: [/\bclaude\b/i, /\b(sonnet|opus|haiku)\b/i],
   dsh: [/\bdsh\b/i, /\bdeepseek\b/i],
   zcode: [/\bzcode\b/i],

@@ -278,6 +278,15 @@ export class HostPullBridge {
   ): WorkerPullJobRecord {
     const now = Date.now();
     const text = payload.text ?? "";
+    if (
+      payload.status !== undefined &&
+      payload.status !== "completed" &&
+      payload.status !== "failed"
+    ) {
+      throw new Error(
+        `Invalid worker job terminal status "${String(payload.status)}"; expected "completed" or "failed"`,
+      );
+    }
     const finalStatus: "completed" | "failed" =
       payload.status === "failed" || payload.error ? "failed" : "completed";
 
@@ -525,6 +534,16 @@ export class HostPullHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.dispose();
+  }
+
+  staticDescriptor() {
+    return {
+      harnessId: this.profile.id,
+      displayName: this.profile.displayName,
+      enabled: this.profile.enabled,
+      ownedModelPrefixes: [this.profile.id],
+      ownsModel: (target: ModelTarget) => this.runtime.ownsModel(target),
+    };
   }
 
   async capabilities(): Promise<AdapterCapabilities> {

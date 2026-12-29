@@ -1,7 +1,16 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { RuntimeModelCatalogEntry, WorkflowArtifactDetail } from "@plexus/protocol";
+import type {
+  HostBridgeSummary,
+  HostSessionDescriptor,
+  RebindWorkflowOwnerRequest,
+  RuntimeModelCatalogEntry,
+  WakeupStatusSummary,
+  WorkflowArtifactDetail,
+  WorkflowOwnerView,
+} from "@plexus/protocol";
 import {
   Activity,
+  AlertTriangle,
   Bell,
   BookmarkPlus,
   ChevronRight,
@@ -10,6 +19,7 @@ import {
   GitBranch,
   Inbox,
   IterationCw,
+  Link2,
   PenLine,
   Play,
   RotateCcw,
@@ -41,6 +51,11 @@ import { WorkflowCompletionCard } from "./WorkflowCompletionCard.js";
 import { WorkflowArtifactsDock } from "./WorkflowArtifactsDock.js";
 import { WorkflowArtifactViewer } from "./WorkflowArtifactViewer.js";
 import { WorkflowPauseButton } from "./WorkflowPauseButton.js";
+import {
+  WorkflowOwnerRebindModal,
+  formatOwnerHostDisplay,
+  shortSessionId,
+} from "./WorkflowOwnerRebindModal.js";
 import { WorkflowRunSettingsPopover } from "./WorkflowRunSettingsPopover.js";
 import { WorkflowScriptTranscriptTab } from "./WorkflowScriptTranscriptTab.js";
 import { WorkflowWorkspaceSidePane } from "./WorkflowWorkspaceSidePane.js";
@@ -69,9 +84,17 @@ export interface WorkflowRunSidePaneProps {
   run: WorkflowRunState;
   graph: CreateWorkflowCausalityGraph;
   scriptText?: string;
+  cwd?: string;
   durationMs?: number;
   title?: string;
   maxConcurrency?: number;
+  owner?: WorkflowOwnerView;
+  lastWakeupStatus?: WakeupStatusSummary;
+  onLoadHostSessions?: (opts?: {
+    host?: string;
+    cwd?: string;
+  }) => Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  onRebindOwner?: (runId: string, req: RebindWorkflowOwnerRequest) => Promise<void> | void;
   runtimeCatalog?: RuntimeModelCatalogEntry[];
   availableModels?: string[];
   catalogLoading?: boolean;
@@ -273,9 +296,14 @@ export function WorkflowRunSidePane({
   run,
   graph,
   scriptText,
+  cwd,
   durationMs,
   title,
   maxConcurrency = 4,
+  owner,
+  lastWakeupStatus,
+  onLoadHostSessions,
+  onRebindOwner,
   runtimeCatalog,
   availableModels = [],
   catalogLoading = false,
@@ -331,6 +359,7 @@ export function WorkflowRunSidePane({
   const lastWorkspaceLandingAtRef = useRef<number | undefined>(undefined);
   const lastPhaseLandingAtRef = useRef<number | undefined>(undefined);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [ownerModalOpen, setOwnerModalOpen] = useState(false);
   const [expandOverrides, setExpandOverrides] = useState<Record<string, boolean>>({});
   const [moreOpenMap, setMoreOpenMap] = useState<Record<string, boolean>>({});
   const [holeDrafts, setHoleDrafts] = useState<Record<string, string>>({});
@@ -704,7 +733,94 @@ export function WorkflowRunSidePane({
           <Activity size={12} style={{ color: "var(--plexus-muted)", flexShrink: 0 }} />
           <span>{telemetryItems.join(" · ")}</span>
         </div>
+        {owner || onRebindOwner ? (() => {
+          const isTerminalOwner = run.status === "completed";
+          const wakeState = lastWakeupStatus?.state;
+          const wakeLabel =
+            wakeState === "delivered"
+              ? msg.ownerWakeupDelivered
+              : wakeState === "retrying"
+                ? msg.ownerWakeupRetrying
+                : wakeState === "offline"
+                  ? msg.ownerWakeupPending
+                  : wakeState === "target_missing"
+                    ? msg.ownerWakeupTargetMissing
+                    : wakeState === "dead_letter"
+                      ? msg.ownerWakeupDeadLetter
+                      : undefined;
+          const ownerDisplay =
+            owner && owner.sessionId
+              ? `${formatOwnerHostDisplay(owner.host)} · ${owner.label?.trim() || shortSessionId(owner.sessionId)}`
+              : msg.ownerUnboundLabel;
+          const dotState =
+            wakeState ??
+            (owner?.sessionId
+              ? owner.bridgeStatus === "offline"
+                ? "offline"
+                : "idle"
+              : "owner_unresolved");
+          return (
+            <div className="wf-owner-bar" data-testid="workflow-owner-bar">
+              <span
+                className="wf-owner-pill"
+                title={
+                  owner?.sessionId
+                    ? `${owner.host}:${owner.sessionId}${wakeLabel ? ` (${wakeLabel})` : ""}`
+                    : msg.ownerUnboundLabel
+                }
+                data-testid="workflow-owner-pill"
+              >
+                <span
+                  className="wf-wakeup-dot"
+                  data-state={dotState}
+                  data-testid="workflow-wakeup-dot"
+                  aria-hidden="true"
+                />
+                <span className="plexus-row-title-ellipsis">
+                  {msg.ownerLeadLabel}: {ownerDisplay}
+                </span>
+              </span>
+              {onRebindOwner ? (
+                <button
+                  type="button"
+                  className="plexus-btn-xs"
+                  disabled={isTerminalOwner}
+                  title={isTerminalOwner ? msg.ownerTerminalReadonlyHint : msg.ownerSwitchBtn}
+                  onClick={() => setOwnerModalOpen(true)}
+                  data-testid="workflow-switch-owner-btn"
+                >
+                  <Link2 size={11} />
+                  <span>{msg.ownerSwitchBtn}</span>
+                </button>
+              ) : null}
+            </div>
+          );
+        })() : null}
       </header>
+
+      {lastWakeupStatus &&
+      (lastWakeupStatus.state === "target_missing" ||
+        lastWakeupStatus.state === "dead_letter") ? (
+        <div className="wf-owner-alert wf-arrive" data-testid="workflow-wakeup-alert">
+          <div className="plexus-row-gap" style={{ gap: 6, minWidth: 0 }}>
+            <AlertTriangle size={13} style={{ color: "var(--wf-danger)", flexShrink: 0 }} />
+            <span className="plexus-row-title-ellipsis">
+              {lastWakeupStatus.lastError || msg.ownerWakeupFailedHint}
+            </span>
+          </div>
+          {onRebindOwner && run.status !== "completed" ? (
+            <button
+              type="button"
+              className="plexus-btn-xs"
+              style={{ flexShrink: 0 }}
+              onClick={() => setOwnerModalOpen(true)}
+              data-testid="workflow-wakeup-rebind-btn"
+            >
+              {msg.ownerSwitchBtn}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       {amendOpen && onAmend ? (
         <div className="plexus-inline-box wf-unfold">
@@ -1310,6 +1426,17 @@ export function WorkflowRunSidePane({
       )}
 
       <WorkflowArtifactsDock run={run} onOpenArtifact={openArtifactTab} />
+      {onRebindOwner ? (
+        <WorkflowOwnerRebindModal
+          open={ownerModalOpen}
+          currentOwner={owner}
+          lastWakeupStatus={lastWakeupStatus}
+          workflowCwd={cwd}
+          onLoadHostSessions={onLoadHostSessions}
+          onConfirm={(req) => onRebindOwner(run.runId, req)}
+          onClose={() => setOwnerModalOpen(false)}
+        />
+      ) : null}
     </aside>
   );
 }

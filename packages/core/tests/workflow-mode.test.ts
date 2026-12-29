@@ -355,11 +355,11 @@ describe("WorkflowRunService & Dynamic Workflow orchestration", () => {
       code: "args_changed",
     });
 
-    slowAdapter.available = false;
+    daemon.unregisterAdapter("slow-harness");
     expect(await service.resume("stopped-run")).toMatchObject({
       code: "model_unavailable",
     });
-    slowAdapter.available = true;
+    daemon.registerAdapter(slowAdapter, "slow-harness");
 
     daemon.journal.updateRunStatus("stopped-run", "stopped", {
       stopReason: "superseded",

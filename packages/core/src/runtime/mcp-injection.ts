@@ -31,6 +31,7 @@ export interface BuildStdioMcpServerOptions {
   sessionToken: string;
   sessionId: string;
   scope?: string;
+  parentSessionId?: string;
   mcpEntry: string;
   nodeExecPath?: string;
 }
@@ -42,6 +43,7 @@ export function buildPlexusStdioMcpServer(opts: BuildStdioMcpServerOptions): Mcp
     { name: "PLEXUS_TOKEN", value: opts.sessionToken },
     { name: "PLEXUS_SESSION_ID", value: opts.sessionId },
     ...(opts.scope ? [{ name: "PLEXUS_SCOPE", value: opts.scope }] : []),
+    ...(opts.parentSessionId ? [{ name: "PLEXUS_PARENT_SESSION_ID", value: opts.parentSessionId }] : []),
   ];
 
   return {

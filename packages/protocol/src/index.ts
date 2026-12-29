@@ -9,5 +9,6 @@ export * from "./adapter.js";
 export * from "./bridge.js";
 export * from "./kernel.js";
 export * from "./interaction.js";
+export * from "./host-bridge.js";
 export * from "./handoff.js";
 export * from "./session-transcript.js";

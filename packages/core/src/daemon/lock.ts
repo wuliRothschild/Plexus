@@ -1,15 +1,15 @@
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { PlexusPaths } from "../config/paths.js";
 import { PLEXUS_CORE_VERSION } from "../version.js";
 
@@ -83,48 +83,164 @@ export function readDaemonLock(lockPath: string): DaemonLockInfo | undefined {
   }
 }
 
+function writeDaemonLockJsonAtomic(lockPath: string, payload: DaemonLockInfo): void {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const tmpPath = `${lockPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+  renameSync(tmpPath, lockPath);
+}
+
+export interface ExclusiveDaemonLockHandle {
+  readonly lockDbPath: string;
+  readonly lockJsonPath: string;
+  updateMetadata(info: Omit<DaemonLockInfo, "pid" | "startedAt">): void;
+  release(): void;
+}
+
 /**
- * Atomically claims `daemon.lock.json`, cleaning stale locks only when the owning PID is dead.
+ * Acquires an OS-kernel exclusive lock via SQLite `PRAGMA locking_mode = EXCLUSIVE` on
+ * `<plexusHome>/daemon.lock.db` BEFORE opening business `plexus.db`, preventing split-brain
+ * startup and recovering in 0ms if a prior process was SIGKILLed.
+ *
+ * Also checks legacy `daemon.lock.json` to avoid colliding with an already running older daemon.
+ */
+export function acquireExclusiveDaemonLock(
+  lockDbPath: string,
+  lockJsonPath: string,
+  initialInfo?: Omit<DaemonLockInfo, "pid" | "startedAt">,
+): ExclusiveDaemonLockHandle {
+  mkdirSync(dirname(lockDbPath), { recursive: true });
+
+  // Guard against a live older daemon holding only legacy `daemon.lock.json`.
+  const existingLegacy = readDaemonLock(lockJsonPath);
+  if (
+    existingLegacy &&
+    existingLegacy.pid !== process.pid &&
+    isProcessAlive(existingLegacy.pid)
+  ) {
+    throw new DaemonAlreadyRunningError(existingLegacy);
+  }
+
+  let lockDb: DatabaseSync | undefined;
+  const startedAt = Date.now();
+  try {
+    lockDb = new DatabaseSync(lockDbPath);
+    lockDb.exec(`
+      PRAGMA busy_timeout = 0;
+      PRAGMA journal_mode = DELETE;
+      PRAGMA synchronous = FULL;
+      PRAGMA locking_mode = EXCLUSIVE;
+    `);
+    lockDb.exec(`
+      BEGIN EXCLUSIVE;
+      CREATE TABLE IF NOT EXISTS daemon_lock_owner (
+        slot INTEGER PRIMARY KEY CHECK(slot = 1),
+        pid INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        version TEXT NOT NULL,
+        build_hash TEXT,
+        started_at INTEGER NOT NULL
+      );
+      INSERT OR REPLACE INTO daemon_lock_owner (slot, pid, host, port, version, build_hash, started_at)
+      VALUES (1, ${process.pid}, '${(initialInfo?.host ?? "127.0.0.1").replace(/'/g, "''")}', ${Math.trunc(initialInfo?.port ?? 0)}, '${(initialInfo?.version ?? PLEXUS_CORE_VERSION).replace(/'/g, "''")}', ${initialInfo?.buildHash ? `'${initialInfo.buildHash.replace(/'/g, "''")}'` : "NULL"}, ${startedAt});
+      COMMIT;
+    `);
+  } catch (err) {
+    try {
+      lockDb?.close();
+    } catch {
+      // Ignore close error on failed lock acquisition.
+    }
+    const existing = readDaemonLock(lockJsonPath);
+    if (existing) {
+      throw new DaemonAlreadyRunningError(existing);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/locked|busy/i.test(msg)) {
+      throw new DaemonAlreadyRunningError({
+        pid: 0,
+        host: initialInfo?.host ?? "127.0.0.1",
+        port: initialInfo?.port ?? 0,
+        version: PLEXUS_CORE_VERSION,
+        startedAt: 0,
+      });
+    }
+    throw err;
+  }
+
+  let released = false;
+  const writeMeta = (info: Omit<DaemonLockInfo, "pid" | "startedAt">) => {
+    if (released || !lockDb) return;
+    const payload: DaemonLockInfo = {
+      pid: process.pid,
+      host: info.host,
+      port: info.port,
+      version: info.version,
+      ...(info.buildHash ? { buildHash: info.buildHash } : {}),
+      startedAt,
+    };
+    try {
+      lockDb
+        .prepare(
+          `INSERT OR REPLACE INTO daemon_lock_owner (slot, pid, host, port, version, build_hash, started_at)
+           VALUES (1, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          payload.pid,
+          payload.host,
+          payload.port,
+          payload.version,
+          payload.buildHash ?? null,
+          payload.startedAt,
+        );
+    } catch {
+      // Best-effort metadata update inside lock DB.
+    }
+    writeDaemonLockJsonAtomic(lockJsonPath, payload);
+  };
+
+  if (initialInfo && initialInfo.port > 0) {
+    writeMeta(initialInfo);
+  }
+
+  return {
+    lockDbPath,
+    lockJsonPath,
+    updateMetadata: writeMeta,
+    release: () => {
+      if (released) return;
+      released = true;
+      try {
+        const current = readDaemonLock(lockJsonPath);
+        if (current && current.pid === process.pid) {
+          rmSync(lockJsonPath, { force: true });
+        }
+      } catch {
+        // Ignore cleanup errors.
+      }
+      try {
+        lockDb?.close();
+      } catch {
+        // Ignore lock DB close errors.
+      }
+      lockDb = undefined;
+    },
+  };
+}
+
+/**
+ * Backward-compatible lock helper wrapping the OS-kernel exclusive lock on `<dir>/daemon.lock.db`
+ * alongside legacy `daemon.lock.json` metadata.
  */
 export function acquireDaemonLock(
   lockPath: string,
   info: Omit<DaemonLockInfo, "pid" | "startedAt">,
 ): () => void {
-  mkdirSync(dirname(lockPath), { recursive: true });
-  const payload: DaemonLockInfo = {
-    pid: process.pid,
-    host: info.host,
-    port: info.port,
-    version: info.version,
-    ...(info.buildHash ? { buildHash: info.buildHash } : {}),
-    startedAt: Date.now(),
-  };
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeFileSync(fd, JSON.stringify(payload, null, 2), "utf8");
-      } finally {
-        closeSync(fd);
-      }
-      return () => {
-        const current = readDaemonLock(lockPath);
-        if (current && current.pid === process.pid) {
-          rmSync(lockPath, { force: true });
-        }
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const existing = readDaemonLock(lockPath);
-      if (existing && isProcessAlive(existing.pid)) {
-        throw new DaemonAlreadyRunningError(existing);
-      }
-      rmSync(lockPath, { force: true });
-    }
-  }
-
-  throw new Error(`Failed to acquire daemon lock at ${lockPath}`);
+  const lockDbPath = join(dirname(lockPath), "daemon.lock.db");
+  const handle = acquireExclusiveDaemonLock(lockDbPath, lockPath, info);
+  handle.updateMetadata(info);
+  return () => handle.release();
 }
 
 export function readDaemonConnection(paths: PlexusPaths): {

@@ -554,10 +554,11 @@ export class GroupService {
     // Clean up mirror session rows strictly owned by this group (never touch user native sessions).
     const mirrorSessions = this.daemon.sessions.list({ scopeId: `group:${groupId}` });
     for (const mirror of mirrorSessions) {
-      const adapter = this.daemon.getAdapter(mirror.harnessId);
+      const adapter = this.daemon.getAdapterForSession(mirror.sessionId, mirror.harnessId);
       if (adapter?.runtime.terminateSession) {
         await Promise.resolve(adapter.runtime.terminateSession(mirror.sessionId)).catch(() => {});
       }
+      this.daemon.unpinSessionAdapter(mirror.sessionId);
       this.daemon.transcripts.deleteBySession(mirror.sessionId);
       this.daemon.sessions.delete(mirror.sessionId);
       this.daemon.bus.publish({
@@ -866,13 +867,14 @@ export class GroupService {
     if (active) {
       active.abortController.abort("member_removed");
       this.activeTurns.delete(turnKey);
-      const adapter = this.daemon.getAdapter(member.harnessId);
+      const adapter = this.daemon.getAdapterForSession(mirrorId, member.harnessId);
       if (adapter) {
         await Promise.race([
           adapter.runtime.cancelSession(mirrorId).catch(() => {}),
           new Promise<void>((resolveTimeout) => setTimeout(resolveTimeout, 1_500)),
         ]);
       }
+      this.daemon.unpinSessionAdapter(mirrorId);
     }
 
     for (const waiter of [...this.waiters]) {
@@ -1034,7 +1036,7 @@ export class GroupService {
       this.activeTurns.delete(key);
       const member = group.members.find((m) => m.alias === turn.alias);
       if (member) {
-        const adapter = this.daemon.getAdapter(member.harnessId);
+        const adapter = this.daemon.getAdapterForSession(turn.sessionId, member.harnessId);
         if (adapter) {
           await adapter.runtime.cancelSession(turn.sessionId).catch(() => {});
         }
@@ -1600,15 +1602,20 @@ export class GroupService {
   ): Promise<void> {
     if (this.disposed || !this.daemon.db.isOpen) return;
 
-    // Tier 2: Antigravity native live conversation push via L2 Sidecar SSE (`agentapi send-message`).
-    // Require a live Sidecar SSE listener so stale `sidecarUrl` context falls cleanly to Tier 3 (`agy acp`).
-    if (member.harnessId === "antigravity" && this.daemon.hasActiveAntigravitySidecarSse()) {
+    // Tier 2: Antigravity native live conversation push via registered Host Bridge / Sidecar callback.
+    if (
+      member.harnessId === "antigravity" &&
+      (this.daemon.bridges.hasOnlineBridge("antigravity") ||
+        this.daemon.hasActiveAntigravitySidecarSse())
+    ) {
       this.daemon.bus.publish({
         scope: `group:${group.id}`,
         type: "group.native_wakeup",
         senderId: message.fromAlias,
         targetIds: [member.nativeSessionId],
         payload: {
+          ownerHost: "antigravity",
+          harnessId: member.harnessId,
           groupId: group.id,
           groupName: group.name,
           boardId: group.boardId,
@@ -1656,7 +1663,8 @@ export class GroupService {
     }
 
     // Tier 3: Direct unrestricted native session resume via registered harness adapter.
-    const adapter = this.daemon.getAdapter(member.harnessId);
+    const sessionId = memberMirrorSessionId(group.id, member.alias);
+    const adapter = this.daemon.getAdapterForSession(sessionId, member.harnessId);
     if (!adapter || !(await adapter.runtime.isAvailable())) {
       this.appendMessageInternal(group.id, {
         channel: message.channel,
@@ -1669,7 +1677,6 @@ export class GroupService {
       return;
     }
 
-    const sessionId = memberMirrorSessionId(group.id, member.alias);
     const turnKey = `${group.id}:${member.alias}`;
     const recentHistory = this.listMessages(group.id, { channel: message.channel, limit: 20 });
     const prompt = formatGroupPromptEnvelope({

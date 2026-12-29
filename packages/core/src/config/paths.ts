@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, posix, resolve, win32 } from "node:path";
 
 export interface ResolvePlexusPathsOptions {
   plexusHome?: string;
@@ -15,6 +15,7 @@ export interface PlexusPaths {
   readonly logsDir: string;
   readonly dbPath: string;
   readonly lockPath: string;
+  readonly lockDbPath: string;
   readonly tokenPath: string;
   readonly worktreesDir: string;
   readonly workflowRunsDir: string;
@@ -65,6 +66,7 @@ export function resolvePlexusPaths(options: ResolvePlexusPathsOptions = {}): Ple
     logsDir: join(homeDir, "logs"),
     dbPath: join(homeDir, "plexus.db"),
     lockPath: join(homeDir, "daemon.lock.json"),
+    lockDbPath: join(homeDir, "daemon.lock.db"),
     tokenPath: join(homeDir, "daemon.token"),
     worktreesDir: join(homeDir, "worktrees"),
     workflowRunsDir: join(homeDir, "workflow-runs"),
@@ -80,4 +82,32 @@ export function resolvePlexusPaths(options: ResolvePlexusPathsOptions = {}): Ple
 
 export function projectSavedWorkflowsDir(cwd: string): string {
   return join(resolve(cwd), ".plexus", "workflows");
+}
+
+/**
+ * Normalizes a workspace path into a comparison key that respects case-sensitivity semantics:
+ * - Explicit POSIX paths (`/...`, excluding UNC `//...`) ALWAYS preserve case across all OSes.
+ * - On non-Windows hosts, ALL resolved paths preserve case.
+ * - On Windows, explicit Windows drive/UNC paths (`C:\...`, `\\server\share`) and relative paths
+ *   normalize separators and compare case-insensitively.
+ */
+export function normalizeWorkspacePathKey(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    const normalized = posix.normalize(trimmed);
+    return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
+  }
+  const isWindowsDriveOrUnc = /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed);
+  if (isWindowsDriveOrUnc) {
+    const normalized = win32.normalize(trimmed);
+    const trimmedTrailing =
+      normalized.length > 3 ? normalized.replace(/[\\/]+$/, "") : normalized;
+    return trimmedTrailing.toLowerCase();
+  }
+  const resolved = resolve(trimmed);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
 }

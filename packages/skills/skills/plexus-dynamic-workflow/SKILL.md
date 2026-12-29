@@ -6,7 +6,7 @@ when_to_use: "Only when a workflow is explicitly requested or when invoking plex
 
 # Writing dynamic workflows
 
-This skill is the whole authoring contract for `plexus_workflow` (`action: "prepare"` -> explicit user confirmation -> `action: "launch"`, `confirmed: true`) and `plexus workflow`. Always run `prepare` first, present the workflow summary and `world.run` commands to the user, and call `launch` only after explicit user confirmation. The tool schema is intentionally concise; the full facade `FACADE_DTS` the compiler checks against, the authoring rules, and every lifecycle operation live here.
+This skill is the whole authoring contract for `plexus_workflow` (`action: "prepare"` -> explicit user confirmation -> `action: "launch"`, `confirmed: true`) and `plexus workflow`. Always run `prepare` first, present the workflow summary and `world.run` commands to the user, and call `launch` only after explicit user confirmation. When running inside Kettu, obtain your current Kettu session ID via `get_session` and pass `ownerHost: "kettu"` with `parentSessionId: "<kettu-session-id>"` on `prepare`/`launch` so holes, escalations, provider pauses, and completion wake the owning Kettu session (never pass an Antigravity conversation ID); use `plexus_workflow(action: "set_owner", ...)` or Plexus UI to hot-rebind lead ownership if you switch sessions mid-run. The tool schema is intentionally concise; the full facade `FACADE_DTS` the compiler checks against, the authoring rules, and every lifecycle operation live here.
 
 ## The bar: first-class, expert-level work
 

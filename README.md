@@ -42,7 +42,7 @@ Default subagent routing (`native`, `plexus_default`, `plexus_only`) is enforced
 
 Workflows are typed TypeScript scripts compiled into causal DAGs. Scripts declare `phase()` stages, spawn `agent()` workers for parallel fan-out, and cap shared concurrency with `within()` pools. Structured answers validate through `ask<T>()` with automatic schema repair, progress streams through `report()`, versioned artifacts (`metrics`, `board`, `table`, `chart`, `markdown`, `file`) publish cleanly, and `hole<T>()` checkpoints pause execution until a lead agent or human supplies the next branch through Needs You.
 
-Execution events write to SQLite for deterministic replay and in-place `resume` or `amend`. Upstream failures (`content_blocked`, `usage_limit`, transient HTTP or CLI bootstrap errors, and plain-text quota banners) isolate to the affected actor without cancelling healthy siblings. Retrying an unanswered turn re-sends in place instead of stacking duplicate prompts, and `maxConcurrency` or default subagent models can change mid-run or while paused. Large multi-stage and `fill_hole` workflows project up to 512 steps, 256 lanes, and 128 phases, synthesize live runtime actor pills automatically if a graph reaches static bounds, and keep every agent pill clickable with preserved turn and tool counts across cached and resumed runs.
+Execution events write to SQLite for deterministic replay and in-place `resume` or `amend` without probing unrelated offline harnesses. Upstream failures (`content_blocked`, `usage_limit`, transient HTTP or CLI bootstrap errors, and plain-text quota banners) isolate to the affected actor without cancelling healthy siblings. Each run and pending approval binds to a single authoritative lead host session (`OwnerTarget`) via `HostBridgeRegistry` and a transactional Outbox wakeup dispatcher (with zero cross-host fallback), supports hot lead-session rebinding (`PATCH /api/workflows/:runId/owner`, MCP `set_owner`, CLI `workflow set-owner`, and the UI Switch Lead dialog), and scales up to 512 steps, 256 lanes, and 128 phases with live runtime actor fallback synthesis.
 
 ### Kanban swarm
 
@@ -111,7 +111,8 @@ The three-pane shell supports 20% to 80% drag-resizable splits, right-click cont
 | `packages/cli` | `@plexus/cli` | CLI commands (`daemon`, `spawn`/`wait`/`inbox`, `group`, `workflow`, `kanban`, `team`, `routing`, `plugin`) |
 | `packages/ui` | `@plexus/ui` | Shared React 19 UI library (workflow canvas, groups, unified multimodal composer & transcript primitives, kanban, teamwork, inbox, providers, settings) |
 | `packages/skills` | `@plexus/skills` | Bundled orchestration skills (`plexus-bridge`, `plexus-group`, `plexus-dynamic-workflow`, `plexus-kanban-swarm`, `plexus-teamwork`) |
-| `adapters/antigravity` | `@plexus/adapter-antigravity` | Antigravity L1 runtime driver and L2 plugin/sidecar bridge |
+| `adapters/antigravity` | `@plexus/adapter-antigravity` | Antigravity L1 runtime driver and L2 thin callback sidecar bridge |
+| `adapters/kettu-plugin` | `plexus-kettu-bridge` | Official Kettu desktop plugin (`@kettuai/plugin-api`) for loopback wakeup delivery, live session sync, and Kettu MCP routing |
 | `adapters/hosts` | Native host plugins | Native marketplace plugins and Cordis/hook integrations for Codex, ZCode, Kimi Code, and DeepSeek Harness |
 | `apps/web` | `@plexus/web` | Vite + React 19 standalone SPA and single-file SEP-1865 cards |
 | `apps/desktop` | `plexus-desktop` | Tauri 2 native desktop shell (`src-tauri`) |
@@ -121,7 +122,7 @@ The three-pane shell supports 20% to 80% drag-resizable splits, right-click cont
 
 ### Prebuilt binary (Windows x64)
 
-1. Download `Plexus-v0.1.5-windows-x64.exe` from the [v0.1.5 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.5).
+1. Download `Plexus-v0.1.6-windows-x64.exe` from the [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6).
 2. Install Node.js 24 or newer when running the local daemon alongside the desktop shell (build from source below for full CLI, MCP, and plugin installation).
 3. Open Models & Runtimes to add your local providers and Agent Harnesses. Default configurations ship empty with no embedded keys or paths.
 
@@ -172,7 +173,8 @@ node packages/cli/dist/index.js plugin status
 | Codex | Local marketplace plugin, user MCP and Hooks | Run `codex mcp get plexus`. Review SessionStart and PreToolUse in `/hooks` or Settings → Hooks. |
 | ZCode | Local marketplace plugin and `~/.zcode/cli/config.json` | Check `zcode plugins list`, `zcode skills list` and the MCP settings. The installer also accepts the CLI entry from the configured ZCode harness. |
 | Kimi Code | Local plugin via the loopback server, `mcp.json` and `config.toml` | Run `kimi doctor config`, then check `/plugins` and `/mcp`. |
-| DeepSeek Harness | Cordis middleware and MCP client in the user patch | Check `dsh --profile acp --dump-config` locally for one `plexus-routing` and one `plexus-mcp`. Keep profile overrides private. |
+| DeepSeek Harness | Cordis middleware and MCP client in the user patch (auto-discovers Desktop App CLI across Windows/macOS/Linux) | Check `dsh --profile acp --dump-config` locally for one `plexus-routing` and one `plexus-mcp`. Keep profile overrides private. |
+| Kettu | Official Kettu plugin bundle (`adapters/kettu-plugin`) via loopback `HostBridgeRegistry` | Run `node packages/cli/dist/index.js plugin install kettu`, load `adapters/kettu-plugin` in Kettu, and verify with `plugin status kettu`. |
 
 Restart clients that cache their tool list. The marketplace plugins provide the `plexus-status` connection guide. In DSH the plugin handles delegation through the Cordis tool pipeline. Routing follows the saved mode strictly through runtime hooks without modifying `AGENTS.md` or `CLAUDE.md`. Installation leaves that choice and host permissions unchanged. The status command checks files. To check the running service, call `plexus_providers` with `{"action":"harnesses"}`.
 

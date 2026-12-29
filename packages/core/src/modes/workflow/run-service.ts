@@ -1,14 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import {
+  RebindWorkflowOwnerRequestSchema,
   WORKFLOW_RUNS_LIMITS,
   classifyRuntimeError,
   detectProviderErrorBannerInText,
   formatModelRef,
   isPausableProviderErrorKind,
+  normalizeOwnerHostKind,
   type HarnessAdapter,
+  type OwnerHostKind,
   type PermissionPolicy,
+  type RebindWorkflowOwnerRequest,
+  type ResumeRejectedCode,
+  type WakeupStatusSummary,
+  type WorkflowOwnerView,
 } from "@plexus/protocol";
+export type { ResumeRejectedCode };
 import {
   MODEL_UNRESOLVED_CODE,
   canonicalJson,
@@ -34,7 +42,9 @@ import {
   type WorkflowRunState,
 } from "@plexus/workflow-engine/projections";
 import { runWorkflowScript } from "@plexus/workflow-sandbox";
+import { normalizeWorkspacePathKey } from "../../config/paths.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
+import { resolveEffectiveOwnerHost } from "../../daemon/owner-target.js";
 import { holeInteractionId } from "../../bus/interactions.js";
 import { cleanupPlexusOwnedNativeSessionArtifacts } from "../../runtime/model-switch-service.js";
 import type { SqliteJournalStore } from "../../storage/sqlite-journal-store.js";
@@ -42,9 +52,14 @@ import { compileHolePatch, compileWorkflowOnce, sha256Hex, type CompiledWorkflow
 import {
   PlexusWorkflowDriver,
   resolveOwningAdapterAndTarget,
+  resolveOwningAdapterStatic,
   validateModelReasoningSupport,
 } from "./driver.js";
-import { AmendPredecessorError, buildImportedCacheFromJournal } from "./imported-cache.js";
+import {
+  AmendPredecessorError,
+  buildImportedCacheFromJournal,
+  validatePredecessorMessageBoundaries,
+} from "./imported-cache.js";
 import {
   overlayActorResolvedModels,
   projectColdRunState as projectColdWorkflowRunState,
@@ -54,17 +69,26 @@ import {
 import { registerWorkflowRoutes } from "./run-routes.js";
 import { resolveSavedWorkflowArgs, SavedWorkflowHub } from "./saved-hub.js";
 
-export type ResumeRejectedCode =
-  | "not_found"
-  | "still_running"
-  | "already_completed"
-  | "superseded"
-  | "script_changed"
-  | "args_changed"
-  | "model_unavailable"
-  | "predecessor_invalid";
-
 export const DEFAULT_WORKFLOW_CONCURRENCY = 4;
+
+export interface RebindWorkflowOwnerResult {
+  ok: true;
+  runId: string;
+  owner: WorkflowOwnerView;
+  handoffSent: boolean;
+  retargetedOutboxCount: number;
+  retargetedInteractionCount: number;
+}
+
+export type RebindWorkflowOwnerOutcome =
+  | RebindWorkflowOwnerResult
+  | {
+      ok: false;
+      status: 400 | 404 | 409;
+      code: string;
+      error: string;
+      currentVersion?: number;
+    };
 
 export interface WorkflowSettingsPatchInput {
   maxConcurrency?: number;
@@ -181,13 +205,20 @@ export interface PendingWorkflowApproval {
   scriptHash: string;
   name?: string;
   cwd: string;
+  ownerHost?: OwnerHostKind;
+  ownerLabel?: string;
   parentSessionId?: string;
+  status?: "pending" | "launching";
+  /** Durable runId pre-assigned when transitioning `pending` -> `launching` for exact crash reconciliation. */
+  launchedRunId?: string;
   subagentModel?: string;
   defaultModel?: string;
   maxConcurrency?: number;
   args?: Record<string, unknown>;
   fallbackModels?: string[];
   permissionPolicy?: PermissionPolicy;
+  /** True ONLY when the caller explicitly provided `permissionPolicy` at prepare time (INV-1). */
+  permissionPolicyExplicit?: boolean;
   graph?: CompiledWorkflowArtifact["boundedGraph"];
   phaseNames: string[];
   modelBindings: Record<string, string>;
@@ -204,7 +235,11 @@ export interface LaunchWorkflowInput {
   name?: string;
   runId?: string;
   toolCallId?: string;
+  ownerHost?: OwnerHostKind;
+  ownerLabel?: string;
   parentSessionId?: string;
+  /** Internal approval ID already claimed for launch (prevents double-deletion race). */
+  launchingApprovalId?: string;
   parentModel?: string;
   subagentModel?: string;
   defaultModel?: string;
@@ -234,7 +269,42 @@ interface ActiveRunControl {
   settled: Promise<RunSettlement>;
   currentScriptText: string;
   subagentModel?: string;
+  ownerHost?: OwnerHostKind;
+  parentSessionId?: string;
+  ownerLabel?: string;
   stopOverrideReason?: RunStopReason;
+  amendPrepare?: boolean;
+}
+
+interface RawPendingApprovalRow {
+  approval_id: string;
+  script_hash: string;
+  owner_host: string | null;
+  owner_label: string | null;
+  parent_session_id: string | null;
+  status: string | null;
+  payload_json: string;
+  created_at: number;
+}
+
+function decodePendingApprovalRow(row: RawPendingApprovalRow): PendingWorkflowApproval {
+  const parsed = JSON.parse(row.payload_json) as PendingWorkflowApproval;
+  const colHost = normalizeOwnerHostKind(row.owner_host);
+  const effectiveHost = colHost ?? normalizeOwnerHostKind(parsed.ownerHost);
+  const effectiveParent = row.parent_session_id?.trim() || parsed.parentSessionId?.trim() || undefined;
+  const effectiveLabel = row.owner_label?.trim() || parsed.ownerLabel?.trim() || undefined;
+  const effectiveStatus: "pending" | "launching" =
+    row.status === "launching" ? "launching" : "pending";
+  return {
+    ...parsed,
+    approvalId: row.approval_id,
+    scriptHash: row.script_hash,
+    ...(effectiveHost ? { ownerHost: effectiveHost } : {}),
+    ...(effectiveLabel ? { ownerLabel: effectiveLabel } : {}),
+    ...(effectiveParent ? { parentSessionId: effectiveParent } : {}),
+    status: effectiveStatus,
+    createdAt: Number(row.created_at),
+  };
 }
 
 function createSequenceCapturingJournal(
@@ -268,55 +338,495 @@ function createSequenceCapturingJournal(
 export class WorkflowRunService {
   readonly hub: SavedWorkflowHub;
   private readonly activeRuns = new Map<string, ActiveRunControl>();
+  private readonly amendingPredecessors = new Set<string>();
   private readonly runGraphs = new Map<string, CreateWorkflowCausalityGraph>();
   private liveProjectionState: WorkflowRunsState = { revision: 0, runs: [] };
+  /** Tracks synchronous in-flight launch/resume/amend/approve work before `activeRuns.set()` (P1-22). */
+  private pendingWorkCount = 0;
 
   constructor(private readonly daemon: PlexusDaemon) {
     this.hub = new SavedWorkflowHub(daemon.paths);
   }
 
+  /** Marks an in-flight workflow admission/startup operation so `shutdown?ifIdle=1` returns 409 (P1-22). */
+  beginPendingWork(): () => void {
+    this.pendingWorkCount += 1;
+    let released = false;
+    return () => {
+      if (!released) {
+        released = true;
+        this.pendingWorkCount = Math.max(0, this.pendingWorkCount - 1);
+      }
+    };
+  }
+
   listPendingApprovals(): PendingWorkflowApproval[] {
     const rows = this.daemon.db
-      .prepare(`SELECT payload_json FROM plexus_pending_approvals ORDER BY created_at DESC`)
-      .all() as unknown as Array<{ payload_json: string }>;
-    return rows.map((r) => JSON.parse(r.payload_json) as PendingWorkflowApproval);
+      .prepare(
+        `SELECT approval_id, script_hash, owner_host, owner_label, parent_session_id, status, payload_json, created_at
+         FROM plexus_pending_approvals
+         ORDER BY created_at DESC`,
+      )
+      .all() as unknown as RawPendingApprovalRow[];
+    return rows.map(decodePendingApprovalRow);
   }
 
   getPendingApproval(approvalId: string): PendingWorkflowApproval | undefined {
     const row = this.daemon.db
-      .prepare(`SELECT payload_json FROM plexus_pending_approvals WHERE approval_id = ?`)
-      .get(approvalId) as { payload_json: string } | undefined;
-    return row ? (JSON.parse(row.payload_json) as PendingWorkflowApproval) : undefined;
+      .prepare(
+        `SELECT approval_id, script_hash, owner_host, owner_label, parent_session_id, status, payload_json, created_at
+         FROM plexus_pending_approvals WHERE approval_id = ?`,
+      )
+      .get(approvalId) as RawPendingApprovalRow | undefined;
+    return row ? decodePendingApprovalRow(row) : undefined;
   }
 
   savePendingApproval(approval: PendingWorkflowApproval): void {
+    const now = Date.now();
+    const normalized: PendingWorkflowApproval = {
+      ...approval,
+      status: approval.status ?? "pending",
+    };
     this.daemon.db.run(
-      `INSERT INTO plexus_pending_approvals (approval_id, script_hash, payload_json, created_at)
-       VALUES (?, ?, ?, ?)
+      `INSERT INTO plexus_pending_approvals (
+         approval_id, script_hash, owner_host, owner_label, parent_session_id, status, payload_json, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(approval_id) DO UPDATE SET
          script_hash = excluded.script_hash,
+         owner_host = excluded.owner_host,
+         owner_label = excluded.owner_label,
+         parent_session_id = excluded.parent_session_id,
+         status = excluded.status,
          payload_json = excluded.payload_json,
-         created_at = excluded.created_at`,
-      approval.approvalId,
-      approval.scriptHash,
-      JSON.stringify(approval),
-      approval.createdAt,
+         created_at = excluded.created_at,
+         updated_at = excluded.updated_at`,
+      normalized.approvalId,
+      normalized.scriptHash,
+      normalized.ownerHost ?? null,
+      normalized.ownerLabel ?? null,
+      normalized.parentSessionId ?? null,
+      normalized.status ?? "pending",
+      JSON.stringify(normalized),
+      normalized.createdAt,
+      now,
     );
   }
 
-  deletePendingApproval(approvalId: string): boolean {
-    const { changes } = this.daemon.db.run(
-      `DELETE FROM plexus_pending_approvals WHERE approval_id = ?`,
-      approvalId,
-    );
+  /** Atomically transitions a `pending` approval to `launching` and binds a durable `launchedRunId` (Item 1). */
+  claimPendingApprovalForLaunch(approvalId: string): PendingWorkflowApproval | undefined {
+    const now = Date.now();
+    return this.daemon.db.transaction(() => {
+      const existing = this.getPendingApproval(approvalId);
+      if (!existing || existing.status !== "pending") return undefined;
+      const launchedRunId = `dwfrun_${randomUUID()}`;
+      const updatedPayload: PendingWorkflowApproval = {
+        ...existing,
+        status: "launching",
+        launchedRunId,
+      };
+      const { changes } = this.daemon.db.run(
+        `UPDATE plexus_pending_approvals
+         SET status = 'launching', payload_json = ?, updated_at = ?
+         WHERE approval_id = ? AND status = 'pending'`,
+        JSON.stringify(updatedPayload),
+        now,
+        approvalId,
+      );
+      return Number(changes) === 1 ? updatedPayload : undefined;
+    });
+  }
+
+  /** Restores a `launching` approval back to `pending` when launch fails before run creation. */
+  releasePendingApprovalLaunch(approvalId: string): boolean {
+    const now = Date.now();
+    return this.daemon.db.transaction(() => {
+      const existing = this.getPendingApproval(approvalId);
+      if (!existing || existing.status !== "launching") return false;
+      const restoredPayload: PendingWorkflowApproval = { ...existing, status: "pending" };
+      delete restoredPayload.launchedRunId;
+      const { changes } = this.daemon.db.run(
+        `UPDATE plexus_pending_approvals
+         SET status = 'pending', payload_json = ?, updated_at = ?
+         WHERE approval_id = ? AND status = 'launching'`,
+        JSON.stringify(restoredPayload),
+        now,
+        approvalId,
+      );
+      return Number(changes) === 1;
+    });
+  }
+
+  /** Atomically rebinds ownership of a pending approval draft before it is launched (INV-1 re-derives default permission). */
+  rebindPendingApprovalOwner(
+    approvalId: string,
+    opts: { ownerHost: OwnerHostKind; ownerSessionId: string; ownerLabel?: string },
+  ): PendingWorkflowApproval | undefined {
+    const now = Date.now();
+    return this.daemon.db.transaction(() => {
+      const existing = this.getPendingApproval(approvalId);
+      if (!existing || existing.status !== "pending") return undefined;
+      const nextLabel = opts.ownerLabel?.trim() || undefined;
+      const nextInheritedPolicy = existing.permissionPolicyExplicit
+        ? existing.permissionPolicy
+        : this.daemon.getInheritedHostPermissionPolicy({
+            host: opts.ownerHost,
+            sessionId: opts.ownerSessionId,
+          });
+      const updated: PendingWorkflowApproval = {
+        ...existing,
+        ownerHost: opts.ownerHost,
+        parentSessionId: opts.ownerSessionId,
+        ...(nextLabel ? { ownerLabel: nextLabel } : {}),
+        ...(nextInheritedPolicy ? { permissionPolicy: nextInheritedPolicy } : {}),
+      };
+      if (!nextLabel) delete updated.ownerLabel;
+      if (!nextInheritedPolicy) delete updated.permissionPolicy;
+      this.daemon.db.run(
+        `UPDATE plexus_pending_approvals
+         SET owner_host = ?, owner_label = ?, parent_session_id = ?, payload_json = ?, updated_at = ?
+         WHERE approval_id = ? AND status = 'pending'`,
+        opts.ownerHost,
+        nextLabel ?? null,
+        opts.ownerSessionId,
+        JSON.stringify(updated),
+        now,
+        approvalId,
+      );
+      this.daemon.bus.publish({
+        scope: "global",
+        type: "workflow.approval_owner_changed",
+        payload: {
+          approvalId,
+          ownerHost: opts.ownerHost,
+          ownerSessionId: opts.ownerSessionId,
+          ownerLabel: nextLabel ?? null,
+          approval: updated,
+        },
+      });
+      return updated;
+    });
+  }
+
+  deletePendingApproval(approvalId: string, opts?: { onlyStatus?: "pending" | "launching" }): boolean {
+    const { changes } = opts?.onlyStatus
+      ? this.daemon.db.run(
+          `DELETE FROM plexus_pending_approvals WHERE approval_id = ? AND status = ?`,
+          approvalId,
+          opts.onlyStatus,
+        )
+      : this.daemon.db.run(
+          `DELETE FROM plexus_pending_approvals WHERE approval_id = ?`,
+          approvalId,
+        );
     return Number(changes) > 0;
+  }
+
+  /**
+   * Atomically replaces matching `pending` drafts with `nextApproval` in ONE SQLite transaction.
+   * If inserting `nextApproval` throws (e.g. SQLITE_BUSY), the transaction rolls back so existing
+   * pending approvals are NEVER lost (P1-11 / P1-12).
+   */
+  replacePendingApprovalsAtomically(
+    replaceable: readonly PendingWorkflowApproval[],
+    nextApproval: PendingWorkflowApproval,
+  ): PendingWorkflowApproval[] {
+    return this.daemon.db.transaction(() => {
+      const deleted: PendingWorkflowApproval[] = [];
+      for (const existing of replaceable) {
+        if (this.deletePendingApproval(existing.approvalId, { onlyStatus: "pending" })) {
+          deleted.push(existing);
+        }
+      }
+      this.savePendingApproval(nextApproval);
+      return deleted;
+    });
+  }
+
+  /**
+   * Recovers any stale `launching` approval rows left behind by a prior daemon crash or prolonged
+   * post-launch delete BUSY using the exact durable `launchedRunId` bound at claim time:
+   * - If `journal.getRun(launchedRunId)` exists -> delete the stale `launching` approval (immune to
+   *   subsequent owner rebind, cwd override, or older runs with the same scriptHash).
+   * - Otherwise -> restore to `pending` cleanly so the user can retry without losing the draft (Item 1).
+   */
+  reconcileStaleLaunchingApprovalsOnBoot(): number {
+    if (!this.daemon.db.isOpen) return 0;
+    const launching = this.listPendingApprovals().filter((a) => a.status === "launching");
+    if (launching.length === 0) return 0;
+    let reconciled = 0;
+    for (const appr of launching) {
+      const boundRunId = appr.launchedRunId?.trim();
+      const alreadyCreated = boundRunId ? Boolean(this.daemon.journal.getRun(boundRunId)) : false;
+      if (alreadyCreated) {
+        if (this.deletePendingApproval(appr.approvalId, { onlyStatus: "launching" })) {
+          reconciled += 1;
+        }
+      } else if (this.releasePendingApprovalLaunch(appr.approvalId)) {
+        reconciled += 1;
+      }
+    }
+    return reconciled;
+  }
+
+  /**
+   * Returns `pending` (never `launching`) approval drafts that belong to the same owner scope
+   * and match by scriptHash, workspace+name, or workspace+parentSessionId.
+   * Distinct hosts or distinct explicit sessions NEVER delete each other's pending drafts.
+   */
+  findReplaceablePendingApprovals(match: {
+    scriptHash: string;
+    cwd: string;
+    name?: string;
+    ownerHost?: OwnerHostKind;
+    parentSessionId?: string;
+    excludeApprovalId?: string;
+  }): PendingWorkflowApproval[] {
+    const normCwd = normalizeWorkspacePathKey(match.cwd);
+    const normName = match.name?.trim().toLowerCase() || undefined;
+    const normHost = match.ownerHost ?? "";
+    const normParent = match.parentSessionId?.trim() ?? "";
+
+    const out: PendingWorkflowApproval[] = [];
+    for (const appr of this.listPendingApprovals()) {
+      if (appr.status !== "pending") continue;
+      if (match.excludeApprovalId && appr.approvalId === match.excludeApprovalId) continue;
+
+      // Strict `(ownerHost, parentSessionId)` tuple matching: unscoped requests NEVER delete
+      // Kettu/Antigravity owned pending approvals, and distinct hosts/sessions stay isolated (P1-12).
+      const apprHost = appr.ownerHost ?? "";
+      const apprParent = appr.parentSessionId?.trim() ?? "";
+      if (normHost !== apprHost || normParent !== apprParent) continue;
+
+      const sameCwd = normalizeWorkspacePathKey(appr.cwd) === normCwd;
+      const sameHash = appr.scriptHash === match.scriptHash && sameCwd;
+      const sameName = Boolean(
+        sameCwd && normName && appr.name?.trim().toLowerCase() === normName,
+      );
+      const sameParent = Boolean(
+        sameCwd && normParent.length > 0 && apprParent === normParent,
+      );
+      if (sameHash || sameName || sameParent) {
+        out.push(appr);
+      }
+    }
+    return out;
   }
 
   listPendingApprovalsByScriptHash(scriptHash: string): PendingWorkflowApproval[] {
     const rows = this.daemon.db
-      .prepare(`SELECT payload_json FROM plexus_pending_approvals WHERE script_hash = ?`)
-      .all(scriptHash) as unknown as Array<{ payload_json: string }>;
-    return rows.map((r) => JSON.parse(r.payload_json) as PendingWorkflowApproval);
+      .prepare(
+        `SELECT approval_id, script_hash, owner_host, owner_label, parent_session_id, status, payload_json, created_at
+         FROM plexus_pending_approvals WHERE script_hash = ?`,
+      )
+      .all(scriptHash) as unknown as RawPendingApprovalRow[];
+    return rows.map(decodePendingApprovalRow);
+  }
+
+  /** Builds the canonical owner view + bridge connectivity state for a workflow run. */
+  buildWorkflowOwnerView(run: RunRecord): WorkflowOwnerView {
+    const host: OwnerHostKind =
+      resolveEffectiveOwnerHost({
+        explicitHost: run.ownerHost,
+        parentSessionId: run.parentSessionId,
+        isPlexusSession: (sid) => this.daemon.db.isOpen && Boolean(this.daemon.sessions.get(sid)),
+        lookupBridgeHost: (sid) => this.daemon.bridges.lookupHostForSession(sid),
+        fallbackLegacy: true,
+      }) ?? "unknown";
+
+    let bridgeStatus: WorkflowOwnerView["bridgeStatus"] = "unassigned";
+    if (!run.parentSessionId) {
+      bridgeStatus = "unassigned";
+    } else if (host === "plexus") {
+      bridgeStatus = "local";
+    } else if (host !== "unknown") {
+      bridgeStatus = this.daemon.bridges.hasOnlineBridge(host) ? "online" : "offline";
+    }
+
+    return {
+      host,
+      ...(run.parentSessionId ? { sessionId: run.parentSessionId } : {}),
+      ...(run.ownerLabel ? { label: run.ownerLabel } : {}),
+      ownerVersion: run.ownerVersion ?? 1,
+      bridgeStatus,
+    };
+  }
+
+  /**
+   * Ticket 2/4: Hot-rebinds a workflow run's owning host/session atomically across 5 state stores
+   * without stopping the run, with conditional `<workflow-owner-handoff>` delivery and `afterCommit` memory sync.
+   */
+  rebindOwner(runId: string, rawInput: unknown): RebindWorkflowOwnerOutcome {
+    const parsed = RebindWorkflowOwnerRequestSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_rebind_request",
+        error: parsed.error.issues.map((i) => i.message).join("; "),
+      };
+    }
+    const input: RebindWorkflowOwnerRequest = parsed.data;
+
+    return this.daemon.db.transaction<RebindWorkflowOwnerOutcome>(() => {
+      const existing = this.daemon.journal.getRun(runId);
+      if (!existing) {
+        return {
+          ok: false,
+          status: 404,
+          code: "not_found",
+          error: `Workflow run "${runId}" not found`,
+        };
+      }
+
+      // 1. Atomic dwf_run update with terminal guard + owner_version CAS + control_epoch bump.
+      const updateRes = this.daemon.journal.updateRunOwner(runId, {
+        ownerHost: input.ownerHost,
+        ownerSessionId: input.ownerSessionId,
+        ...(input.ownerLabel ? { ownerLabel: input.ownerLabel } : {}),
+        ...(input.expectedOwnerVersion !== undefined
+          ? { expectedOwnerVersion: input.expectedOwnerVersion }
+          : {}),
+      });
+      if (!updateRes.ok) {
+        return {
+          ok: false,
+          status: updateRes.code === "not_found" ? 404 : 409,
+          code: updateRes.code,
+          error:
+            updateRes.code === "run_terminal_owner_immutable"
+              ? `Workflow run "${runId}" is terminal and its owner cannot be changed`
+              : updateRes.code === "owner_version_conflict"
+                ? `Owner version mismatch for "${runId}" (current=${updateRes.currentVersion})`
+                : `Workflow run "${runId}" not found`,
+          ...(updateRes.currentVersion !== undefined
+            ? { currentVersion: updateRes.currentVersion }
+            : {}),
+        };
+      }
+
+      const changed = updateRes.result;
+      const now = Date.now();
+
+      // 2. Retarget all open pending/escalated interactions (holes, escalations, permissions, user_inputs).
+      const retargetedInteractions = this.daemon.interactions.retargetOpenForRun(runId, {
+        ownerHost: input.ownerHost,
+        ownerSessionId: input.ownerSessionId,
+      });
+
+      // 3. Retarget unacked outbox entries in-place, bumping delivery_epoch & clearing claim_token.
+      const retargetedOutboxCount = this.daemon.outbox.retargetPendingByRun(runId, {
+        ownerHost: input.ownerHost,
+        ownerSessionId: input.ownerSessionId,
+        ...(changed.ownerLabel ? { ownerLabel: changed.ownerLabel } : {}),
+      });
+
+      // 4. Record audit event in dwf_event & EventBus.
+      this.daemon.journal.appendEvent(runId, {
+        type: "run-owner-changed",
+        runId,
+        ownerHost: changed.ownerHost,
+        ownerSessionId: changed.ownerSessionId,
+        ...(changed.ownerLabel ? { ownerLabel: changed.ownerLabel } : {}),
+        ownerVersion: changed.ownerVersion,
+        ...(changed.previousOwnerHost ? { previousOwnerHost: changed.previousOwnerHost } : {}),
+        ...(changed.previousOwnerSessionId
+          ? { previousOwnerSessionId: changed.previousOwnerSessionId }
+          : {}),
+        changedAt: now,
+      });
+
+      const refreshedRun = this.daemon.journal.getRun(runId)!;
+      const ownerView = this.buildWorkflowOwnerView(refreshedRun);
+
+      this.daemon.bus.publish({
+        scope: `run:${runId}`,
+        type: "workflow.owner_changed",
+        payload: {
+          runId,
+          owner: ownerView,
+          ownerHost: changed.ownerHost,
+          ownerSessionId: changed.ownerSessionId,
+          ...(changed.ownerLabel ? { ownerLabel: changed.ownerLabel } : {}),
+          ownerVersion: changed.ownerVersion,
+          ...(changed.previousOwnerHost ? { previousOwnerHost: changed.previousOwnerHost } : {}),
+          ...(changed.previousOwnerSessionId
+            ? { previousOwnerSessionId: changed.previousOwnerSessionId }
+            : {}),
+        },
+      });
+
+      // 5. Conditional `<workflow-owner-handoff>`: silent when notifyNewOwner=false and zero actual pending items.
+      const pendingHoles = retargetedInteractions
+        .filter((i) => i.sourceKind === "workflow_hole")
+        .map((i) => i.holeSiteId ?? i.title);
+      const pendingEscalations = retargetedInteractions
+        .filter((i) => i.sourceKind === "broker_escalation")
+        .map((i) => i.interactionId);
+      const pendingOther = retargetedInteractions
+        .filter((i) => i.sourceKind !== "workflow_hole" && i.sourceKind !== "broker_escalation")
+        .map((i) => i.title);
+      const isPausedNeedingResume =
+        refreshedRun.status === "stopped" &&
+        (refreshedRun.stopReason === "provider" || refreshedRun.stopReason === "interrupted");
+      const hasActualPending =
+        pendingHoles.length > 0 ||
+        pendingEscalations.length > 0 ||
+        pendingOther.length > 0 ||
+        isPausedNeedingResume;
+
+      const shouldSendHandoff =
+        input.notifyNewOwner === true || (input.replayPending !== false && hasActualPending);
+
+      if (shouldSendHandoff) {
+        const previousOwner =
+          changed.previousOwnerHost && changed.previousOwnerSessionId
+            ? `${changed.previousOwnerHost}:${changed.previousOwnerSessionId}`
+            : changed.previousOwnerSessionId;
+        this.daemon.bus.publish({
+          scope: `run:${runId}`,
+          type: "workflow.owner_handoff",
+          payload: {
+            runId,
+            ...(refreshedRun.name ? { runName: refreshedRun.name } : {}),
+            ownerHost: changed.ownerHost,
+            ownerSessionId: changed.ownerSessionId,
+            parentSessionId: changed.ownerSessionId,
+            ownerVersion: changed.ownerVersion,
+            status: refreshedRun.status,
+            ...(refreshedRun.stopReason ? { stopReason: refreshedRun.stopReason } : {}),
+            ...(previousOwner ? { previousOwner } : {}),
+            pendingHoles,
+            pendingEscalations,
+            pendingInteractions: pendingOther,
+          },
+        });
+      }
+
+      // 6. Sync live in-memory driver & drain outbox ONLY after SQLite transaction commits.
+      this.daemon.db.afterCommit(() => {
+        const active = this.activeRuns.get(runId);
+        if (active) {
+          active.ownerHost = input.ownerHost;
+          active.parentSessionId = input.ownerSessionId;
+          active.ownerLabel = changed.ownerLabel;
+          active.driver?.setOwner({
+            host: input.ownerHost,
+            sessionId: input.ownerSessionId,
+            ...(changed.ownerLabel ? { label: changed.ownerLabel } : {}),
+          });
+        }
+        void this.daemon.drainOutbox().catch(() => {});
+      });
+
+      return {
+        ok: true,
+        runId,
+        owner: ownerView,
+        handoffSent: shouldSendHandoff,
+        retargetedOutboxCount,
+        retargetedInteractionCount: retargetedInteractions.length,
+      };
+    });
   }
 
   /** Settles leftover `pending`/`running` SQLite runs after ungraceful daemon restarts. */
@@ -349,6 +859,7 @@ export class WorkflowRunService {
           kind: "settled",
           runId,
           ...(run?.name ? { runName: run.name } : {}),
+          ...(run?.ownerHost ? { ownerHost: run.ownerHost } : {}),
           ...(run?.parentSessionId ? { parentSessionId: run.parentSessionId } : {}),
           status: "stopped",
           reason: "interrupted",
@@ -359,6 +870,7 @@ export class WorkflowRunService {
       this.cancelEphemeralRunInteractions(runId, "Owner daemon exited before workflow run settled");
       recovered.push(runId);
     }
+    this.reconcileStaleLaunchingApprovalsOnBoot();
     return recovered;
   }
 
@@ -370,6 +882,8 @@ export class WorkflowRunService {
     parentModel?: string;
     subagentModel?: string;
     defaultModel?: string;
+    /** When true (used by `amend`), perform zero-probe static validation without calling `capabilities()` or `isAvailable()`. */
+    staticOnly?: boolean;
   }): Promise<PreparedWorkflow> {
     let scriptText = input.scriptText ?? "";
     let resolvedArgs: Record<string, unknown> = input.args ?? {};
@@ -387,10 +901,13 @@ export class WorkflowRunService {
 
     const compiled = compileWorkflowOnce(scriptText);
     const adapters = this.listRegisteredAdapters();
-    const adapterCaps = await Promise.all(
-      adapters.map(async (adapter) => ({ adapter, caps: await adapter.capabilities() })),
-    );
-    const knownHarnessIds = new Set<string>(adapterCaps.map((a) => a.caps.harnessId));
+    const knownHarnessIds = input.staticOnly
+      ? new Set<string>(
+          adapters.map((a) => a.staticDescriptor?.().harnessId ?? a.runtime.harnessId),
+        )
+      : new Set<string>(
+          (await Promise.all(adapters.map(async (adapter) => (await adapter.capabilities()).harnessId))),
+        );
     const modelBindings: Record<string, string> = {};
     const diagnostics = [...compiled.diagnostics];
     let ok = compiled.ok;
@@ -429,11 +946,17 @@ export class WorkflowRunService {
         ok = false;
         continue;
       }
-      const resolved = await resolveOwningAdapterAndTarget({
-        candidateModel: ref.name,
-        adapters,
-        providers: this.daemon.providers,
-      });
+      const resolved = input.staticOnly
+        ? resolveOwningAdapterStatic({
+            candidateModel: ref.name,
+            adapters,
+            providers: this.daemon.providers,
+          })
+        : await resolveOwningAdapterAndTarget({
+            candidateModel: ref.name,
+            adapters,
+            providers: this.daemon.providers,
+          });
       modelBindings[ref.name] = resolved.canonicalModel;
     }
 
@@ -459,84 +982,105 @@ export class WorkflowRunService {
       throw new Error("Workflow launch requires explicit confirmation (confirmed: true)");
     }
 
-    const prepared = input.prepared?.compiled?.loweredJs
-      ? input.prepared
-      : await this.prepare({
-          scriptText: input.scriptText ?? input.prepared?.scriptText,
-          savedWorkflowId: input.savedWorkflowId,
-          cwd: input.cwd,
-          args: input.args ?? input.prepared?.resolvedArgs,
-          parentModel: input.parentModel,
-          subagentModel: input.subagentModel,
-          defaultModel: input.defaultModel,
+    const releasePendingWork = this.beginPendingWork();
+    try {
+      await this.daemon.maybeHotReloadHarnesses();
+
+      const prepared = input.prepared?.compiled?.loweredJs
+        ? input.prepared
+        : await this.prepare({
+            scriptText: input.scriptText ?? input.prepared?.scriptText,
+            savedWorkflowId: input.savedWorkflowId,
+            cwd: input.cwd,
+            args: input.args ?? input.prepared?.resolvedArgs,
+            parentModel: input.parentModel,
+            subagentModel: input.subagentModel,
+            defaultModel: input.defaultModel,
+          });
+
+      if (!prepared.ok || !prepared.compiled.loweredJs) {
+        const msg = prepared.diagnostics.map((d) => `L${d.line}: ${d.message}`).join("; ");
+        throw new Error(`Workflow compilation failed: ${msg || "unknown compile error"}`);
+      }
+
+      const explicitHost = normalizeOwnerHostKind(input.ownerHost);
+      const resolvedParentSessionId =
+        input.parentSessionId?.trim() ||
+        (explicitHost === "kettu" ? undefined : this.daemon.getLatestHostConversationId(input.cwd));
+      const resolvedOwnerHost = resolveEffectiveOwnerHost({
+        explicitHost,
+        parentSessionId: resolvedParentSessionId,
+        isPlexusSession: (sid) => this.daemon.db.isOpen && Boolean(this.daemon.sessions.get(sid)),
+        lookupBridgeHost: (sid) => this.daemon.bridges.lookupHostForSession(sid),
+        fallbackLegacy: true,
+      });
+      const resolvedPermissionPolicy =
+        input.permissionPolicy ??
+        this.daemon.getInheritedHostPermissionPolicy({
+          ...(resolvedOwnerHost ? { host: resolvedOwnerHost } : {}),
+          ...(resolvedParentSessionId ? { sessionId: resolvedParentSessionId } : {}),
         });
 
-    if (!prepared.ok || !prepared.compiled.loweredJs) {
-      const msg = prepared.diagnostics.map((d) => `L${d.line}: ${d.message}`).join("; ");
-      throw new Error(`Workflow compilation failed: ${msg || "unknown compile error"}`);
-    }
-
-    const resolvedParentSessionId =
-      input.parentSessionId?.trim() || this.daemon.getLatestHostConversationId(input.cwd);
-    const resolvedPermissionPolicy =
-      input.permissionPolicy ?? this.daemon.getInheritedHostPermissionPolicy();
-
-    // Clear matching pending approvals once the workflow is confirmed and launched —
-    // including approvals from the same workspace+name or same workspace+parentSessionId
-    // when the lead agent slightly tweaked the draft script before calling launch().
-    const normLaunchCwd = resolve(input.cwd).toLowerCase();
-    const normLaunchName = input.name?.trim().toLowerCase() || undefined;
-    const matchedApprovals = new Map<string, PendingWorkflowApproval>();
-    for (const appr of this.listPendingApprovals()) {
-      const sameHash = appr.scriptHash === prepared.scriptHash;
-      const sameCwd = resolve(appr.cwd).toLowerCase() === normLaunchCwd;
-      const sameName = Boolean(
-        sameCwd && normLaunchName && appr.name?.trim().toLowerCase() === normLaunchName,
-      );
-      const sameParent = Boolean(
-        sameCwd &&
-          resolvedParentSessionId &&
-          appr.parentSessionId?.trim() === resolvedParentSessionId,
-      );
-      if (sameHash || sameName || sameParent) {
-        matchedApprovals.set(appr.approvalId, appr);
-      }
-    }
-    for (const appr of matchedApprovals.values()) {
-      this.deletePendingApproval(appr.approvalId);
-      this.daemon.bus.publish({
-        scope: "global",
-        type: "workflow.approval_resolved",
-        payload: {
-          approvalId: appr.approvalId,
-          scriptHash: appr.scriptHash,
-          approved: true,
-          ...(appr.parentSessionId ? { parentSessionId: appr.parentSessionId } : {}),
-          ...(appr.name ? { runName: appr.name } : {}),
-        },
+      const runId = input.runId ?? `dwfrun_${randomUUID()}`;
+      const handle = await this.executeRun({
+        runId,
+        scriptText: prepared.scriptText,
+        compiled: prepared.compiled,
+        cwd: input.cwd,
+        name: input.name,
+        args: prepared.resolvedArgs,
+        toolCallId: input.toolCallId,
+        ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+        ...(input.ownerLabel?.trim() ? { ownerLabel: input.ownerLabel.trim() } : {}),
+        parentSessionId: resolvedParentSessionId,
+        parentModel: input.parentModel,
+        subagentModel: input.subagentModel,
+        modelBindings: prepared.modelBindings,
+        defaultModel: input.defaultModel,
+        fallbackModels: input.fallbackModels,
+        enableCheckpoints: input.enableCheckpoints,
+        permissionPolicy: resolvedPermissionPolicy,
+        maxConcurrency: input.maxConcurrency ?? DEFAULT_WORKFLOW_CONCURRENCY,
+        timeoutMs: input.timeoutMs,
       });
-    }
 
-    const runId = input.runId ?? `dwfrun_${randomUUID()}`;
-    return this.executeRun({
-      runId,
-      scriptText: prepared.scriptText,
-      compiled: prepared.compiled,
-      cwd: input.cwd,
-      name: input.name,
-      args: prepared.resolvedArgs,
-      toolCallId: input.toolCallId,
-      parentSessionId: resolvedParentSessionId,
-      parentModel: input.parentModel,
-      subagentModel: input.subagentModel,
-      modelBindings: prepared.modelBindings,
-      defaultModel: input.defaultModel,
-      fallbackModels: input.fallbackModels,
-      enableCheckpoints: input.enableCheckpoints,
-      permissionPolicy: resolvedPermissionPolicy,
-      maxConcurrency: input.maxConcurrency ?? DEFAULT_WORKFLOW_CONCURRENCY,
-      timeoutMs: input.timeoutMs,
-    });
+      // Clear matching `pending` approvals ONLY AFTER `executeRun` passed the confirmed creation boundary,
+      // strictly scoped to the same owner host/session and never touching `launching` single-flight drafts.
+      // Best-effort post-commit cleanup: transient SQLITE_BUSY here must NEVER fail an already-committed launch (P1-11).
+      try {
+        const replaceable = this.findReplaceablePendingApprovals({
+          scriptHash: prepared.scriptHash,
+          cwd: input.cwd,
+          name: input.name,
+          ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+          ...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {}),
+          ...(input.launchingApprovalId ? { excludeApprovalId: input.launchingApprovalId } : {}),
+        });
+        for (const appr of replaceable) {
+          if (this.deletePendingApproval(appr.approvalId, { onlyStatus: "pending" })) {
+            this.daemon.bus.publish({
+              scope: "global",
+              type: "workflow.approval_resolved",
+              payload: {
+                approvalId: appr.approvalId,
+                scriptHash: appr.scriptHash,
+                approved: true,
+                runId: handle.runId,
+                ...(appr.ownerHost ? { ownerHost: appr.ownerHost } : {}),
+                ...(appr.parentSessionId ? { parentSessionId: appr.parentSessionId } : {}),
+                ...(appr.name ? { runName: appr.name } : {}),
+              },
+            });
+          }
+        }
+      } catch {
+        // Launch already committed; never throw back to caller or reopen the claimed launching approval.
+      }
+
+      return handle;
+    } finally {
+      releasePendingWork();
+    }
   }
 
   async resume(
@@ -550,6 +1094,8 @@ export class WorkflowRunService {
       timeoutMs?: number;
     } = {},
   ): Promise<ResumeWorkflowResult> {
+    const releasePendingWork = this.beginPendingWork();
+    try {
     const run = this.daemon.journal.getRun(runId);
     if (!run) {
       return { ok: false, code: "not_found", message: `Workflow run "${runId}" not found` };
@@ -644,13 +1190,37 @@ export class WorkflowRunService {
       };
     }
 
-    // Fail-loud pinned model check across recorded actors before starting sandbox.
+    await this.daemon.maybeHotReloadHarnesses();
+
+    // Ticket 4/4 (Zero-Probe Static Preflight):
+    // 1. Only inspect actors that still have non-completed ask nodes (or zero ask nodes yet);
+    //    100% cached historical actors NEVER block resume even if their harness is offline.
+    // 2. Validate active actors, modelReferences, and subagentModel statically via `staticDescriptor()`
+    //    (ZERO calls to `capabilities()` or `isAvailable()`); live ask dispatch in `driver.ts` still fails loud if offline.
     const adapters = this.listRegisteredAdapters();
+    const askNodes = this.daemon.journal.listNodes(runId, { kinds: ["ask"], withResult: false });
+    const askNodesByActor = new Map<string, Array<{ status: string }>>();
+    for (const node of askNodes) {
+      if (!node.actorSiteId || node.actorOrdinal === undefined) continue;
+      const key = `${node.actorSiteId}@${node.actorOrdinal}`;
+      const list = askNodesByActor.get(key) ?? [];
+      list.push({ status: node.status });
+      askNodesByActor.set(key, list);
+    }
+
     const actors = this.daemon.journal.listActors(runId, { withPersona: true });
     for (const actor of actors) {
       if (!actor.resolvedModel) continue;
+      const key = `${actor.siteId}@${actor.ordinal}`;
+      const actorAsks = askNodesByActor.get(key);
+      const isFullyCachedCompleted =
+        actorAsks !== undefined &&
+        actorAsks.length > 0 &&
+        actorAsks.every((n) => n.status === "completed");
+      if (isFullyCachedCompleted) continue;
+
       try {
-        await resolveOwningAdapterAndTarget({
+        resolveOwningAdapterStatic({
           candidateModel: actor.resolvedModel,
           adapters,
           providers: this.daemon.providers,
@@ -668,7 +1238,7 @@ export class WorkflowRunService {
     const modelBindings: Record<string, string> = {};
     for (const ref of compiled.modelReferences) {
       try {
-        const resolved = await resolveOwningAdapterAndTarget({
+        const resolved = resolveOwningAdapterStatic({
           candidateModel: ref.name,
           adapters,
           providers: this.daemon.providers,
@@ -683,19 +1253,10 @@ export class WorkflowRunService {
       }
     }
 
-    if (reopenNodeCoords !== undefined) {
-      const reopened = this.daemon.journal.reopenRecoverableFailedNodes(runId, reopenNodeCoords);
-      if (!reopened) {
-        return {
-          ok: false,
-          code: "still_running",
-          message: `Workflow run "${runId}" state changed concurrently while reopening for resume`,
-        };
-      }
-    }
-
     const subagentModel = this.getEffectiveSubagentModel(runId);
-    const canonicalSubagentModel = await this.resolveCanonicalSubagentModel(subagentModel);
+    const canonicalSubagentModel = await this.resolveCanonicalSubagentModel(subagentModel, {
+      staticOnly: true,
+    });
 
     // If this run was amended from an earlier predecessor that still exists, rebuild its imported
     // cache so unreached downstream stages can still hit predecessor results. If that predecessor
@@ -723,28 +1284,74 @@ export class WorkflowRunService {
       }
     }
 
-    const handle = this.executeRun({
-      runId,
-      scriptText: run.scriptText,
-      compiled,
-      cwd: run.cwd ?? process.cwd(),
-      name: run.name,
-      args: run.args,
-      toolCallId: run.toolCallId,
-      parentSessionId: run.parentSessionId ?? this.daemon.getLatestHostConversationId(run.cwd),
-      parentModel: opts.parentModel,
-      subagentModel,
-      modelBindings,
-      defaultModel: opts.defaultModel,
-      permissionPolicy: this.daemon.getInheritedHostPermissionPolicy(),
-      maxConcurrency: opts.maxConcurrency ?? run.caps.maxConcurrency,
-      ...(imported ? { resumedFrom: run.resumedFrom } : {}),
-      importedCache: imported?.importedCache,
-      inheritedTokens: run.spentTokens,
-      timeoutMs: opts.timeoutMs,
-    });
+    // Single-transaction NULL-safe CAS claiming the run into `running` and reopening failed nodes.
+    const claimSnap = this.daemon.journal.claimRunForResumeCas(runId, reopenNodeCoords ?? []);
+    if (!claimSnap) {
+      return {
+        ok: false,
+        code: "still_running",
+        message: `Workflow run "${runId}" state changed concurrently while claiming for resume`,
+      };
+    }
 
-    return { ok: true, handle };
+    // Re-read the committed run row INSIDE the rollback guard so ANY failure after CAS claim
+    // (including SQLITE_BUSY on `getRun`) cleanly restores both `dwf_run` and reopened `dwf_node` rows (P0-9).
+    // Once `startupConfirmed` flips after control binding + activeRuns registration, never roll back.
+    let startupConfirmed = false;
+    try {
+      const committedRun = this.daemon.journal.getRun(runId) ?? run;
+      const resolvedOwnerHost = resolveEffectiveOwnerHost({
+        explicitHost: committedRun.ownerHost,
+        parentSessionId: committedRun.parentSessionId,
+        isPlexusSession: (sid) => this.daemon.db.isOpen && Boolean(this.daemon.sessions.get(sid)),
+        lookupBridgeHost: (sid) => this.daemon.bridges.lookupHostForSession(sid),
+        fallbackLegacy: true,
+      });
+      const resolvedParent =
+        committedRun.parentSessionId ??
+        (resolvedOwnerHost === "kettu"
+          ? undefined
+          : this.daemon.getLatestHostConversationId(committedRun.cwd));
+
+      const handle = await this.executeRun({
+        runId,
+        scriptText: run.scriptText,
+        compiled,
+        cwd: committedRun.cwd ?? process.cwd(),
+        name: committedRun.name,
+        args: committedRun.args,
+        toolCallId: committedRun.toolCallId,
+        ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+        ...(committedRun.ownerLabel ? { ownerLabel: committedRun.ownerLabel } : {}),
+        parentSessionId: resolvedParent,
+        parentModel: opts.parentModel,
+        subagentModel,
+        modelBindings,
+        defaultModel: opts.defaultModel,
+        permissionPolicy: this.daemon.getInheritedHostPermissionPolicy({
+          ...(resolvedOwnerHost ? { host: resolvedOwnerHost } : {}),
+          ...(resolvedParent ? { sessionId: resolvedParent } : {}),
+        }),
+        maxConcurrency: opts.maxConcurrency ?? committedRun.caps.maxConcurrency,
+        ...(imported ? { resumedFrom: committedRun.resumedFrom } : {}),
+        importedCache: imported?.importedCache,
+        inheritedTokens: committedRun.spentTokens,
+        timeoutMs: opts.timeoutMs,
+        onStartupConfirmed: () => {
+          startupConfirmed = true;
+        },
+      });
+
+      return { ok: true, handle };
+    } catch (err) {
+      if (!startupConfirmed) {
+        this.daemon.journal.restoreRunSnapshot(runId, claimSnap);
+      }
+      throw err;
+    }
+    } finally {
+      releasePendingWork();
+    }
   }
 
   async amend(
@@ -761,84 +1368,170 @@ export class WorkflowRunService {
       timeoutMs?: number;
     } = {},
   ): Promise<LaunchedWorkflowHandle> {
-    const newRunId = `dwfrun_${randomUUID()}`;
-    const activePred = this.activeRuns.get(predecessorRunId);
-    if (activePred) {
-      activePred.stopOverrideReason = "superseded";
-      activePred.abortController.abort({ superseded: newRunId, source: "amend" });
-      await activePred.settled.catch(() => {});
+    const releasePendingWork = this.beginPendingWork();
+    try {
+    await this.daemon.maybeHotReloadHarnesses();
+
+    if (this.amendingPredecessors.has(predecessorRunId)) {
+      throw new AmendPredecessorError(
+        "AlreadySuperseded",
+        `Predecessor run "${predecessorRunId}" already has an amend in progress`,
+      );
     }
 
-    const pred = this.daemon.journal.getRun(predecessorRunId);
-    if (!pred) {
+    const predBefore = this.daemon.journal.getRun(predecessorRunId);
+    if (!predBefore) {
       throw new AmendPredecessorError(
         "PredecessorNotFound",
         `Predecessor run "${predecessorRunId}" not found for amend`,
       );
     }
-    const resolvedScriptText = newScriptText !== undefined ? newScriptText : pred.scriptText;
+    if (predBefore.supersededBy) {
+      throw new AmendPredecessorError(
+        "AlreadySuperseded",
+        `Predecessor run "${predecessorRunId}" was already superseded by "${predBefore.supersededBy}"`,
+      );
+    }
+    const resolvedScriptText = newScriptText !== undefined ? newScriptText : predBefore.scriptText;
     if (!resolvedScriptText?.trim()) {
       throw new Error(`Predecessor run "${predecessorRunId}" lacks stored scriptText`);
     }
     const resolvedSubagentModel =
       opts.subagentModel ?? this.getEffectiveSubagentModel(predecessorRunId);
 
-    if (pred.status === "stopped" && pred.stopReason !== "superseded") {
-      this.daemon.journal.updateRunStatus(predecessorRunId, "stopped", {
-        stopReason: "superseded",
-        stopSource: "amend",
-        supersededBy: newRunId,
-        ...(pred.failure ? { failure: pred.failure } : {}),
-      });
-    }
-    if (this.daemon.db.isOpen) {
-      this.daemon.interactions.cancelOpenForRun(predecessorRunId, "Workflow superseded by amend");
-    }
-
-    const canonicalSubagentModel = await this.resolveCanonicalSubagentModel(resolvedSubagentModel);
-
-    const { importedCache, inheritedTokens } = buildImportedCacheFromJournal(
-      this.daemon.journal,
-      predecessorRunId,
-      {
-        lookupSession: (sid) => this.lookupImportedSession(sid),
-        ...(canonicalSubagentModel ? { nextSubagentModel: canonicalSubagentModel } : {}),
-      },
-    );
-
+    // Phase 1 (Validate & Compile BEFORE touching predecessor): zero side effects on compile or boundary error!
     const prepared = await this.prepare({
       scriptText: resolvedScriptText,
-      cwd: opts.cwd ?? pred.cwd ?? process.cwd(),
-      args: opts.args ?? pred.args,
+      cwd: opts.cwd ?? predBefore.cwd ?? process.cwd(),
+      args: opts.args ?? predBefore.args,
       parentModel: opts.parentModel,
       subagentModel: resolvedSubagentModel,
       defaultModel: opts.defaultModel,
+      staticOnly: true,
     });
     if (!prepared.ok || !prepared.compiled.loweredJs) {
       const msg = prepared.diagnostics.map((d) => `L${d.line}: ${d.message}`).join("; ");
       throw new Error(`Amended workflow compilation failed: ${msg}`);
     }
 
-    return this.executeRun({
-      runId: newRunId,
-      scriptText: prepared.scriptText,
-      compiled: prepared.compiled,
-      cwd: opts.cwd ?? pred.cwd ?? process.cwd(),
-      name: opts.name ?? pred.name,
-      args: prepared.resolvedArgs,
-      toolCallId: pred.toolCallId,
-      parentSessionId: pred.parentSessionId ?? this.daemon.getLatestHostConversationId(opts.cwd ?? pred.cwd),
-      parentModel: opts.parentModel,
-      subagentModel: resolvedSubagentModel,
-      modelBindings: prepared.modelBindings,
-      defaultModel: opts.defaultModel,
-      permissionPolicy: this.daemon.getInheritedHostPermissionPolicy(),
-      maxConcurrency: opts.maxConcurrency ?? pred.caps.maxConcurrency,
-      resumedFrom: predecessorRunId,
-      importedCache,
-      inheritedTokens,
-      timeoutMs: opts.timeoutMs,
+    // Verify completed ask messageBoundaries BEFORE aborting any running predecessor (P0-8).
+    validatePredecessorMessageBoundaries(this.daemon.journal, predecessorRunId);
+
+    const canonicalSubagentModel = await this.resolveCanonicalSubagentModel(resolvedSubagentModel, {
+      staticOnly: true,
     });
+
+    if (this.amendingPredecessors.has(predecessorRunId)) {
+      throw new AmendPredecessorError(
+        "AlreadySuperseded",
+        `Predecessor run "${predecessorRunId}" already has an amend in progress`,
+      );
+    }
+    this.amendingPredecessors.add(predecessorRunId);
+
+    try {
+      const newRunId = `dwfrun_${randomUUID()}`;
+      const activePred = this.activeRuns.get(predecessorRunId);
+      if (activePred) {
+        // `amend_prepare`: pause active predecessor cleanly while preserving its open interactions until new run commits.
+        activePred.amendPrepare = true;
+        activePred.stopOverrideReason = "interrupted";
+        activePred.abortController.abort({ reason: "interrupted", source: "amend_prepare" });
+        await activePred.settled.catch(() => {});
+      }
+
+      const pred = this.daemon.journal.getRun(predecessorRunId);
+      if (!pred) {
+        throw new AmendPredecessorError(
+          "PredecessorNotFound",
+          `Predecessor run "${predecessorRunId}" not found for amend`,
+        );
+      }
+      if (pred.supersededBy) {
+        throw new AmendPredecessorError(
+          "AlreadySuperseded",
+          `Predecessor run "${predecessorRunId}" was already superseded by "${pred.supersededBy}"`,
+        );
+      }
+
+      const { importedCache, inheritedTokens } = buildImportedCacheFromJournal(
+        this.daemon.journal,
+        predecessorRunId,
+        {
+          lookupSession: (sid) => this.lookupImportedSession(sid),
+          ...(canonicalSubagentModel ? { nextSubagentModel: canonicalSubagentModel } : {}),
+        },
+      );
+
+      const inheritedOwnerHost = resolveEffectiveOwnerHost({
+        explicitHost: pred.ownerHost,
+        parentSessionId: pred.parentSessionId,
+        isPlexusSession: (sid) => this.daemon.db.isOpen && Boolean(this.daemon.sessions.get(sid)),
+        lookupBridgeHost: (sid) => this.daemon.bridges.lookupHostForSession(sid),
+        fallbackLegacy: true,
+      });
+      const inheritedParent =
+        pred.parentSessionId ??
+        (inheritedOwnerHost === "kettu"
+          ? undefined
+          : this.daemon.getLatestHostConversationId(opts.cwd ?? pred.cwd));
+
+      // Phase 2+3 (Single atomic SQLite transaction inside `createRun`):
+      // Creates the new `dwf_run`, claims single-successor `superseded_by` CAS (preserving terminal
+      // `completed`/`errored` predecessor status), and cancels predecessor interactions/outbox BEFORE
+      // registering `activeRuns` or publishing `workflow.notification(started)` (P0-8).
+      const handle = await this.executeRun({
+        runId: newRunId,
+        scriptText: prepared.scriptText,
+        compiled: prepared.compiled,
+        cwd: opts.cwd ?? pred.cwd ?? process.cwd(),
+        name: opts.name ?? pred.name,
+        args: prepared.resolvedArgs,
+        toolCallId: pred.toolCallId,
+        ...(inheritedOwnerHost ? { ownerHost: inheritedOwnerHost } : {}),
+        ...(pred.ownerLabel ? { ownerLabel: pred.ownerLabel } : {}),
+        parentSessionId: inheritedParent,
+        parentModel: opts.parentModel,
+        subagentModel: resolvedSubagentModel,
+        modelBindings: prepared.modelBindings,
+        defaultModel: opts.defaultModel,
+        permissionPolicy: this.daemon.getInheritedHostPermissionPolicy({
+          ...(inheritedOwnerHost ? { host: inheritedOwnerHost } : {}),
+          ...(inheritedParent ? { sessionId: inheritedParent } : {}),
+        }),
+        maxConcurrency: opts.maxConcurrency ?? pred.caps.maxConcurrency,
+        resumedFrom: predecessorRunId,
+        importedCache,
+        inheritedTokens,
+        timeoutMs: opts.timeoutMs,
+        onCommitSuccession: (createdRunId) => {
+          const marked = this.daemon.journal.markRunSupersededPreservingTerminal(
+            predecessorRunId,
+            createdRunId,
+          );
+          if (!marked) {
+            throw new AmendPredecessorError(
+              "AlreadySuperseded",
+              `Predecessor run "${predecessorRunId}" was already superseded concurrently`,
+            );
+          }
+          if (this.daemon.db.isOpen) {
+            this.daemon.interactions.cancelOpenForRun(
+              predecessorRunId,
+              "Workflow superseded by amend",
+            );
+            this.daemon.outbox.cancelByRun(predecessorRunId);
+          }
+        },
+      });
+
+      return handle;
+    } finally {
+      this.amendingPredecessors.delete(predecessorRunId);
+    }
+    } finally {
+      releasePendingWork();
+    }
   }
 
   fillHole(
@@ -956,8 +1649,15 @@ export class WorkflowRunService {
       string,
       { targetRunId: string; refs: Array<{ runId: string; siteId: string; ordinal: number }> }
     >();
+    const cleanupSessions: Array<{
+      sessionId: string;
+      harnessId: string;
+      nativeSessionId?: string;
+      plexusOwnedNativeSession: boolean;
+    }> = [];
+
     if (this.daemon.db.isOpen) {
-      this.daemon.interactions.cancelOpenForRun(runId, "Workflow run deleted");
+      // Read-only discovery before atomic deletion so a failed DB delete never cancels interactions/outbox (P1-16).
       transferred = this.daemon.journal.findTransferredSessionsForRunDeletion(runId);
       const sessionIds = new Set<string>();
       for (const rec of this.daemon.sessions.list({ scopeId: `run:${runId}` })) {
@@ -967,26 +1667,48 @@ export class WorkflowRunService {
         sessionIds.add(driverRow.sessionId);
       }
       for (const sessionId of sessionIds) {
-        // Keep sessions that are being seamlessly transferred to surviving successor runs intact.
         if (transferred.has(sessionId)) continue;
         const meta = this.daemon.sessions.getWithMetadata(sessionId);
         if (!meta) continue;
-        const adapter = this.daemon.getAdapter(meta.session.harnessId);
-        if (adapter?.runtime.terminateSession) {
-          await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
-        }
-        cleanupPlexusOwnedNativeSessionArtifacts({
-          harnessId: meta.session.harnessId,
-          nativeSessionId: meta.session.nativeSessionId,
+        cleanupSessions.push({
           sessionId,
+          harnessId: meta.session.harnessId,
+          ...(meta.session.nativeSessionId ? { nativeSessionId: meta.session.nativeSessionId } : {}),
           plexusOwnedNativeSession: meta.metadata.plexusOwnedNativeSession === true,
-          harnessStateDir: this.daemon.paths.harnessStateDir,
         });
-        this.daemon.sessions.clearNativeSession(sessionId);
       }
     }
-    const deleted = this.daemon.journal.deleteRun(runId);
+
+    // Atomically cancel open interactions & pending Outbox rows BEFORE physically deleting
+    // `plexus_interactions` inside ONE SQLite transaction so in-memory waiters settle on commit
+    // and roll back cleanly if `journal.deleteRun` fails (P1-16).
+    const deleted = this.daemon.db.isOpen
+      ? this.daemon.db.transaction(() => {
+          if (!this.daemon.journal.getRun(runId)) return false;
+          this.daemon.interactions.cancelOpenForRun(runId, "Workflow run deleted");
+          this.daemon.outbox.cancelByRun(runId);
+          return this.daemon.journal.deleteRun(runId);
+        })
+      : this.daemon.journal.deleteRun(runId);
     if (!deleted) return false;
+
+    for (const item of cleanupSessions) {
+      const adapter = this.daemon.getAdapterForSession(item.sessionId, item.harnessId);
+      if (adapter?.runtime.terminateSession) {
+        await Promise.resolve(adapter.runtime.terminateSession(item.sessionId)).catch(() => {});
+      }
+      this.daemon.unpinSessionAdapter(item.sessionId);
+      cleanupPlexusOwnedNativeSessionArtifacts({
+        harnessId: item.harnessId,
+        nativeSessionId: item.nativeSessionId,
+        sessionId: item.sessionId,
+        plexusOwnedNativeSession: item.plexusOwnedNativeSession,
+        harnessStateDir: this.daemon.paths.harnessStateDir,
+      });
+      if (this.daemon.db.isOpen) {
+        this.daemon.sessions.clearNativeSession(item.sessionId);
+      }
+    }
 
     const affectedSuccessorRunIds = new Set<string>();
     if (this.daemon.db.isOpen && transferred.size > 0) {
@@ -1287,27 +2009,44 @@ export class WorkflowRunService {
   getBatchedWorkflowPayload(includeDetails = false, limit = 50) {
     const runs = this.listRuns(limit);
     const summaries = this.daemon.journal.listRunSummaries(limit);
+    const ownersByRunId: Record<string, WorkflowOwnerView> = {};
+    const wakeupStatusByRunId: Record<string, WakeupStatusSummary> = {};
+    for (const run of runs) {
+      ownersByRunId[run.runId] = this.buildWorkflowOwnerView(run);
+      wakeupStatusByRunId[run.runId] = this.daemon.outbox.getLatestWakeupStatusForRun(run.runId);
+    }
     if (!includeDetails) {
-      return { runs, summaries };
+      return { runs, summaries, ownersByRunId, wakeupStatusByRunId };
     }
     const detailsByRunId: Record<
       string,
       {
         run: RunRecord;
+        owner: WorkflowOwnerView;
+        lastWakeupStatus: WakeupStatusSummary;
         projection?: WorkflowRunState;
         graph?: CreateWorkflowCausalityGraph;
         meta?: ReturnType<SqliteJournalStore["getRunMetadata"]>;
       }
     > = {};
+    // Cap cold graph compilations per batched list response so listing 50 runs stays responsive (P2-5d).
+    let coldCompilesRemaining = 8;
     for (const run of runs) {
+      let graph = this.runGraphs.get(run.runId);
+      if (!graph && coldCompilesRemaining > 0 && run.scriptText) {
+        coldCompilesRemaining -= 1;
+        graph = this.getRunGraph(run.runId);
+      }
       detailsByRunId[run.runId] = {
         run,
+        owner: ownersByRunId[run.runId]!,
+        lastWakeupStatus: wakeupStatusByRunId[run.runId]!,
         projection: this.getLiveRunState(run.runId) ?? this.projectColdRunState(run.runId),
-        graph: this.getRunGraph(run.runId),
+        ...(graph ? { graph } : {}),
         meta: this.daemon.journal.getRunMetadata(run.runId),
       };
     }
-    return { runs, summaries, detailsByRunId };
+    return { runs, summaries, ownersByRunId, wakeupStatusByRunId, detailsByRunId };
   }
 
   async switchActorModel(
@@ -1413,6 +2152,7 @@ export class WorkflowRunService {
       siteId: holeSiteId,
       holeName: hole.name,
       runName: run.name,
+      ownerHost: normalizeOwnerHostKind(run.ownerHost),
       parentSessionId,
       cwd: run.cwd,
     });
@@ -1422,6 +2162,7 @@ export class WorkflowRunService {
       payload: {
         runId,
         ...(run.name ? { runName: run.name } : {}),
+        ...(run.ownerHost ? { ownerHost: run.ownerHost } : {}),
         parentSessionId,
         siteId: holeSiteId,
         event: {
@@ -1435,22 +2176,32 @@ export class WorkflowRunService {
     return { ok: true, holeName: hole.name };
   }
 
-  private ensureHoleInteraction(opts: {
+  ensureHoleInteraction(opts: {
     runId: string;
     siteId: string;
     holeName: string;
     runName?: string;
+    ownerHost?: OwnerHostKind;
     parentSessionId?: string;
     cwd?: string;
   }): void {
     if (!this.daemon.db.isOpen) return;
     const resolvedParent =
-      opts.parentSessionId?.trim() || this.daemon.getLatestHostConversationId(opts.cwd);
+      opts.parentSessionId?.trim() ||
+      (opts.ownerHost === "kettu" ? undefined : this.daemon.getLatestHostConversationId(opts.cwd));
+    const resolvedHost = resolveEffectiveOwnerHost({
+      explicitHost: opts.ownerHost,
+      parentSessionId: resolvedParent,
+      isPlexusSession: (sid) => this.daemon.db.isOpen && Boolean(this.daemon.sessions.get(sid)),
+      lookupBridgeHost: (sid) => this.daemon.bridges.lookupHostForSession(sid),
+      fallbackLegacy: true,
+    });
     this.daemon.interactions.upsert({
       interactionId: holeInteractionId(opts.runId, opts.siteId),
       scope: `run:${opts.runId}`,
       sourceKind: "workflow_hole",
       sessionId: opts.runId,
+      ...(resolvedHost ? { ownerHost: resolvedHost } : {}),
       ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
       actorName: "主代理",
       title: opts.holeName,
@@ -1460,19 +2211,37 @@ export class WorkflowRunService {
       briefState: "awaiting_agent",
       ...(opts.runName ? { summaryLabel: opts.runName } : {}),
       preserveReadyBrief: true,
+      reopenIfCancelled: true,
     });
   }
 
   private reconcileOpenHoleInteractions(): void {
     if (!this.daemon.db.isOpen) return;
-    const runs = this.listRuns(200);
+    // Scan ALL non-terminal runs (no 200-run truncation) AND inspect every open hole interaction's
+    // own runId directly so valid waiting holes beyond run #200 are NEVER spuriously cancelled (P1-14).
+    const nonTerminalRows = this.daemon.db
+      .prepare(
+        `SELECT run_id FROM dwf_run
+         WHERE status != 'completed' AND (stop_reason IS NULL OR stop_reason != 'superseded')`,
+      )
+      .all() as Array<{ run_id: string }>;
+
     const waitingRunHoles = new Set<string>();
-    for (const run of runs) {
-      if (run.status === "completed" || (run.status === "stopped" && run.stopReason === "superseded")) {
-        continue;
+    const inspectedRunIds = new Set<string>();
+    const inspectRun = (runId: string): void => {
+      if (inspectedRunIds.has(runId)) return;
+      inspectedRunIds.add(runId);
+      const run = this.daemon.journal.getRun(runId);
+      if (!run) return;
+      if (
+        run.status === "completed" ||
+        (run.status === "stopped" && run.stopReason === "superseded")
+      ) {
+        return;
       }
       const state = this.getLiveRunState(run.runId) ?? this.projectColdRunState(run.runId);
       const waitingHoles = state?.holes?.filter((h) => h.state === "waiting") ?? [];
+      const explicitOwnerHost = normalizeOwnerHostKind(run.ownerHost);
       for (const hole of waitingHoles) {
         const id = holeInteractionId(run.runId, hole.siteId);
         waitingRunHoles.add(id);
@@ -1481,16 +2250,28 @@ export class WorkflowRunService {
           siteId: hole.siteId,
           holeName: hole.name,
           runName: run.name,
+          ...(explicitOwnerHost ? { ownerHost: explicitOwnerHost } : {}),
           parentSessionId: run.parentSessionId,
           cwd: run.cwd,
         });
       }
+    };
+
+    for (const row of nonTerminalRows) {
+      inspectRun(row.run_id);
     }
+
     const openHoleInteractions = this.daemon.interactions.list({
       sourceKind: "workflow_hole",
       statuses: ["pending", "escalated"],
     });
     for (const item of openHoleInteractions) {
+      const targetRunId =
+        item.runId ??
+        (item.scope.startsWith("run:") ? item.scope.slice("run:".length) : undefined);
+      if (targetRunId) {
+        inspectRun(targetRunId);
+      }
       if (!waitingRunHoles.has(item.interactionId)) {
         this.daemon.interactions.cancel(item.interactionId, "Workflow hole no longer waiting");
       }
@@ -1534,15 +2315,24 @@ export class WorkflowRunService {
     }
   }
 
-  private async resolveCanonicalSubagentModel(rawModel?: string): Promise<string | undefined> {
+  private async resolveCanonicalSubagentModel(
+    rawModel?: string,
+    opts?: { staticOnly?: boolean },
+  ): Promise<string | undefined> {
     const trimmed = rawModel?.trim();
     if (!trimmed) return undefined;
     try {
-      const resolved = await resolveOwningAdapterAndTarget({
-        candidateModel: trimmed,
-        adapters: this.listRegisteredAdapters(),
-        providers: this.daemon.providers,
-      });
+      const resolved = opts?.staticOnly
+        ? resolveOwningAdapterStatic({
+            candidateModel: trimmed,
+            adapters: this.listRegisteredAdapters(),
+            providers: this.daemon.providers,
+          })
+        : await resolveOwningAdapterAndTarget({
+            candidateModel: trimmed,
+            adapters: this.listRegisteredAdapters(),
+            providers: this.daemon.providers,
+          });
       return resolved.canonicalModel;
     } catch {
       return trimmed;
@@ -1550,7 +2340,11 @@ export class WorkflowRunService {
   }
 
   registerRoutes(daemon: PlexusDaemon): void {
-    daemon.registerActiveWorkCounter(() => this.activeRuns.size);
+    daemon.registerActiveWorkCounter(() => this.activeRuns.size + this.pendingWorkCount);
+    daemon.registerBeforeListen(() => {
+      this.recoverOrphansOnBoot();
+      this.reconcileOpenHoleInteractions();
+    });
     const unsubBus = daemon.bus.subscribe((env) => {
       if (env.type !== "escalation.resolved") return;
       const payload = env.payload as { qid?: unknown; answer?: unknown };
@@ -1573,10 +2367,12 @@ export class WorkflowRunService {
         const siteId = interaction.holeSiteId;
         if (!runId || !siteId) return;
         const run = daemon.journal.getRun(runId);
+        const ownerHost =
+          interaction.ownerHost ?? normalizeOwnerHostKind(run?.ownerHost);
         const parentSessionId =
           interaction.parentSessionId ??
           run?.parentSessionId ??
-          daemon.getLatestHostConversationId(run?.cwd);
+          (ownerHost === "kettu" ? undefined : daemon.getLatestHostConversationId(run?.cwd));
         const choicePart = decision.label
           ? decision.value && decision.value !== decision.label
             ? `${decision.label} (${decision.value})`
@@ -1598,6 +2394,7 @@ export class WorkflowRunService {
             decision: decisionText,
             ...(decision.value ? { value: decision.value } : {}),
             ...(decision.reason ? { reason: decision.reason } : {}),
+            ...(ownerHost ? { ownerHost } : {}),
             ...(parentSessionId ? { parentSessionId } : {}),
           },
         });
@@ -1639,7 +2436,7 @@ export class WorkflowRunService {
     return this.daemon.listAdapters().map((entry) => entry.adapter);
   }
 
-  private executeRun(params: {
+  private async executeRun(params: {
     runId: string;
     scriptText: string;
     compiled: CompiledWorkflowArtifact;
@@ -1647,6 +2444,8 @@ export class WorkflowRunService {
     name?: string;
     args?: Record<string, unknown>;
     toolCallId?: string;
+    ownerHost?: OwnerHostKind;
+    ownerLabel?: string;
     parentSessionId?: string;
     parentModel?: string;
     subagentModel?: string;
@@ -1660,20 +2459,15 @@ export class WorkflowRunService {
     enableCheckpoints?: boolean;
     permissionPolicy?: PermissionPolicy;
     timeoutMs?: number;
-  }): LaunchedWorkflowHandle {
+    onCommitSuccession?: (runId: string) => void;
+    onStartupConfirmed?: () => void;
+  }): Promise<LaunchedWorkflowHandle> {
     const abortController = new AbortController();
     const { journal: wrappedJournal, lookupStored } = createSequenceCapturingJournal(
       this.daemon.journal,
     );
-
-    if (params.compiled.boundedGraph) {
-      this.runGraphs.set(params.runId, params.compiled.boundedGraph);
-      this.daemon.bus.publish({
-        scope: `run:${params.runId}`,
-        type: "workflow.graph",
-        payload: { runId: params.runId, graph: params.compiled.boundedGraph },
-      });
-    }
+    let insideStartupTx = false;
+    const bufferedStartupCallbacks: Array<() => void> = [];
 
     this.liveProjectionState = seedLiveProjectionFromJournal(
       this.liveProjectionState,
@@ -1691,8 +2485,31 @@ export class WorkflowRunService {
       settled: Promise.resolve({ status: "completed", artifact: undefined }),
       currentScriptText: params.scriptText,
       subagentModel: params.subagentModel,
+      ownerHost: params.ownerHost,
+      parentSessionId: params.parentSessionId,
+      ownerLabel: params.ownerLabel,
     };
 
+    // Reliable launch confirmation barrier (Codex P1-6):
+    // Resolves strictly AFTER `new WorkflowEngine(...)` commits `dwf_run` and binds control.
+    // Rejects BEFORE registering `activeRuns` or publishing `started` if driver/engine init fails.
+    let resolveRunReady!: () => void;
+    let rejectRunReady!: (err: unknown) => void;
+    let runReadySettled = false;
+    const runReadyPromise = new Promise<void>((res, rej) => {
+      resolveRunReady = () => {
+        if (runReadySettled) return;
+        runReadySettled = true;
+        res();
+      };
+      rejectRunReady = (err) => {
+        if (runReadySettled) return;
+        runReadySettled = true;
+        rej(err);
+      };
+    });
+
+    let runSettled = false;
     const settled = runWorkflowScript({
       runId: params.runId,
       scriptText: params.scriptText,
@@ -1709,6 +2526,8 @@ export class WorkflowRunService {
       ...(params.name ? { name: params.name } : {}),
       ...(params.args ? { args: params.args } : {}),
       ...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
+      ...(params.ownerHost ? { ownerHost: params.ownerHost } : {}),
+      ...(params.ownerLabel ? { ownerLabel: params.ownerLabel } : {}),
       ...(params.parentSessionId ? { parentSessionId: params.parentSessionId } : {}),
       ...(params.resumedFrom ? { resumedFrom: params.resumedFrom } : {}),
       ...(params.importedCache ? { importedCache: params.importedCache } : {}),
@@ -1728,9 +2547,44 @@ export class WorkflowRunService {
           ? { holes: params.compiled.openHolePhaseIndices }
           : {}),
       },
+      runStartupTransaction: this.daemon.db.isOpen
+        ? (fn) => {
+            insideStartupTx = true;
+            bufferedStartupCallbacks.length = 0;
+            try {
+              this.daemon.db.transaction(() => {
+                fn();
+                this.daemon.db.afterCommit(() => {
+                  // Confirm startup FIRST (SQLite startup transaction is already durably committed),
+                  // then drain post-commit progress callbacks in isolated try/catch so a transient
+                  // SQLITE_BUSY on `workflow.progress` NEVER swallows startup confirmation (P0-8 / P0-9).
+                  resolveRunReady();
+                  for (const cb of bufferedStartupCallbacks.splice(0)) {
+                    try {
+                      cb();
+                    } catch {
+                      // Best-effort live projection / bus telemetry after commit.
+                    }
+                  }
+                });
+              });
+            } catch (err) {
+              bufferedStartupCallbacks.length = 0;
+              throw err;
+            } finally {
+              insideStartupTx = false;
+            }
+          }
+        : undefined,
       control: {
         bind(engine) {
           controlRecord.engine = engine;
+          // Execute predecessor supersession & cleanup atomically INSIDE the startup transaction
+          // AFTER `createRun`, `run-started`, `run-launched`, and `usage-updated` have all succeeded (P0-8).
+          params.onCommitSuccession?.(params.runId);
+          if (!insideStartupTx) {
+            resolveRunReady();
+          }
         },
       },
       makeDriver: (sink) => {
@@ -1738,6 +2592,8 @@ export class WorkflowRunService {
           runId: params.runId,
           cwd: params.cwd,
           ...(params.name ? { runName: params.name } : {}),
+          ...(params.ownerHost ? { ownerHost: params.ownerHost } : {}),
+          ...(params.ownerLabel ? { ownerLabel: params.ownerLabel } : {}),
           ...(params.parentSessionId ? { parentSessionId: params.parentSessionId } : {}),
           journal: this.daemon.journal,
           sink,
@@ -1763,44 +2619,50 @@ export class WorkflowRunService {
           getHandoffPolicy: () => this.daemon.settings.get().handoff,
           onEmitEvent: (event) => {
             const captured = lookupStored(event);
-            if (!captured && event.type === "node-settled" && event.cached === true) {
-              // Non-persisted replay echo for an already-settled node in this run: skip redundant
-              // live bus fan-out when liveProjectionState already carries the settled node.
-              const existingRun = this.liveProjectionState.runs.find((r) => r.runId === params.runId);
-              const alreadySettled = existingRun?.nodes.some(
-                (n) =>
-                  n.siteId === event.instance.siteId &&
-                  n.ordinal === event.instance.ordinal &&
-                  n.phase === "settled",
-              );
-              if (alreadySettled) return;
-            }
-            const stored = captured ?? { sequence: 0, event, timeCreated: Date.now() };
-            const env = toProgressEnvelope(params.runId, params.toolCallId, stored, this.daemon.journal, {
-              concurrencyCeiling: DEFAULT_WORKFLOW_CONCURRENCY,
-              resumedFrom: params.resumedFrom,
-              subagentModel: this.getEffectiveSubagentModel(params.runId) ?? params.subagentModel,
-            });
-            const nextState = reduceWorkflowRunsState(this.liveProjectionState, env);
-            if (nextState) {
-              this.liveProjectionState = nextState;
-            }
-            if (event.type === "hole-reached") {
-              this.ensureHoleInteraction({
-                runId: params.runId,
-                siteId: event.instance.siteId,
-                holeName: event.name,
-                runName: params.name,
-                parentSessionId: params.parentSessionId,
-                cwd: params.cwd,
+            const emitLive = () => {
+              if (!captured && event.type === "node-settled" && event.cached === true) {
+                const existingRun = this.liveProjectionState.runs.find((r) => r.runId === params.runId);
+                const alreadySettled = existingRun?.nodes.some(
+                  (n) =>
+                    n.siteId === event.instance.siteId &&
+                    n.ordinal === event.instance.ordinal &&
+                    n.phase === "settled",
+                );
+                if (alreadySettled) return;
+              }
+              const stored = captured ?? { sequence: 0, event, timeCreated: Date.now() };
+              const env = toProgressEnvelope(params.runId, params.toolCallId, stored, this.daemon.journal, {
+                concurrencyCeiling: DEFAULT_WORKFLOW_CONCURRENCY,
+                resumedFrom: params.resumedFrom,
+                subagentModel: this.getEffectiveSubagentModel(params.runId) ?? params.subagentModel,
               });
-            }
-            if (this.daemon.db.isOpen) {
-              this.daemon.bus.publish({
-                scope: `run:${params.runId}`,
-                type: "workflow.progress",
-                payload: { runId: params.runId, envelope: env },
-              });
+              const nextState = reduceWorkflowRunsState(this.liveProjectionState, env);
+              if (nextState) {
+                this.liveProjectionState = nextState;
+              }
+              if (event.type === "hole-reached") {
+                this.ensureHoleInteraction({
+                  runId: params.runId,
+                  siteId: event.instance.siteId,
+                  holeName: event.name,
+                  runName: params.name,
+                  ownerHost: controlRecord.ownerHost,
+                  parentSessionId: controlRecord.parentSessionId,
+                  cwd: params.cwd,
+                });
+              }
+              if (this.daemon.db.isOpen) {
+                this.daemon.bus.publish({
+                  scope: `run:${params.runId}`,
+                  type: "workflow.progress",
+                  payload: { runId: params.runId, envelope: env },
+                });
+              }
+            };
+            if (insideStartupTx) {
+              bufferedStartupCallbacks.push(emitLive);
+            } else {
+              emitLive();
             }
           },
         });
@@ -1813,75 +2675,118 @@ export class WorkflowRunService {
           },
         });
       },
-    }).then((settlement) => {
-      this.activeRuns.delete(params.runId);
-      if (this.daemon.db.isOpen) {
-        const finalState = this.getLiveRunState(params.runId);
-        const stillWaitingHole = finalState?.holes?.some((h) => h.state === "waiting") ?? false;
-        if (
-          settlement.status === "completed" ||
-          (settlement.status === "stopped" && settlement.reason === "superseded") ||
-          !stillWaitingHole
-        ) {
-          this.daemon.interactions.cancelOpenForRun(
-            params.runId,
-            `Workflow ${settlement.status}`,
-          );
-        } else {
-          // Even when a workflow settles while waiting on a hole, cancel ephemeral worker
-          // escalations/permissions whose live waiters can no longer resume after settlement.
-          this.cancelEphemeralRunInteractions(params.runId, `Workflow ${settlement.status}`);
+    }).then(
+      (settlement) => {
+        runSettled = true;
+        resolveRunReady();
+        this.activeRuns.delete(params.runId);
+        if (this.daemon.db.isOpen) {
+          const finalState = this.getLiveRunState(params.runId);
+          const stillWaitingHole = finalState?.holes?.some((h) => h.state === "waiting") ?? false;
+          // During `amend_prepare`, preserve open interactions until the new amended run confirms creation.
+          if (!controlRecord.amendPrepare) {
+            if (
+              settlement.status === "completed" ||
+              (settlement.status === "stopped" && settlement.reason === "superseded") ||
+              !stillWaitingHole
+            ) {
+              this.daemon.interactions.cancelOpenForRun(
+                params.runId,
+                `Workflow ${settlement.status}`,
+              );
+            } else {
+              this.cancelEphemeralRunInteractions(params.runId, `Workflow ${settlement.status}`);
+            }
+          }
+          if (!controlRecord.amendPrepare) {
+            this.daemon.bus.publish({
+              scope: `run:${params.runId}`,
+              type: "workflow.notification",
+              payload: {
+                kind: "settled",
+                runId: params.runId,
+                ...(params.name ? { runName: params.name } : {}),
+                ...(controlRecord.ownerHost ? { ownerHost: controlRecord.ownerHost } : {}),
+                ...(controlRecord.parentSessionId
+                  ? { parentSessionId: controlRecord.parentSessionId }
+                  : {}),
+                status: settlement.status,
+                ...(settlement.status === "completed" ? { artifact: settlement.artifact } : {}),
+                ...(settlement.status === "stopped" ? { reason: settlement.reason } : {}),
+                ...(settlement.status === "stopped" && settlement.stopSource
+                  ? { stopSource: settlement.stopSource }
+                  : {}),
+                ...(settlement.status === "stopped" && settlement.stopMeta
+                  ? { stopMeta: settlement.stopMeta }
+                  : {}),
+                ...(settlement.status === "stopped" && settlement.error
+                  ? { error: settlement.error.toJSON() }
+                  : {}),
+                ...(settlement.status === "errored" ? { error: settlement.error.toJSON() } : {}),
+              },
+            });
+          }
         }
-        this.daemon.bus.publish({
-          scope: `run:${params.runId}`,
-          type: "workflow.notification",
-          payload: {
-            kind: "settled",
-            runId: params.runId,
-            ...(params.name ? { runName: params.name } : {}),
-            ...(params.parentSessionId ? { parentSessionId: params.parentSessionId } : {}),
-            status: settlement.status,
-            ...(settlement.status === "completed" ? { artifact: settlement.artifact } : {}),
-            ...(settlement.status === "stopped" ? { reason: settlement.reason } : {}),
-            ...(settlement.status === "stopped" && settlement.stopSource
-              ? { stopSource: settlement.stopSource }
-              : {}),
-            ...(settlement.status === "stopped" && settlement.stopMeta
-              ? { stopMeta: settlement.stopMeta }
-              : {}),
-            ...(settlement.status === "stopped" && settlement.error
-              ? { error: settlement.error.toJSON() }
-              : {}),
-            ...(settlement.status === "errored" ? { error: settlement.error.toJSON() } : {}),
-          },
-        });
-      }
-      return settlement;
-    });
+        return settlement;
+      },
+      (err) => {
+        runSettled = true;
+        this.activeRuns.delete(params.runId);
+        rejectRunReady(err);
+        throw err;
+      },
+    );
+
+    // Prevent unhandled rejection while awaiting runReadyPromise.
+    settled.catch(() => {});
+
+    // Wait for atomic startup transaction & control binding BEFORE registering activeRuns or emitting `started`.
+    await runReadyPromise;
 
     controlRecord.settled = settled;
-    this.activeRuns.set(params.runId, controlRecord);
-    const startedMeta = this.daemon.journal.getRunMetadata(params.runId);
-    const resolvedStartedName = params.name ?? startedMeta?.title;
-    this.daemon.bus.publish({
-      scope: `run:${params.runId}`,
-      type: "workflow.notification",
-      payload: {
-        kind: "started",
-        runId: params.runId,
-        name: resolvedStartedName,
-        ...(params.parentSessionId ? { parentSessionId: params.parentSessionId } : {}),
-        cwd: params.cwd,
-        maxConcurrency: startedMeta?.maxConcurrency ?? params.maxConcurrency,
-        ...(startedMeta?.subagentModel || params.subagentModel
-          ? { subagentModel: startedMeta?.subagentModel ?? params.subagentModel }
-          : {}),
-        scriptText: params.scriptText,
-        createdAt: startedMeta?.createdAt ?? Date.now(),
-        updatedAt: startedMeta?.updatedAt ?? Date.now(),
-        ...(startedMeta ? { meta: startedMeta } : {}),
-      },
-    });
+    if (!runSettled) {
+      this.activeRuns.set(params.runId, controlRecord);
+    }
+    params.onStartupConfirmed?.();
+
+    // Point of no return: the run is durably committed and registered. All post-commit graph/started
+    // telemetry MUST be best-effort so transient SQLITE_BUSY NEVER reports failure or reopens approvals (P0-8 / P1-11).
+    try {
+      if (params.compiled.boundedGraph) {
+        this.runGraphs.set(params.runId, params.compiled.boundedGraph);
+        this.daemon.bus.publish({
+          scope: `run:${params.runId}`,
+          type: "workflow.graph",
+          payload: { runId: params.runId, graph: params.compiled.boundedGraph },
+        });
+      }
+      const startedMeta = this.daemon.journal.getRunMetadata(params.runId);
+      const resolvedStartedName = params.name ?? startedMeta?.title;
+      this.daemon.bus.publish({
+        scope: `run:${params.runId}`,
+        type: "workflow.notification",
+        payload: {
+          kind: "started",
+          runId: params.runId,
+          name: resolvedStartedName,
+          ...(controlRecord.ownerHost ? { ownerHost: controlRecord.ownerHost } : {}),
+          ...(controlRecord.parentSessionId
+            ? { parentSessionId: controlRecord.parentSessionId }
+            : {}),
+          cwd: params.cwd,
+          maxConcurrency: startedMeta?.maxConcurrency ?? params.maxConcurrency,
+          ...(startedMeta?.subagentModel || params.subagentModel
+            ? { subagentModel: startedMeta?.subagentModel ?? params.subagentModel }
+            : {}),
+          scriptText: params.scriptText,
+          createdAt: startedMeta?.createdAt ?? Date.now(),
+          updatedAt: startedMeta?.updatedAt ?? Date.now(),
+          ...(startedMeta ? { meta: startedMeta } : {}),
+        },
+      });
+    } catch {
+      // Best-effort post-commit telemetry; run is already committed and active.
+    }
 
     return { runId: params.runId, settled };
   }

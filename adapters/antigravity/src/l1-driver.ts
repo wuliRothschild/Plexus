@@ -1367,6 +1367,16 @@ export class AntigravityHarnessAdapter implements HarnessAdapter {
     this.uiSurface = options.uiSurface;
   }
 
+  staticDescriptor() {
+    return {
+      harnessId: "antigravity" as const,
+      displayName: "Google Antigravity",
+      enabled: true,
+      ownedModelPrefixes: ["antigravity/"],
+      ownsModel: (target: ModelTarget) => this.runtime.ownsModel(target),
+    };
+  }
+
   async capabilities(): Promise<AdapterCapabilities> {
     const available = await this.runtime.isAvailable();
     return {

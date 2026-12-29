@@ -282,6 +282,8 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
         ...(config.args === undefined ? {} : { args: config.args }),
         ...(config.name === undefined ? {} : { name: config.name }),
         ...(config.scriptHash === undefined ? {} : { scriptHash: config.scriptHash }),
+        ...(config.ownerHost === undefined ? {} : { ownerHost: config.ownerHost }),
+        ...(config.ownerLabel === undefined ? {} : { ownerLabel: config.ownerLabel }),
         ...(config.parentSessionId === undefined
           ? {}
           : { parentSessionId: config.parentSessionId }),

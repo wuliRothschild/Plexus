@@ -1,15 +1,30 @@
 import React, { useState } from "react";
-import type { RuntimeModelCatalogEntry } from "@plexus/protocol";
+import type {
+  HostBridgeSummary,
+  HostSessionDescriptor,
+  OwnerHostKind,
+  RebindWorkflowOwnerRequest,
+  RuntimeModelCatalogEntry,
+} from "@plexus/protocol";
+import { Link2 } from "lucide-react";
 import { buildWorkflowTimeline, type CreateWorkflowCausalityGraph } from "@plexus/workflow-engine/projections";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
 import { RuntimeModelSelector } from "../sessions/RuntimeModelSelector.js";
+import {
+  WorkflowOwnerRebindModal,
+  formatOwnerHostDisplay,
+  shortSessionId,
+} from "./WorkflowOwnerRebindModal.js";
 
 export interface WorkflowApprovalCardProps {
   name?: string;
   scriptHash: string;
   scriptText?: string;
   cwd?: string;
+  ownerHost?: OwnerHostKind;
+  ownerLabel?: string;
+  parentSessionId?: string;
   graph?: CreateWorkflowCausalityGraph;
   phaseNames: string[];
   modelBindings: Record<string, string>;
@@ -19,6 +34,11 @@ export interface WorkflowApprovalCardProps {
   availableModels?: string[];
   catalogLoading?: boolean;
   onRefreshCatalog?: () => Promise<void> | void;
+  onLoadHostSessions?: (opts?: {
+    host?: string;
+    cwd?: string;
+  }) => Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  onRebindOwner?: (req: RebindWorkflowOwnerRequest) => Promise<void> | void;
   defaultMaxConcurrency?: number;
   variant?: "modal" | "inline";
   onConfirm: (opts: { subagentModel?: string; maxConcurrency: number }) => void;
@@ -38,6 +58,9 @@ export function WorkflowApprovalCard({
   scriptHash,
   scriptText,
   cwd,
+  ownerHost,
+  ownerLabel,
+  parentSessionId,
   graph,
   phaseNames,
   modelBindings,
@@ -47,6 +70,8 @@ export function WorkflowApprovalCard({
   availableModels = [],
   catalogLoading = false,
   onRefreshCatalog,
+  onLoadHostSessions,
+  onRebindOwner,
   defaultMaxConcurrency = 4,
   variant = "modal",
   onConfirm,
@@ -62,6 +87,7 @@ export function WorkflowApprovalCard({
   const [maxConcurrency, setMaxConcurrency] = useState<number>(defaultMaxConcurrency);
   const [rejectReason, setRejectReason] = useState<string>("");
   const [showScript, setShowScript] = useState<boolean>(false);
+  const [ownerModalOpen, setOwnerModalOpen] = useState<boolean>(false);
   const locale = usePlexusStore((s) => s.locale);
   const allMsg = getMessages(locale);
   const msg = allMsg.workflow;
@@ -100,6 +126,35 @@ export function WorkflowApprovalCard({
       {variant === "inline" ? (
         <div className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
           {inboxMsg.approvalShelveHint}
+        </div>
+      ) : null}
+
+      {ownerHost || parentSessionId || onRebindOwner ? (
+        <div className="wf-owner-bar" data-testid="approval-owner-bar">
+          <span className="wf-owner-pill" title={parentSessionId || undefined}>
+            <span
+              className="wf-wakeup-dot"
+              data-state={ownerHost && parentSessionId ? "delivered" : "owner_unresolved"}
+              aria-hidden="true"
+            />
+            <span className="plexus-row-title-ellipsis">
+              {msg.ownerLeadLabel}:{" "}
+              {ownerHost && parentSessionId
+                ? `${formatOwnerHostDisplay(ownerHost)} · ${ownerLabel?.trim() || shortSessionId(parentSessionId)}`
+                : msg.ownerUnboundLabel}
+            </span>
+          </span>
+          {onRebindOwner ? (
+            <button
+              type="button"
+              className="plexus-btn-xs"
+              onClick={() => setOwnerModalOpen(true)}
+              data-testid="approval-switch-owner-btn"
+            >
+              <Link2 size={11} />
+              <span>{msg.ownerSwitchBtn}</span>
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -298,6 +353,27 @@ export function WorkflowApprovalCard({
           {msg.approveAndRunBtn}
         </button>
       </div>
+      {onRebindOwner ? (
+        <WorkflowOwnerRebindModal
+          open={ownerModalOpen}
+          isPendingApproval
+          currentOwner={
+            ownerHost && parentSessionId
+              ? {
+                  host: ownerHost,
+                  sessionId: parentSessionId,
+                  ...(ownerLabel ? { label: ownerLabel } : {}),
+                  ownerVersion: 1,
+                  bridgeStatus: ownerHost === "plexus" ? "local" : "online",
+                }
+              : undefined
+          }
+          workflowCwd={cwd}
+          onLoadHostSessions={onLoadHostSessions}
+          onConfirm={onRebindOwner}
+          onClose={() => setOwnerModalOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

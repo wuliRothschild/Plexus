@@ -12,13 +12,17 @@ import type {
   HandoffPolicy,
   HarnessProbeResult,
   HarnessProfile,
+  HostBridgeSummary,
+  HostSessionDescriptor,
   InteractionDecision,
   InteractionRequest,
   KanbanBoard,
   KanbanCard,
   KanbanColumn,
   NativeHarnessSessionSummary,
+  OwnerHostKind,
   ProviderProfile,
+  RebindWorkflowOwnerRequest,
   RenameGroupMemberRequest,
   RuntimeModelCatalogResponse,
   SessionRecord,
@@ -28,7 +32,9 @@ import type {
   SubagentRoutingPolicy,
   TeamRun,
   TeamworkStage,
+  WakeupStatusSummary,
   WorkflowArtifactDetail,
+  WorkflowOwnerView,
   WorkflowRunNodeResult,
   WorkflowRunSummaryMeta,
   WorkflowRunWorkspaceResult,
@@ -82,6 +88,10 @@ export interface BatchedWorkflowDetailEntry {
     status: string;
     maxConcurrency?: number;
     subagentModel?: string | null;
+    ownerHost?: OwnerHostKind;
+    ownerLabel?: string;
+    ownerVersion?: number;
+    parentSessionId?: string;
     createdAt?: number;
     updatedAt?: number;
     finishedAt?: number;
@@ -89,6 +99,8 @@ export interface BatchedWorkflowDetailEntry {
   };
   projection?: WorkflowRunState;
   graph?: CreateWorkflowCausalityGraph;
+  owner?: WorkflowOwnerView;
+  lastWakeupStatus?: WakeupStatusSummary;
   meta?: {
     subagentModel?: string | null;
     maxConcurrency?: number | null;
@@ -183,6 +195,23 @@ export interface PlexusApiClient {
     input: { maxConcurrency?: number; subagentModel?: string | null },
   ): Promise<{ runId?: string; ok?: boolean }>;
   rejectPendingWorkflow(approvalId: string, reason?: string): Promise<{ ok?: boolean }>;
+  getHostSessions(opts?: {
+    host?: string;
+    cwd?: string;
+  }): Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  rebindWorkflowOwner(
+    runId: string,
+    req: RebindWorkflowOwnerRequest,
+  ): Promise<{
+    ok: boolean;
+    owner: WorkflowOwnerView;
+    replayedCount: number;
+    notified: boolean;
+  }>;
+  rebindPendingApprovalOwner(
+    approvalId: string,
+    req: Pick<RebindWorkflowOwnerRequest, "ownerHost" | "ownerSessionId" | "ownerLabel">,
+  ): Promise<{ ok: boolean; approval: Record<string, unknown> }>;
   stopWorkflow(
     runId: string,
     opts?: { reason?: "user" | "model" | "interrupted"; source?: string },
@@ -546,6 +575,35 @@ export function createPlexusClient(
         {
           method: "POST",
           body: JSON.stringify({ reason }),
+        },
+      );
+    },
+    getHostSessions(opts) {
+      const qs = new URLSearchParams();
+      if (opts?.host) qs.set("host", opts.host);
+      if (opts?.cwd) qs.set("cwd", opts.cwd);
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return request<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>(
+        `/api/host/sessions${suffix}`,
+      );
+    },
+    rebindWorkflowOwner(runId, req) {
+      return request<{
+        ok: boolean;
+        owner: WorkflowOwnerView;
+        replayedCount: number;
+        notified: boolean;
+      }>(`/api/workflows/${encodeURIComponent(runId)}/owner`, {
+        method: "PATCH",
+        body: JSON.stringify(req),
+      });
+    },
+    rebindPendingApprovalOwner(approvalId, req) {
+      return request<{ ok: boolean; approval: Record<string, unknown> }>(
+        `/api/workflows/pending-approvals/${encodeURIComponent(approvalId)}/owner`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(req),
         },
       );
     },

@@ -819,6 +819,17 @@ export type RunEvent =
       askedAt: number;
     }
   | { type: "escalation-resolved"; qid: string; answer: string }
+  | {
+      type: "run-owner-changed";
+      runId: string;
+      ownerHost: string;
+      ownerSessionId: string;
+      ownerLabel?: string;
+      ownerVersion: number;
+      previousOwnerHost?: string;
+      previousOwnerSessionId?: string;
+      changedAt: number;
+    }
   /** run 级停滞观察（见 {@link RunStallInfo}）；run 结算后到达的调用被忽略。 */
   | ({ type: "run-stalled" } & RunStallInfo)
   /**
@@ -851,6 +862,9 @@ export interface RunStopMeta {
 /** dwf_run 记录（核心只强依赖 caps/status/failure；其余为阶段二整形预留）。 */
 export interface RunRecord {
   runId: string;
+  ownerHost?: string;
+  ownerLabel?: string;
+  ownerVersion?: number;
   parentSessionId?: string;
   cwd?: string;
   /**

@@ -43,15 +43,16 @@ interface RawLegacyBusRow {
 function decodeTranscriptRow(row: RawTranscriptRow): SessionTranscriptEntry | undefined {
   try {
     const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+    const { _privateBusRedacted: _droppedFlag, ...cleanPayload } = payload;
     const parsed = SessionTranscriptEntrySchema.safeParse({
-      ...payload,
+      ...cleanPayload,
       id: row.id,
       seq: Number(row.seq),
       sessionId: row.session_id,
       kind: row.kind,
       timestamp:
-        typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp)
-          ? payload.timestamp
+        typeof cleanPayload.timestamp === "number" && Number.isFinite(cleanPayload.timestamp)
+          ? cleanPayload.timestamp
           : Number(row.created_at),
       ...(row.turn_index !== null ? { turnIndex: Number(row.turn_index) } : {}),
     });
@@ -202,23 +203,36 @@ export class SessionTranscriptStore {
     entry: SessionTranscriptEntry,
     scopeId?: string,
     coalesced = false,
+    redactBusPayload = false,
   ): void {
     const scope = this.resolvePublishScope(entry.sessionId, scopeId);
+    const publishedEntry: Record<string, unknown> = redactBusPayload
+      ? {
+          id: entry.id,
+          seq: entry.seq,
+          sessionId: entry.sessionId,
+          kind: entry.kind,
+          timestamp: entry.timestamp,
+          ...(entry.turnIndex !== undefined ? { turnIndex: entry.turnIndex } : {}),
+          redacted: true,
+        }
+      : (entry as unknown as Record<string, unknown>);
     this.bus.publish({
       scope,
       type: "session.transcript",
       senderId: entry.sessionId,
       payload: {
         sessionId: entry.sessionId,
-        entry: entry as unknown as Record<string, unknown>,
+        entry: publishedEntry,
         ...(coalesced ? { coalesced: true } : {}),
+        ...(redactBusPayload ? { redacted: true } : {}),
       },
     });
   }
 
   append(
     input: SessionTranscriptAppendInput,
-    opts?: { scopeId?: string; publish?: boolean },
+    opts?: { scopeId?: string; publish?: boolean; redactBusPayload?: boolean },
   ): SessionTranscriptEntry {
     const id = input.id?.trim() || `tx_${randomUUID().slice(0, 12)}`;
     const timestamp = input.timestamp ?? Date.now();
@@ -227,7 +241,9 @@ export class SessionTranscriptStore {
     const maxToolResultBytes =
       this.getRetention?.()?.maxToolResultBytes ?? DEFAULT_DB_MAX_TOOL_RESULT_BYTES;
     const body = capTranscriptBodyForStorage(input.kind, rawBody, maxToolResultBytes);
-    const payloadJson = JSON.stringify(body);
+    const storedBody =
+      opts?.redactBusPayload === true ? { ...body, _privateBusRedacted: true } : body;
+    const payloadJson = JSON.stringify(storedBody);
 
     const seq = this.db.transaction<number>(() => {
       const res = this.db.run(
@@ -255,7 +271,7 @@ export class SessionTranscriptStore {
     });
 
     if (opts?.publish !== false) {
-      this.publishTranscriptEvent(entry, opts?.scopeId, false);
+      this.publishTranscriptEvent(entry, opts?.scopeId, false, opts?.redactBusPayload === true);
     }
     return entry;
   }
@@ -464,7 +480,7 @@ export class SessionTranscriptStore {
       )
       .all(...params) as unknown as RawTranscriptRow[];
 
-    const copied: SessionTranscriptEntry[] = [];
+    const copied: Array<{ entry: SessionTranscriptEntry; redacted: boolean }> = [];
     this.db.transaction(() => {
       for (const row of rows) {
         const freshId = `tx_${randomUUID().slice(0, 12)}`;
@@ -479,22 +495,29 @@ export class SessionTranscriptStore {
           row.payload_json,
           row.created_at,
         );
+        let isPrivateRedacted = false;
+        try {
+          const parsedRow = JSON.parse(row.payload_json) as { _privateBusRedacted?: unknown };
+          isPrivateRedacted = parsedRow._privateBusRedacted === true;
+        } catch {
+          // Ignore malformed payload json.
+        }
         const decoded = decodeTranscriptRow({
           ...row,
           id: freshId,
           seq: Number(res.lastInsertRowid),
           session_id: targetSessionId,
         });
-        if (decoded) copied.push(decoded);
+        if (decoded) copied.push({ entry: decoded, redacted: isPrivateRedacted });
       }
     });
 
     if (opts?.publish) {
-      for (const entry of copied) {
-        this.publishTranscriptEvent(entry, opts.scopeId, false);
+      for (const item of copied) {
+        this.publishTranscriptEvent(item.entry, opts.scopeId, false, item.redacted);
       }
     }
-    return copied;
+    return copied.map((item) => item.entry);
   }
 
   private lookupLastUnansweredUserTurn(sessionId: string):
@@ -616,7 +639,8 @@ export class SessionTranscriptStore {
       const nextRetryCount = (decoded.retryCount ?? 0) + 1;
       const now = Date.now();
       const prevBody = JSON.parse(userRow.payload_json) as Record<string, unknown>;
-      const nextBody = {
+      const isPrivateBusRedacted = prevBody._privateBusRedacted === true;
+      const nextBody: Record<string, unknown> = {
         ...prevBody,
         retryCount: nextRetryCount,
         timestamp: now,
@@ -627,8 +651,9 @@ export class SessionTranscriptStore {
         userRow.seq,
       );
 
+      const { _privateBusRedacted: _droppedFlag, ...parseableBody } = nextBody;
       const updatedEntry = SessionTranscriptEntrySchema.parse({
-        ...nextBody,
+        ...parseableBody,
         id: userRow.id,
         seq: Number(userRow.seq),
         sessionId: userRow.session_id,
@@ -641,11 +666,18 @@ export class SessionTranscriptStore {
         turnIndex: maxTurn,
         entry: updatedEntry,
         removedSeqs,
+        isPrivateBusRedacted,
       };
     });
 
     if (result && opts?.publish !== false) {
       const scope = this.resolvePublishScope(sessionId, opts?.scopeId);
+      const publishedUpdatedEntry: Record<string, unknown> = result.isPrivateBusRedacted
+        ? {
+            ...(result.entry as unknown as Record<string, unknown>),
+            text: "[redacted private wake payload]",
+          }
+        : (result.entry as unknown as Record<string, unknown>);
       this.bus.publish({
         scope,
         type: "session.transcript_pruned",
@@ -654,11 +686,18 @@ export class SessionTranscriptStore {
           sessionId,
           turnIndex: result.turnIndex,
           removedSeqs: result.removedSeqs,
-          updatedEntry: result.entry as unknown as Record<string, unknown>,
+          updatedEntry: publishedUpdatedEntry,
+          ...(result.isPrivateBusRedacted ? { redacted: true } : {}),
         },
       });
     }
-    return result;
+    return result
+      ? {
+          turnIndex: result.turnIndex,
+          entry: result.entry,
+          removedSeqs: result.removedSeqs,
+        }
+      : undefined;
   }
 
   list(sessionId: string, opts: { afterSeq?: number; limit?: number } = {}): SessionTranscriptEntry[] {

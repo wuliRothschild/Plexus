@@ -79,6 +79,7 @@ export function bridgeTierToPermissions(tier: BridgePermissionTier): {
 
 /** Standard host CLI session environment variables mapped to canonical host names. */
 export const HOST_SESSION_ENV_VARS: ReadonlyArray<readonly [envVar: string, hostName: string]> = [
+  ["KETTU_SESSION_ID", "kettu"],
   ["CLAUDE_CODE_SESSION_ID", "claude"],
   ["CODEX_THREAD_ID", "codex"],
   ["ANTIGRAVITY_CONVERSATION_ID", "agy"],
@@ -94,6 +95,11 @@ export const HOST_SESSION_ENV_VARS: ReadonlyArray<readonly [envVar: string, host
 /** Host-specific session and notification variables stripped before spawning any child harness. */
 export const STRIP_CHILD_HOST_ENV_VARS: readonly string[] = [
   ...HOST_SESSION_ENV_VARS.map(([envVar]) => envVar),
+  "KETTU_MCP_SESSION",
+  "KETTU_PERMISSION_MODE",
+  "KETTU_HOST_URL",
+  "KETTU_API_TOKEN",
+  "KETTU_DAEMON_TOKEN",
   "PLEXUS_CALLER",
   "PLEXUS_BRIDGE_TASK_ID",
   "PLEXUS_SESSION_ID",
@@ -233,6 +239,21 @@ export function resolveCallerFromEnv(
 
   if (explicit) {
     return parseCallerIdentity(explicit);
+  }
+
+  // When running inside a Kettu MCP session, NEVER fall back to foreign host session env vars
+  // (e.g. stale ANTIGRAVITY_CONVERSATION_ID inherited from a parent shell).
+  if (env.KETTU_MCP_SESSION?.trim() === "1") {
+    const kettuSid = env.KETTU_SESSION_ID?.trim();
+    if (kettuSid) {
+      return {
+        raw: `kettu:${kettuSid}`,
+        isUser: false,
+        host: "kettu",
+        hostSessionId: kettuSid,
+      };
+    }
+    return { raw: "user", isUser: true, host: "kettu" };
   }
 
   for (const [envVar, hostName] of HOST_SESSION_ENV_VARS) {

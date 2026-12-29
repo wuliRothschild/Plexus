@@ -339,14 +339,21 @@ export type WorkflowSettingsAdjustment = z.infer<typeof WorkflowSettingsAdjustme
 
 export const ResumeRejectionCodeSchema = z.enum([
   "not_found",
+  "still_running",
   "already_running",
+  "already_completed",
   "superseded",
   "not_resumable",
   "script_missing",
   "compile_failed",
   "script_mismatch",
+  "script_changed",
+  "args_changed",
+  "model_unavailable",
+  "predecessor_invalid",
 ]);
 export type ResumeRejectionCode = z.infer<typeof ResumeRejectionCodeSchema>;
+export type ResumeRejectedCode = ResumeRejectionCode;
 
 export const SavedWorkflowMetaSchema = z
   .object({

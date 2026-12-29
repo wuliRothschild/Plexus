@@ -20,16 +20,29 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
     if (!ctx.pathname.startsWith("/api/bridge")) return false;
 
     try {
+      const authCaller = daemon.resolveAuthenticatedCaller(ctx.req, ctx.url);
+      const requestCtx = {
+        ...(authCaller.callerHost ? { callerHost: authCaller.callerHost } : {}),
+        ...(authCaller.authenticatedTaskId
+          ? { authenticatedTaskId: authCaller.authenticatedTaskId }
+          : {}),
+        ...(authCaller.authenticatedSessionId
+          ? { authenticatedSessionId: authCaller.authenticatedSessionId }
+          : {}),
+        ...(authCaller.callerConflict ? { callerConflict: authCaller.callerConflict } : {}),
+        ...(authCaller.isScopedToken ? { isScopedToken: true } : {}),
+      };
+
       if (ctx.pathname === "/api/bridge/spawn" && ctx.method === "POST") {
         const body = await ctx.readJsonBody();
-        const task = await service.spawn(body);
+        const task = await service.spawn(body, requestCtx);
         ctx.sendJson(201, { ok: true, task });
         return true;
       }
 
       if (ctx.pathname === "/api/bridge/run" && ctx.method === "POST") {
         const body = await ctx.readJsonBody();
-        const result = await service.run(body);
+        const result = await service.run(body, requestCtx);
         ctx.sendJson(200, { ok: true, ...result });
         return true;
       }
@@ -161,7 +174,7 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
       if (taskSendMatch && ctx.method === "POST") {
         const ref = decodeURIComponent(taskSendMatch[1]!);
         const body = await ctx.readJsonBody();
-        const res = await service.send(ref, body);
+        const res = await service.send(ref, body, requestCtx);
         ctx.sendJson(200, { ok: true, ...res });
         return true;
       }
@@ -179,7 +192,7 @@ export function registerBridgeRoutes(daemon: PlexusDaemon, service: BridgeServic
       if (taskForkMatch && ctx.method === "POST") {
         const ref = decodeURIComponent(taskForkMatch[1]!);
         const body = await ctx.readJsonBody();
-        const res = await service.fork(ref, body);
+        const res = await service.fork(ref, body, requestCtx);
         ctx.sendJson(201, { ok: true, ...res });
         return true;
       }

@@ -341,6 +341,8 @@ export function cleanupPlexusOwnedNativeSessionArtifacts(opts: {
 
 export interface ModelSwitchServiceDeps {
   listAdapters: () => readonly HarnessAdapter[];
+  /** Optional session-pinned adapter lookup so model switching terminates the exact prior generation. */
+  getAdapterForSession?: (sessionId: string, harnessId: string) => HarnessAdapter | undefined;
   providers: ProviderRegistryStore;
   sessions: SessionRegistryStore;
   transcripts: SessionTranscriptStore;
@@ -453,7 +455,9 @@ export class ModelSwitchService {
       await Promise.resolve(input.abortActiveTurn()).catch(() => {});
     }
     const adapters = this.deps.listAdapters();
-    const oldAdapter = adapters.find((a) => a.runtime.harnessId === prevSession.harnessId);
+    const oldAdapter =
+      this.deps.getAdapterForSession?.(prevSession.sessionId, prevSession.harnessId) ??
+      adapters.find((a) => a.runtime.harnessId === prevSession.harnessId);
     if (oldAdapter) {
       await oldAdapter.runtime.cancelSession(prevSession.sessionId).catch(() => {});
       if (oldAdapter.runtime.terminateSession) {

@@ -11,9 +11,12 @@ import {
   type InteractionRequest,
   type KanbanBoard,
   type KanbanCard,
+  type OwnerHostKind,
   type ProviderProfile,
   type SessionRecord,
   type TeamRun,
+  type WakeupStatusSummary,
+  type WorkflowOwnerView,
 } from "@plexus/protocol";
 import {
   reduceWorkflowRunsState,
@@ -38,6 +41,8 @@ export interface PendingConfirmWorkflow {
   scriptHash: string;
   name?: string;
   cwd: string;
+  ownerHost?: OwnerHostKind;
+  ownerLabel?: string;
   parentSessionId?: string;
   graph?: CreateWorkflowCausalityGraph;
   phaseNames: string[];
@@ -73,6 +78,8 @@ export interface WorkflowMetaItem {
   nodesSettled?: number;
   nodesTotal?: number;
   actorsTotal?: number;
+  owner?: WorkflowOwnerView;
+  lastWakeupStatus?: WakeupStatusSummary;
 }
 
 export type WorkflowSubView = "overview" | "canvas" | "templates";
@@ -629,6 +636,8 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
             scriptHash: a.scriptHash,
             ...(a.name ? { name: a.name } : {}),
             cwd: a.cwd,
+            ...(a.ownerHost ? { ownerHost: a.ownerHost } : {}),
+            ...(a.ownerLabel ? { ownerLabel: a.ownerLabel } : {}),
             ...(a.parentSessionId ? { parentSessionId: a.parentSessionId } : {}),
             graph: a.graph ?? a.boundedGraph,
             phaseNames: a.phaseNames ?? [],
@@ -657,6 +666,132 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
               (p.scriptHash && !p.approvalId && x.scriptHash === p.scriptHash)
             ),
         );
+      } else if (envelope.type === "workflow.approval_owner_changed") {
+        const p = envelope.payload as {
+          approvalId?: string;
+          ownerHost?: OwnerHostKind;
+          ownerLabel?: string | null;
+          ownerSessionId?: string;
+          parentSessionId?: string;
+          approval?: PendingConfirmWorkflow;
+        };
+        const resolvedParent = p.ownerSessionId ?? p.parentSessionId ?? p.approval?.parentSessionId;
+        const resolvedHost = p.ownerHost ?? p.approval?.ownerHost;
+        const hasExplicitLabel =
+          typeof p.ownerLabel === "string" && p.ownerLabel.trim().length > 0;
+        const hasApprovalLabel =
+          typeof p.approval?.ownerLabel === "string" && p.approval.ownerLabel.trim().length > 0;
+        const nextLabel =
+          p.ownerLabel === null || p.ownerLabel === ""
+            ? undefined
+            : hasExplicitLabel
+              ? p.ownerLabel!.trim()
+              : p.approval
+                ? hasApprovalLabel
+                  ? p.approval.ownerLabel!.trim()
+                  : undefined
+                : undefined;
+        if (p.approvalId) {
+          updates.pendingApprovals = s.pendingApprovals.map((item) => {
+            if (item.approvalId !== p.approvalId) return item;
+            const ownerChanged =
+              (resolvedHost !== undefined && resolvedHost !== item.ownerHost) ||
+              (resolvedParent !== undefined && resolvedParent !== item.parentSessionId);
+            const nextItem: PendingConfirmWorkflow = {
+              ...item,
+              ...(resolvedHost ? { ownerHost: resolvedHost } : {}),
+              ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+            };
+            if (nextLabel !== undefined) {
+              nextItem.ownerLabel = nextLabel;
+            } else if (p.ownerLabel === null || p.ownerLabel === "" || p.approval || ownerChanged) {
+              delete nextItem.ownerLabel;
+            }
+            return nextItem;
+          });
+        }
+      } else if (envelope.type === "workflow.owner_changed") {
+        const p = envelope.payload as {
+          runId?: string;
+          owner?: WorkflowOwnerView;
+          toOwner?: WorkflowOwnerView;
+          ownerHost?: OwnerHostKind;
+          ownerSessionId?: string;
+          ownerLabel?: string;
+          ownerVersion?: number;
+        };
+        const nextOwner: WorkflowOwnerView | undefined =
+          p.owner ??
+          p.toOwner ??
+          (p.ownerHost
+            ? {
+                host: p.ownerHost,
+                ...(p.ownerSessionId ? { sessionId: p.ownerSessionId } : {}),
+                ...(p.ownerLabel ? { label: p.ownerLabel } : {}),
+                ownerVersion: p.ownerVersion ?? 1,
+                bridgeStatus: p.ownerHost === "plexus" ? "local" : "online",
+              }
+            : undefined);
+        if (p.runId && nextOwner && !s.deletedRunIds[p.runId]) {
+          const prevMeta = s.workflowMeta[p.runId];
+          const prevWake = prevMeta?.lastWakeupStatus;
+          const nextWake =
+            prevWake &&
+            (prevWake.state === "target_missing" ||
+              prevWake.state === "offline" ||
+              prevWake.state === "dead_letter")
+              ? undefined
+              : prevWake;
+          updates.workflowMeta = {
+            ...s.workflowMeta,
+            [p.runId]: {
+              ...prevMeta,
+              owner: nextOwner,
+              lastWakeupStatus: nextWake,
+            },
+          };
+        }
+      } else if (
+        envelope.type === "wakeup.delivered" ||
+        envelope.type === "wakeup.retrying" ||
+        envelope.type === "wakeup.owner_unresolved" ||
+        envelope.type === "wakeup.target_missing" ||
+        envelope.type === "wakeup.dead_letter"
+      ) {
+        const p = envelope.payload as {
+          runId?: string;
+          wakeId?: string;
+          attempts?: number;
+          error?: string;
+          reason?: string;
+        };
+        const targetRunId =
+          p.runId ||
+          (envelope.scope.startsWith("run:") ? envelope.scope.slice("run:".length) : undefined);
+        if (targetRunId && !s.deletedRunIds[targetRunId]) {
+          const stateMap: Record<string, WakeupStatusSummary["state"]> = {
+            "wakeup.delivered": "delivered",
+            "wakeup.retrying": "retrying",
+            "wakeup.owner_unresolved": "offline",
+            "wakeup.target_missing": "target_missing",
+            "wakeup.dead_letter": "dead_letter",
+          };
+          const prevMeta = s.workflowMeta[targetRunId];
+          const errorDetail = p.error ?? p.reason;
+          updates.workflowMeta = {
+            ...s.workflowMeta,
+            [targetRunId]: {
+              ...prevMeta,
+              lastWakeupStatus: {
+                state: stateMap[envelope.type] ?? "idle",
+                ...(p.wakeId ? { lastWakeId: p.wakeId } : {}),
+                updatedAt: envelope.createdAt,
+                ...(typeof p.attempts === "number" ? { attempts: p.attempts } : {}),
+                ...(errorDetail ? { lastError: errorDetail } : {}),
+              },
+            },
+          };
+        }
       } else if (envelope.type === "workflow.deleted") {
         const p = envelope.payload as { runId?: string };
         if (p.runId) {

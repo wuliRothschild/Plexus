@@ -62,9 +62,9 @@ describe("PlexusDaemon, EventBus & MessageBroker", () => {
     daemons.push(first);
     await first.start();
 
-    const second = new PlexusDaemon({ paths, port: 0, enableLock: true });
-    await expect(second.start()).rejects.toBeInstanceOf(DaemonAlreadyRunningError);
-    await second.db.close();
+    expect(() => new PlexusDaemon({ paths, port: 0, enableLock: true })).toThrow(
+      DaemonAlreadyRunningError,
+    );
 
     await first.stop();
     // Write a stale lock claiming an unreachable PID.

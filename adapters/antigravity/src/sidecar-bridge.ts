@@ -1,12 +1,15 @@
 import { execFile } from "node:child_process";
-import { timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BusEventEnvelope, UiSurfacePlugin } from "@plexus/protocol";
+import { formatWorkflowWakeupMessage } from "@plexus/core";
+import type { HostSessionDescriptor, UiSurfacePlugin } from "@plexus/protocol";
+
+export { formatWorkflowWakeupMessage };
 
 export interface SidecarDaemonEndpoint {
   url: string;
@@ -24,94 +27,35 @@ export interface PlexusSidecarServerOptions {
   uiToken?: string;
   env?: NodeJS.ProcessEnv;
   getDaemonEndpoint?: () => SidecarDaemonEndpoint | undefined;
-  /** Invoked whenever daemon workflow events require waking the active Antigravity conversation. */
+  /** Invoked whenever Core Outbox delivers a verified Antigravity wakeup callback. */
   onWakeConversation?: (target: SidecarWakeTarget) => Promise<void> | void;
   /** Defaults to true when `onWakeConversation` or `ANTIGRAVITY_AGENTAPI_EXE` is present. */
   enableDaemonWakeup?: boolean;
-  /** Optional path to atomically persist handled daemon bus sequence cursor across Sidecar restarts. */
+  /** Heartbeat interval (ms) for refreshing Antigravity HostBridge registration (default 60s). */
+  heartbeatIntervalMs?: number;
+  /** @deprecated Unused after Core Outbox single-authority wakeup consolidation. */
   cursorFilePath?: string;
-  /** Optional read-only path to `plexus.db` for draining unacked wakeup events when daemon HTTP is offline. */
+  /** @deprecated Unused after Core Outbox single-authority wakeup consolidation. */
   dbPath?: string;
-  /** Base backoff delay (ms) for retrying failed wakeup deliveries (defaults to 2000ms). */
+  /** @deprecated Unused after Core Outbox single-authority wakeup consolidation. */
   wakeRetryBaseMs?: number;
-  /** Maximum total delivery attempts per wakeup event before dead-lettering (defaults to 10). */
+  /** @deprecated Unused after Core Outbox single-authority wakeup consolidation. */
   maxWakeAttempts?: number;
-}
-
-const WAKEUP_EVENT_KINDS = [
-  "workflow.hole-reached",
-  "workflow.hole_decision",
-  "workflow.escalation-raised",
-  "workflow.notification",
-  "workflow.approval_resolved",
-  "interaction.human_responded",
-  "group.native_wakeup",
-] as const;
-
-const WAKEUP_EVENT_KIND_SET: ReadonlySet<string> = new Set(WAKEUP_EVENT_KINDS);
-
-const WAKEUP_EVENT_KINDS_SQL = WAKEUP_EVENT_KINDS.map((k) => `'${k}'`).join(", ");
-
-interface SqliteBusRow {
-  sequence: number;
-  scope_id: string;
-  kind: string;
-  sender_id: string | null;
-  target_ids_json: string | null;
-  payload_json: string;
-  created_at: number;
-}
-
-type NodeSqliteModule = {
-  DatabaseSync: new (
-    path: string,
-    options?: { readOnly?: boolean; timeout?: number },
-  ) => {
-    prepare(sql: string): {
-      get(...params: unknown[]): unknown;
-      all(...params: unknown[]): unknown[];
-    };
-    close(): void;
-  };
-};
-
-let cachedSqliteModule: Promise<NodeSqliteModule | null> | undefined;
-
-function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
-  if (!cachedSqliteModule) {
-    const specifier = "node:sqlite";
-    cachedSqliteModule = (import(specifier) as Promise<NodeSqliteModule>).catch(() => null);
-  }
-  return cachedSqliteModule;
 }
 
 function logSidecar(message: string): void {
   process.stderr.write(`[plexus-sidecar] ${message}\n`);
 }
 
-function readWakeCursor(filePath: string): number | undefined {
-  if (!existsSync(filePath)) return undefined;
-  try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as { lastWakeSeq?: unknown };
-    return typeof raw.lastWakeSeq === "number" &&
-      Number.isFinite(raw.lastWakeSeq) &&
-      raw.lastWakeSeq >= 0
-      ? raw.lastWakeSeq
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function writeWakeCursor(filePath: string, lastWakeSeq: number): void {
-  try {
-    mkdirSync(dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ lastWakeSeq, updatedAt: Date.now() }), "utf8");
-    renameSync(tmp, filePath);
-  } catch {
-    // Non-fatal cursor persistence failure; keep streaming in memory.
-  }
+function isConversationNotFoundError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("not found") ||
+    msg.includes("unknown conversation") ||
+    msg.includes("does not exist") ||
+    msg.includes("session_not_found") ||
+    msg.includes("archived")
+  );
 }
 
 export interface PlexusSidecarServerHandle {
@@ -217,293 +161,6 @@ export function runAntigravityAgentApi(
       },
     );
   });
-}
-
-/**
- * Formats workflow lifecycle events into ZCode-parity XML notifications delivered
- * directly back into the owning Antigravity main conversation.
- */
-export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string | undefined {
-  const payload = envelope.payload ?? {};
-  const runId = typeof payload.runId === "string" ? payload.runId : "";
-  const runName = typeof payload.runName === "string" && payload.runName ? payload.runName : runId;
-
-  if (envelope.type === "workflow.hole-reached") {
-    const ev =
-      typeof payload.event === "object" && payload.event !== null
-        ? (payload.event as Record<string, unknown>)
-        : {};
-    const inst =
-      typeof ev.instance === "object" && ev.instance !== null
-        ? (ev.instance as Record<string, unknown>)
-        : undefined;
-    const siteId =
-      (typeof inst?.siteId === "string" ? inst.siteId.trim() : "") ||
-      (typeof ev.siteId === "string" ? ev.siteId.trim() : "") ||
-      (typeof payload.siteId === "string" ? payload.siteId.trim() : "");
-    const name =
-      (typeof ev.name === "string" ? ev.name.trim() : "") ||
-      (typeof payload.name === "string" ? payload.name.trim() : "") ||
-      siteId;
-    const prompt = typeof ev.prompt === "string" ? ev.prompt.trim() : "";
-    if (!runId || !siteId) return undefined;
-    return [
-      `<workflow-hole run_id="${runId}" run_name="${runName}" hole_site_id="${siteId}" name="${name}">`,
-      `工作流「${runName}」已到达确认节点「${name || siteId}」，等待主代理整理说明并交由用户确认。`,
-      ...(prompt ? [`内部提示：${prompt}`] : []),
-      `先调用 plexus_workflow(action: "status", runId: "${runId}") 查看已完成阶段的结果，再整理为简明清晰的 Markdown 说明与选项（不要暴露内部文件路径、标识符或工程实现细节），调用 plexus_message(action: "request_decision", runId: "${runId}", holeSiteId: "${siteId}", title: "${name || siteId}", prompt: "...", options: [...]) 推送至「待我处理」。`,
-      `收到用户回复后，再调用 plexus_workflow(action: "fill_hole", runId: "${runId}", holeSiteId: "${siteId}", body: "...") 填入后续脚本继续运行。`,
-      `</workflow-hole>`,
-    ].join("\n");
-  }
-
-  if (envelope.type === "workflow.hole_decision") {
-    const siteId = typeof payload.siteId === "string" ? payload.siteId.trim() : "";
-    const decision = typeof payload.decision === "string" ? payload.decision.trim() : "";
-    const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
-    if (!runId || !siteId || !decision) return undefined;
-    return [
-      `<workflow-hole-decision run_id="${runId}" run_name="${runName}" hole_site_id="${siteId}">`,
-      `用户在 Plexus 界面对节点 ${siteId} 提交了确认意见：`,
-      decision,
-      ...(reason && reason !== decision ? [`补充说明：${reason}`] : []),
-      "",
-      `请据此编写后续脚本，并调用 plexus_workflow(action: "fill_hole", runId: "${runId}", holeSiteId: "${siteId}", body: "...") 原位继续运行（不要新建 run）。`,
-      `</workflow-hole-decision>`,
-    ].join("\n");
-  }
-
-  if (envelope.type === "workflow.escalation-raised") {
-    const ev =
-      typeof payload.event === "object" && payload.event !== null
-        ? (payload.event as Record<string, unknown>)
-        : {};
-    const qid =
-      (typeof ev.qid === "string" ? ev.qid.trim() : "") ||
-      (typeof payload.qid === "string" ? payload.qid.trim() : "");
-    const actorName = typeof ev.actorName === "string" && ev.actorName ? ev.actorName : "subagent";
-    const question =
-      (typeof ev.question === "string" ? ev.question : "") ||
-      (typeof payload.question === "string" ? payload.question : "");
-    const context =
-      (typeof ev.context === "string" ? ev.context : "") ||
-      (typeof payload.context === "string" ? payload.context : "");
-    if (!qid || !question) return undefined;
-    return [
-      `<workflow-escalation run_id="${runId}" run_name="${runName}" qid="${qid}" actor="${actorName}">`,
-      `子代理「${actorName}」发起升级询问（qid=${qid}）：`,
-      question,
-      ...(context ? [`上下文：${context}`] : []),
-      `请通过 plexus_message(action: "reply", qid: "${qid}", answer: "...") 回复该子代理。`,
-      `</workflow-escalation>`,
-    ].join("\n");
-  }
-
-  if (envelope.type === "workflow.notification" && payload.kind === "settled") {
-    const status = typeof payload.status === "string" ? payload.status : "";
-    const reason = typeof payload.reason === "string" ? payload.reason : "";
-    if (!runId || !status) return undefined;
-    if (status === "stopped" && reason === "superseded") return undefined;
-
-    if (status === "stopped") {
-      const stopReason = reason || "stopped";
-      const stopSource =
-        typeof payload.stopSource === "string" && payload.stopSource.trim()
-          ? payload.stopSource.trim()
-          : undefined;
-      const sourceAttr = stopSource ? ` source="${stopSource.replace(/"/g, "&quot;")}"` : "";
-      const sourceLine = stopSource ? `触发来源：${stopSource}` : undefined;
-      const errObj =
-        typeof payload.error === "object" && payload.error !== null
-          ? (payload.error as Record<string, unknown>)
-          : undefined;
-      const errMsg = typeof errObj?.message === "string" ? errObj.message : undefined;
-      if (stopReason === "provider") {
-        return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="provider"${sourceAttr}>`,
-          `工作流「${runName}」因外部提供方异常已安全自动暂停（已完成阶段结果已保留）：`,
-          ...(sourceLine ? [sourceLine] : []),
-          `原因：${errMsg ?? "模型额度耗尽、网络连接中断或上游服务暂不可用"}`,
-          `请告知用户检查账户额度、切换账号或恢复网络后，在 Plexus 界面点击「恢复并重试」或由你调用 plexus_workflow(action: "resume", runId: "${runId}") 无损续跑。`,
-          `</workflow-stopped>`,
-        ].join("\n");
-      }
-      if (stopReason === "user") {
-        return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="user"${sourceAttr}>`,
-          `工作流「${runName}」已被用户手动暂停/中止（已完成节点成果与原生会话现场均已保留）。`,
-          ...(sourceLine ? [sourceLine] : []),
-          ...(errMsg ? [`原因：${errMsg}`] : []),
-          `如需从断点无损恢复，可在 Plexus 界面点击「恢复继续」或由你调用 plexus_workflow(action: "resume", runId: "${runId}")。`,
-          `</workflow-stopped>`,
-        ].join("\n");
-      }
-      if (stopReason === "interrupted") {
-        return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="interrupted"${sourceAttr}>`,
-          `工作流「${runName}」因守护进程中断/重启而自动安全暂停（已完成节点与原生会话现场均已保留）。`,
-          ...(sourceLine ? [sourceLine] : []),
-          ...(errMsg ? [`详情：${errMsg}`] : []),
-          `如需从断点无损恢复，可在 Plexus 界面点击「恢复继续」或由你调用 plexus_workflow(action: "resume", runId: "${runId}")。`,
-          `</workflow-stopped>`,
-        ].join("\n");
-      }
-      if (stopReason === "model") {
-        return [
-          `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="model"${sourceAttr}>`,
-          `工作流「${runName}」已由代理/模型指令暂停（已完成节点已保留）。`,
-          ...(sourceLine ? [sourceLine] : []),
-          ...(errMsg ? [`原因：${errMsg}`] : []),
-          `如需继续执行，请调用 plexus_workflow(action: "resume", runId: "${runId}") 无损续跑。`,
-          `</workflow-stopped>`,
-        ].join("\n");
-      }
-      return [
-        `<workflow-stopped run_id="${runId}" run_name="${runName}" reason="${stopReason}"${sourceAttr}>`,
-        `工作流「${runName}」已暂停（reason=${stopReason}）。${sourceLine ? `\n${sourceLine}` : ""}${errMsg ? `\n详情：${errMsg}` : ""}`,
-        `如需从断点继续执行，请调用 plexus_workflow(action: "resume", runId: "${runId}")。`,
-        `</workflow-stopped>`,
-      ].join("\n");
-    }
-
-    const artifactPreview =
-      payload.artifact !== undefined
-        ? typeof payload.artifact === "string"
-          ? payload.artifact
-          : JSON.stringify(payload.artifact, null, 2)
-        : undefined;
-    const errObj =
-      typeof payload.error === "object" && payload.error !== null
-        ? (payload.error as Record<string, unknown>)
-        : undefined;
-    const errMsg = typeof errObj?.message === "string" ? errObj.message : undefined;
-    return [
-      `<workflow-result run_id="${runId}" run_name="${runName}" status="${status}"${reason ? ` reason="${reason}"` : ""}>`,
-      status === "completed"
-        ? `工作流「${runName}」已执行完成。${artifactPreview ? `\n最终产物：\n${artifactPreview.slice(0, 4000)}` : ""}`
-        : `工作流「${runName}」已结束（status=${status}${reason ? `, reason=${reason}` : ""}）。${errMsg ? `\n详情：${errMsg}` : ""}`,
-      `</workflow-result>`,
-    ].join("\n");
-  }
-
-  if (envelope.type === "workflow.approval_resolved") {
-    const approvalId = typeof payload.approvalId === "string" ? payload.approvalId : "";
-    const approved = payload.approved === true;
-    const resolvedRunId = typeof payload.runId === "string" ? payload.runId : "";
-    if (!approvalId) return undefined;
-    if (approved && !resolvedRunId) return undefined;
-    const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
-    const label = runName || approvalId;
-    return [
-      `<workflow-approval approval_id="${approvalId}" approved="${approved ? "true" : "false"}"${resolvedRunId ? ` run_id="${resolvedRunId}"` : ""}>`,
-      approved
-        ? `用户在 Plexus 界面已批准并启动工作流「${label}」（runId=${resolvedRunId}）。`
-        : `用户在 Plexus 界面拒绝了工作流审批「${label}」${reason ? `（原因：${reason}）` : ""}。`,
-      `</workflow-approval>`,
-    ].join("\n");
-  }
-
-  if (envelope.type === "interaction.human_responded") {
-    const interaction =
-      typeof payload.interaction === "object" && payload.interaction !== null
-        ? (payload.interaction as Record<string, unknown>)
-        : {};
-    const decisionObj =
-      typeof payload.decision === "object" && payload.decision !== null
-        ? (payload.decision as Record<string, unknown>)
-        : {};
-    const interactionId =
-      typeof interaction.interactionId === "string" ? interaction.interactionId : "";
-    const title = typeof interaction.title === "string" ? interaction.title : interactionId;
-    const summaryLabel =
-      typeof interaction.summaryLabel === "string" ? interaction.summaryLabel : "";
-    const interRunId = typeof interaction.runId === "string" ? interaction.runId : runId;
-    const outcome = typeof decisionObj.outcome === "string" ? decisionObj.outcome : "answered";
-    const label = typeof decisionObj.label === "string" ? decisionObj.label.trim() : "";
-    const value = typeof decisionObj.value === "string" ? decisionObj.value.trim() : "";
-    const text = typeof decisionObj.text === "string" ? decisionObj.text.trim() : "";
-    const reason = typeof decisionObj.reason === "string" ? decisionObj.reason.trim() : "";
-    const choicePart = label ? (value && value !== label ? `${label} (${value})` : label) : value;
-    const notePart = text || reason;
-    const summary =
-      choicePart && notePart && notePart !== choicePart
-        ? `${choicePart}\n补充说明：${notePart}`
-        : choicePart || notePart || outcome;
-    if (!interactionId || !summary) return undefined;
-    return [
-      `<interaction-decision interaction_id="${interactionId}"${interRunId ? ` run_id="${interRunId}"` : ""} outcome="${outcome}">`,
-      `用户在 Plexus「待我处理」回复了确认项「${title}」${summaryLabel ? `（${summaryLabel}）` : ""}：`,
-      summary,
-      `请据此继续执行。`,
-      `</interaction-decision>`,
-    ].join("\n");
-  }
-
-  if (envelope.type === "group.native_wakeup") {
-    const groupId = typeof payload.groupId === "string" ? payload.groupId.trim() : "";
-    const groupName = typeof payload.groupName === "string" && payload.groupName ? payload.groupName : groupId;
-    const boardId = typeof payload.boardId === "string" ? payload.boardId.trim() : "";
-    const channel = typeof payload.channel === "string" && payload.channel ? payload.channel : "main";
-    const seq = typeof payload.seq === "number" ? payload.seq : 0;
-    const fromAlias = typeof payload.fromAlias === "string" && payload.fromAlias ? payload.fromAlias : "用户";
-    const targetAlias = typeof payload.targetAlias === "string" && payload.targetAlias ? payload.targetAlias : "member";
-    const body = typeof payload.body === "string" ? payload.body : "";
-    const roster = Array.isArray(payload.roster)
-      ? payload.roster.filter((item): item is string => typeof item === "string")
-      : [];
-    const skills = Array.isArray(payload.skills)
-      ? payload.skills.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-      : [];
-    const images = Array.isArray(payload.images)
-      ? payload.images.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
-      : [];
-    const files = Array.isArray(payload.files)
-      ? payload.files.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
-      : [];
-    if (!groupId || (!body.trim() && images.length === 0 && files.length === 0)) return undefined;
-
-    const attachmentLines: string[] = [];
-    if (skills.length > 0) {
-      attachmentLines.push(`调用 Skill：${skills.map((s) => `/${s}`).join("、")}`);
-    }
-    if (images.length > 0) {
-      attachmentLines.push(
-        `附带图片（可用 read_file 直接查看）：`,
-        ...images.map((img, i) => {
-          const name = typeof img.name === "string" ? img.name : `image-${i + 1}`;
-          const mime = typeof img.mimeType === "string" ? img.mimeType : "image/*";
-          const filePath = typeof img.path === "string" ? img.path : "";
-          return `  - ${name} (${mime})${filePath ? ` -> ${filePath}` : ""}`;
-        }),
-      );
-    }
-    if (files.length > 0) {
-      attachmentLines.push(
-        `附带文件（可用 read_file 直接查看）：`,
-        ...files.map((f, i) => {
-          const name = typeof f.name === "string" ? f.name : `file-${i + 1}`;
-          const mime = typeof f.mimeType === "string" ? f.mimeType : "";
-          const filePath = typeof f.path === "string" ? f.path : "";
-          return `  - ${name}${mime ? ` (${mime})` : ""}${filePath ? ` -> ${filePath}` : ""}`;
-        }),
-      );
-    }
-
-    return [
-      `<plexus-group-message group_id="${groupId}" group_name="${groupName}"${boardId ? ` board_id="${boardId}"` : ""} channel="${channel}" seq="${seq}" from="${fromAlias}" to="@${targetAlias}">`,
-      ...(roster.length > 0 ? [`群成员：${roster.join("、")}`] : []),
-      ...(boardId ? [`共享看板：${boardId}（可用 plexus_kanban 读写任务卡片；需要拆分并行子任务时可用 plexus_bridge 派发隔离子代理）`] : []),
-      "",
-      `来自 ${fromAlias} 的群消息（#${seq} · #${channel}）：`,
-      body.trim() ? body : "（仅附件消息）",
-      ...(attachmentLines.length > 0 ? ["", ...attachmentLines] : []),
-      "",
-      `你完整保留当前会话的全部原生权限与能力。请直接协作处理后，通过 plexus_group(action: "post", groupId: "${groupId}", channel: "${channel}", fromKind: "member", fromAlias: "${targetAlias}", body: "...") 在群内回复（支持 @成员、@全体 或 @#频道 继续协同）。`,
-      `</plexus-group-message>`,
-    ].join("\n");
-  }
-
-  return undefined;
 }
 
 /**
@@ -1040,10 +697,137 @@ export async function startPlexusSidecarServer(
     return Boolean(provided && tokensEqual(uiToken, provided));
   };
 
+  const callbackToken = randomBytes(24).toString("hex");
+  const deliveredWakeIds = new Set<string>();
+  const knownSessions = new Map<string, HostSessionDescriptor>();
+  let activeCwd = env.ANTIGRAVITY_WORKSPACE_CWD?.trim() || "";
+  const rememberSession = (convId: string, cwd?: string, title?: string) => {
+    const id = convId.trim();
+    if (!id) return;
+    const prev = knownSessions.get(id);
+    knownSessions.set(id, {
+      sessionId: id,
+      hostKind: "antigravity",
+      ...(title?.trim() ? { title: title.trim() } : prev?.title ? { title: prev.title } : {}),
+      ...(cwd?.trim() ? { cwd: cwd.trim() } : prev?.cwd ? { cwd: prev.cwd } : activeCwd ? { cwd: activeCwd } : {}),
+      origin: "native",
+      updatedAt: Date.now(),
+    });
+  };
+  if (activeConversationId) {
+    rememberSession(activeConversationId, activeCwd || undefined);
+  }
+
+  const isCallbackAuthorized = (req: IncomingMessage): boolean => {
+    const rawAuth = req.headers.authorization;
+    const header = Array.isArray(rawAuth) ? rawAuth[0] : rawAuth;
+    if (!header || !header.startsWith("Bearer ")) return false;
+    const candidate = header.slice("Bearer ".length).trim();
+    return Boolean(candidate && tokensEqual(callbackToken, candidate));
+  };
+
   const server = createServer(async (req, res) => {
     const portNum = (server.address() as AddressInfo | null)?.port ?? requestedPort;
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${portNum}`);
     const daemon = options.getDaemonEndpoint?.();
+
+    // Callback Endpoint 1: Loopback Bearer-authenticated wakeup receiver driven exclusively by Core Outbox.
+    if (req.method === "POST" && url.pathname === "/plexus/wakeup") {
+      if (!isCallbackAuthorized(req)) {
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Unauthorized callback token" }));
+        return;
+      }
+      try {
+        const body = await readJsonRequestBody(req);
+        const ownerHost = typeof body.ownerHost === "string" ? body.ownerHost.trim().toLowerCase() : "";
+        if (ownerHost !== "antigravity") {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "owner_host_mismatch",
+              error: `Antigravity sidecar refuses wakeups for non-antigravity host "${ownerHost || "missing"}"`,
+            }),
+          );
+          return;
+        }
+        // Strictly require explicit sessionId — NEVER fall back to activeConversationId or ANTIGRAVITY_CONVERSATION_ID.
+        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        const message = typeof body.message === "string" ? body.message : "";
+        if (!sessionId || !message.trim()) {
+          res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "invalid_wakeup_payload",
+              error: "Both explicit sessionId and non-empty message are required",
+            }),
+          );
+          return;
+        }
+        const wakeIdHeader = req.headers["x-plexus-wake-id"];
+        const wakeId =
+          (Array.isArray(wakeIdHeader) ? wakeIdHeader[0] : wakeIdHeader)?.trim() ||
+          (typeof body.wakeId === "string" ? body.wakeId.trim() : "");
+        if (wakeId && deliveredWakeIds.has(wakeId)) {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, duplicate: true, wakeId }));
+          return;
+        }
+        const metaObj =
+          body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : undefined;
+        const explicitProjectId =
+          typeof metaObj?.projectId === "string" && metaObj.projectId.trim()
+            ? metaObj.projectId.trim()
+            : undefined;
+        await wakeHandler({
+          conversationId: sessionId,
+          message,
+          ...(explicitProjectId ? { projectId: explicitProjectId } : {}),
+        });
+        if (wakeId) {
+          deliveredWakeIds.add(wakeId);
+          if (deliveredWakeIds.size > 512) {
+            const oldest = deliveredWakeIds.values().next().value;
+            if (oldest !== undefined) deliveredWakeIds.delete(oldest);
+          }
+        }
+        logSidecar(`Delivered Core wakeup wakeId=${wakeId || "none"} target=${sessionId}`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, wakeId: wakeId || null, sessionId }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isConversationNotFoundError(err)) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, code: "session_not_found", error: msg }));
+          return;
+        }
+        res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, code: "delivery_failed", error: msg }));
+      }
+      return;
+    }
+
+    // Callback Endpoint 2: Loopback Bearer-authenticated health check for HostBridgeRegistry.
+    if (req.method === "GET" && url.pathname === "/plexus/health") {
+      if (!isCallbackAuthorized(req)) {
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Unauthorized callback token" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          hostKind: "antigravity",
+          sessionCount: knownSessions.size,
+        }),
+      );
+      return;
+    }
 
     if (req.method === "GET" && url.pathname === "/preload.js") {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
@@ -1136,6 +920,16 @@ export async function startPlexusSidecarServer(
         activeProjectId = data.projectId.trim();
         if (activeConversationId) projectCache.set(activeConversationId, activeProjectId);
       }
+      if (typeof data.cwd === "string" && data.cwd.trim()) {
+        activeCwd = data.cwd.trim();
+      }
+      if (activeConversationId) {
+        rememberSession(
+          activeConversationId,
+          typeof data.cwd === "string" ? data.cwd : undefined,
+          typeof data.title === "string" ? data.title : undefined,
+        );
+      }
       if (daemon && (activeConversationId || typeof data.cwd === "string")) {
         void postDaemonJson(daemon, "/api/host/context", {
           harnessId: "antigravity",
@@ -1157,6 +951,7 @@ export async function startPlexusSidecarServer(
             ? { appDataDir: env.ANTIGRAVITY_APP_DATA_DIR.trim() }
             : {}),
         }).catch(() => {});
+        void syncBridgeSessionsToCore(daemon).catch(() => {});
       }
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ ok: true, conversationId: activeConversationId || null }));
@@ -1316,451 +1111,23 @@ export async function startPlexusSidecarServer(
   });
 
   const boundPort = (server.address() as AddressInfo).port;
-
-  let wakeupStopped = false;
-  let wakeupAbort: AbortController | undefined;
-  let wakeupRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  let failedWakeRetryTimer: ReturnType<typeof setTimeout> | undefined;
-  let sqliteDrainInFlight = false;
-  let lastSseConnected: boolean | undefined;
-
-  const deliveredWakeSeqs = new Set<number>();
-  const pendingFailedWakeups = new Map<
-    number,
-    { envelope: BusEventEnvelope; targetConvId: string; message: string; attempts: number; nextRetryAt: number }
-  >();
-  let ackedSeq: number | undefined;
-  let streamSeq: number | undefined;
-  let lastPersistedSeq: number | undefined;
-  let nonWakeupSincePersist = 0;
-  let retryDelayMs = 1000;
-
-  const wakeRetryBaseMs = Math.max(10, Math.trunc(options.wakeRetryBaseMs ?? 2_000));
-  const maxWakeAttempts = Math.max(1, Math.trunc(options.maxWakeAttempts ?? 10));
-  const inlineBurstAttempts = Math.min(3, maxWakeAttempts);
-  const inlineBurstDelays =
-    wakeRetryBaseMs < 250 ? [Math.max(5, Math.floor(wakeRetryBaseMs / 2)), wakeRetryBaseMs] : [250, 750];
-
-  const markDeliveredSeq = (seq: number) => {
-    deliveredWakeSeqs.add(seq);
-    if (deliveredWakeSeqs.size > 512) {
-      const oldest = deliveredWakeSeqs.values().next().value;
-      if (oldest !== undefined) deliveredWakeSeqs.delete(oldest);
-    }
-  };
-
-  const persistCursorIfAdvanced = (force = false) => {
-    if (!options.cursorFilePath || ackedSeq === undefined) return;
-    if (lastPersistedSeq !== undefined && ackedSeq <= lastPersistedSeq && !force) return;
-    writeWakeCursor(options.cursorFilePath, ackedSeq);
-    lastPersistedSeq = ackedSeq;
-    nonWakeupSincePersist = 0;
-  };
-
-  const resetForDatabaseEpoch = (headSeq: number) => {
-    deliveredWakeSeqs.clear();
-    pendingFailedWakeups.clear();
-    if (failedWakeRetryTimer) {
-      clearTimeout(failedWakeRetryTimer);
-      failedWakeRetryTimer = undefined;
-    }
-    ackedSeq = headSeq;
-    streamSeq = headSeq;
-    persistCursorIfAdvanced(true);
-  };
-
-  const recomputeAckedSeq = (forcePersist = false) => {
-    if (streamSeq === undefined) return;
-    let nextAck = streamSeq;
-    if (pendingFailedWakeups.size > 0) {
-      let minPending = Number.POSITIVE_INFINITY;
-      for (const seq of pendingFailedWakeups.keys()) {
-        if (seq < minPending) minPending = seq;
-      }
-      nextAck = Math.min(nextAck, Math.max(0, minPending - 1));
-    }
-    if (ackedSeq === undefined || nextAck > ackedSeq) {
-      ackedSeq = nextAck;
-      if (forcePersist || nonWakeupSincePersist >= 50) {
-        persistCursorIfAdvanced();
-      }
-    } else if (forcePersist) {
-      persistCursorIfAdvanced();
-    }
-  };
-
-  const resolveWakeTarget = (envelope: BusEventEnvelope): string => {
-    const payload = envelope.payload ?? {};
-    const explicitTargetConv =
-      typeof payload.targetConversationId === "string" ? payload.targetConversationId.trim() : "";
-    if (explicitTargetConv) {
-      return explicitTargetConv;
-    }
-    const interaction =
-      typeof payload.interaction === "object" && payload.interaction !== null
-        ? (payload.interaction as Record<string, unknown>)
-        : undefined;
-    const rawParent =
-      (typeof payload.parentSessionId === "string" ? payload.parentSessionId.trim() : "") ||
-      (typeof interaction?.parentSessionId === "string"
-        ? interaction.parentSessionId.trim()
-        : "");
-    return rawParent && !rawParent.startsWith("team_")
-      ? rawParent
-      : activeConversationId || env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
-  };
-
-  const scheduleFailedWakeRetry = () => {
-    if (wakeupStopped || pendingFailedWakeups.size === 0) return;
-    if (failedWakeRetryTimer) {
-      clearTimeout(failedWakeRetryTimer);
-      failedWakeRetryTimer = undefined;
-    }
-    const now = Date.now();
-    let earliest = Number.POSITIVE_INFINITY;
-    for (const item of pendingFailedWakeups.values()) {
-      if (item.nextRetryAt < earliest) earliest = item.nextRetryAt;
-    }
-    const waitMs = Math.max(10, earliest - now);
-    failedWakeRetryTimer = setTimeout(() => {
-      failedWakeRetryTimer = undefined;
-      void retryDueWakeups();
-    }, waitMs);
-    failedWakeRetryTimer.unref?.();
-  };
-
-  const attemptWakeDelivery = async (
-    seq: number,
-    envelope: BusEventEnvelope,
-    targetConvId: string,
-    message: string,
-    priorAttempts: number,
-    burstSize: number,
-  ): Promise<boolean> => {
-    let attempts = priorAttempts;
-    let lastError = "Unknown error";
-    const maxThisPass = Math.min(maxWakeAttempts, priorAttempts + burstSize);
-
-    while (attempts < maxThisPass) {
-      if (wakeupStopped) return false;
-      const passIndex = attempts - priorAttempts;
-      if (passIndex > 0) {
-        const delay = inlineBurstDelays[passIndex - 1] ?? inlineBurstDelays[inlineBurstDelays.length - 1] ?? 250;
-        await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, delay));
-        if (wakeupStopped) return false;
-      }
-      attempts += 1;
-      try {
-        const envelopeProjectId =
-          typeof envelope.payload?.projectId === "string" && envelope.payload.projectId.trim()
-            ? envelope.payload.projectId.trim()
-            : undefined;
-        const resolvedProjectId = envelopeProjectId ?? activeProjectId;
-        await wakeHandler({
-          conversationId: targetConvId,
-          message,
-          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
-        });
-        pendingFailedWakeups.delete(seq);
-        markDeliveredSeq(seq);
-        recomputeAckedSeq(true);
-        logSidecar(`Delivered wakeup seq=${seq} type=${envelope.type} target=${targetConvId}`);
-        return true;
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    if (attempts >= maxWakeAttempts) {
-      pendingFailedWakeups.delete(seq);
-      markDeliveredSeq(seq);
-      recomputeAckedSeq(true);
-      logSidecar(
-        `Dead-lettered wakeup seq=${seq} type=${envelope.type} target=${targetConvId} after ${attempts}/${maxWakeAttempts} attempts: ${lastError}`,
-      );
-      return false;
-    }
-
-    const backoffPower = Math.max(0, attempts - inlineBurstAttempts);
-    const delayMs = Math.min(30_000, Math.round(wakeRetryBaseMs * Math.pow(2, backoffPower)));
-    pendingFailedWakeups.set(seq, {
-      envelope,
-      targetConvId,
-      message,
-      attempts,
-      nextRetryAt: Date.now() + delayMs,
-    });
-    logSidecar(
-      `Failed wakeup seq=${seq} type=${envelope.type} target=${targetConvId} (attempt ${attempts}/${maxWakeAttempts}, retry in ${delayMs}ms): ${lastError}`,
-    );
-    scheduleFailedWakeRetry();
-    return false;
-  };
-
-  const retryDueWakeups = async (forceAll = false) => {
-    if (wakeupStopped || pendingFailedWakeups.size === 0) return;
-    const now = Date.now();
-    const due = [...pendingFailedWakeups.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .filter(([, item]) => forceAll || item.nextRetryAt <= now);
-    for (const [seq, item] of due) {
-      if (wakeupStopped) return;
-      if (!pendingFailedWakeups.has(seq)) continue;
-      await attemptWakeDelivery(seq, item.envelope, item.targetConvId, item.message, item.attempts, 1);
-    }
-    if (pendingFailedWakeups.size > 0) {
-      scheduleFailedWakeRetry();
-    }
-  };
-
-  const scheduleWakeupRetry = () => {
-    if (wakeupStopped) return;
-    if (wakeupRetryTimer) clearTimeout(wakeupRetryTimer);
-    const delay = retryDelayMs;
-    retryDelayMs = Math.min(5000, Math.round(retryDelayMs * 1.8));
-    wakeupRetryTimer = setTimeout(() => {
-      void connectAndStreamWakeup();
-    }, delay);
-    wakeupRetryTimer.unref?.();
-  };
-
+  const bridgeId = `antigravity-sidecar-${process.pid}-${boundPort}`;
+  const heartbeatIntervalMs = Math.max(5_000, Math.trunc(options.heartbeatIntervalMs ?? 60_000));
   const shouldEnableWakeup =
     options.enableDaemonWakeup ?? Boolean(options.onWakeConversation || env.ANTIGRAVITY_AGENTAPI_EXE?.trim());
 
-  const dispatchBusEnvelope = async (envelope: BusEventEnvelope) => {
-    const seq = envelope.sequence;
-    if (!Number.isFinite(seq) || seq < 0) return;
+  let stopped = false;
+  let registered = false;
+  let bridgeEpoch = 0;
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let retryRegisterTimer: ReturnType<typeof setTimeout> | undefined;
 
-    if (deliveredWakeSeqs.has(seq)) {
-      streamSeq = Math.max(streamSeq ?? 0, seq);
-      recomputeAckedSeq();
-      return;
-    }
-
-    const existingPending = pendingFailedWakeups.get(seq);
-    if (existingPending) {
-      streamSeq = Math.max(streamSeq ?? 0, seq);
-      if (Date.now() >= existingPending.nextRetryAt) {
-        await attemptWakeDelivery(
-          seq,
-          existingPending.envelope,
-          existingPending.targetConvId,
-          existingPending.message,
-          existingPending.attempts,
-          1,
-        );
-      }
-      return;
-    }
-
-    if (ackedSeq !== undefined && seq <= ackedSeq) return;
-
-    streamSeq = Math.max(streamSeq ?? 0, seq);
-    const message = formatWorkflowWakeupMessage(envelope);
-    if (!message) {
-      if (WAKEUP_EVENT_KIND_SET.has(envelope.type)) {
-        logSidecar(
-          `Skipped wakeup seq=${seq} type=${envelope.type}: formatted message is empty (payload=${JSON.stringify(envelope.payload ?? {}).slice(0, 240)})`,
-        );
-      }
-      nonWakeupSincePersist += 1;
-      recomputeAckedSeq();
-      return;
-    }
-
-    const targetConvId = resolveWakeTarget(envelope);
-    if (!targetConvId) {
-      if (WAKEUP_EVENT_KIND_SET.has(envelope.type)) {
-        logSidecar(
-          `Skipped wakeup seq=${seq} type=${envelope.type}: no target conversationId resolved`,
-        );
-      }
-      nonWakeupSincePersist += 1;
-      recomputeAckedSeq();
-      return;
-    }
-
-    await attemptWakeDelivery(seq, envelope, targetConvId, message, 0, inlineBurstAttempts);
-  };
-
-  const drainOfflineWakeupsFromSqlite = async (): Promise<void> => {
-    if (wakeupStopped || sqliteDrainInFlight || !options.dbPath || !existsSync(options.dbPath)) return;
-    sqliteDrainInFlight = true;
-    try {
-      const sqlite = await loadNodeSqlite();
-      if (!sqlite || wakeupStopped) return;
-      let maxSeq = 0;
-      let rows: SqliteBusRow[] = [];
-      const db = new sqlite.DatabaseSync(options.dbPath, { readOnly: true, timeout: 1000 });
-      try {
-        const head = db.prepare(`SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM plexus_bus_events`).get() as
-          | { max_seq?: number }
-          | undefined;
-        maxSeq = typeof head?.max_seq === "number" && Number.isFinite(head.max_seq) ? head.max_seq : 0;
-
-        if (ackedSeq === undefined) {
-          const savedSeq = options.cursorFilePath ? readWakeCursor(options.cursorFilePath) : undefined;
-          if (savedSeq !== undefined) {
-            ackedSeq = Math.min(savedSeq, maxSeq);
-            streamSeq = ackedSeq;
-            lastPersistedSeq = savedSeq <= maxSeq ? savedSeq : undefined;
-            if (savedSeq > maxSeq) persistCursorIfAdvanced(true);
-          } else {
-            // Fresh install with no persisted cursor: start from current DB head so historical runs never spam.
-            ackedSeq = maxSeq;
-            streamSeq = maxSeq;
-            persistCursorIfAdvanced(true);
-            return;
-          }
-        } else if (maxSeq < ackedSeq) {
-          resetForDatabaseEpoch(maxSeq);
-          return;
-        }
-
-        if (maxSeq <= ackedSeq) return;
-        rows = db
-          .prepare(
-            `SELECT sequence, scope_id, kind, sender_id, target_ids_json, payload_json, created_at
-             FROM plexus_bus_events
-             WHERE sequence > ? AND kind IN (${WAKEUP_EVENT_KINDS_SQL})
-             ORDER BY sequence ASC
-             LIMIT 100`,
-          )
-          .all(ackedSeq) as SqliteBusRow[];
-      } finally {
-        db.close();
-      }
-
-      for (const row of rows) {
-        if (wakeupStopped) return;
-        let payload: Record<string, unknown>;
-        try {
-          const parsed = JSON.parse(row.payload_json);
-          payload = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
-        } catch {
-          continue;
-        }
-        let targetIds: string[] | undefined;
-        if (row.target_ids_json) {
-          try {
-            const parsedTargets = JSON.parse(row.target_ids_json);
-            if (Array.isArray(parsedTargets)) {
-              targetIds = parsedTargets.filter((item): item is string => typeof item === "string");
-            }
-          } catch {
-            // Ignore malformed target_ids_json.
-          }
-        }
-        await dispatchBusEnvelope({
-          sequence: row.sequence,
-          createdAt: row.created_at,
-          scope: row.scope_id,
-          type: row.kind,
-          ...(row.sender_id ? { senderId: row.sender_id } : {}),
-          ...(targetIds ? { targetIds } : {}),
-          payload,
-        });
-      }
-
-      if (rows.length < 100 && maxSeq > (streamSeq ?? 0)) {
-        streamSeq = maxSeq;
-      }
-      recomputeAckedSeq(true);
-    } catch {
-      // Read-only fallback is best-effort (e.g. DB initializing/busy); next poll will retry.
-    } finally {
-      sqliteDrainInFlight = false;
-    }
-  };
-
-  const connectAndStreamWakeup = async () => {
-    if (wakeupStopped) return;
-    const daemon = options.getDaemonEndpoint?.();
-    if (!daemon) {
-      if (lastSseConnected !== false) {
-        lastSseConnected = false;
-        logSidecar("Daemon endpoint unavailable; polling offline SQLite fallback and waiting for daemon.");
-      }
-      await drainOfflineWakeupsFromSqlite();
-      scheduleWakeupRetry();
-      return;
-    }
-
-    const health = await fetchDaemonJson(daemon, "/api/health");
-    const latestSeq =
-      health && typeof health.latestSequence === "number" ? health.latestSequence : undefined;
-
-    if (ackedSeq === undefined) {
-      const savedSeq = options.cursorFilePath ? readWakeCursor(options.cursorFilePath) : undefined;
-      if (savedSeq !== undefined) {
-        ackedSeq = latestSeq !== undefined ? Math.min(savedSeq, latestSeq) : savedSeq;
-        streamSeq = ackedSeq;
-        if (latestSeq !== undefined && savedSeq > latestSeq) {
-          persistCursorIfAdvanced(true);
-        } else {
-          lastPersistedSeq = savedSeq;
-        }
-      } else if (latestSeq !== undefined) {
-        ackedSeq = latestSeq;
-        streamSeq = latestSeq;
-        persistCursorIfAdvanced(true);
-      }
-    } else if (latestSeq !== undefined && latestSeq < ackedSeq) {
-      resetForDatabaseEpoch(latestSeq);
-    }
-
-    const controller = new AbortController();
-    wakeupAbort = controller;
-
-    let upstream: globalThis.Response;
-    try {
-      const afterSeq = ackedSeq ?? 0;
-      upstream = await fetch(
-        `${daemon.url.replace(/\/+$/, "")}/events?afterSeq=${encodeURIComponent(String(afterSeq))}`,
-        {
-          headers: {
-            Authorization: `Bearer ${daemon.token}`,
-            "X-Plexus-Client": "antigravity-sidecar",
-          },
-          signal: controller.signal,
-        },
-      );
-    } catch {
-      if (lastSseConnected !== false) {
-        lastSseConnected = false;
-        logSidecar(`Daemon SSE unreachable at ${daemon.url}; draining offline SQLite fallback and retrying.`);
-      }
-      await drainOfflineWakeupsFromSqlite();
-      scheduleWakeupRetry();
-      return;
-    }
-
-    if (!upstream.ok || !upstream.body) {
-      try {
-        await upstream.body?.cancel();
-      } catch {}
-      if (lastSseConnected !== false) {
-        lastSseConnected = false;
-        logSidecar(`Daemon SSE rejected with HTTP ${upstream.status}; retrying.`);
-      }
-      await drainOfflineWakeupsFromSqlite();
-      scheduleWakeupRetry();
-      return;
-    }
-
-    ackedSeq ??= 0;
-    streamSeq ??= ackedSeq;
-    retryDelayMs = 1000;
-    if (lastSseConnected !== true) {
-      lastSseConnected = true;
-      logSidecar(`Connected daemon SSE at ${daemon.url} (afterSeq=${ackedSeq}).`);
-    }
-    // Register live Antigravity runtime bridge + credentials in daemon memory so Desktop-spawned
-    // daemons without ANTIGRAVITY_* startup env can continue conversations in place seamlessly.
-    void postDaemonJson(daemon, "/api/host/context", {
+  const pushHostRuntimeContext = async (daemon: SidecarDaemonEndpoint) => {
+    await postDaemonJson(daemon, "/api/host/context", {
       harnessId: "antigravity",
       ...(activeConversationId ? { conversationId: activeConversationId } : {}),
       ...(activeProjectId ? { projectId: activeProjectId } : {}),
+      ...(activeCwd ? { cwd: activeCwd } : {}),
       sidecarUrl: `http://127.0.0.1:${boundPort}`,
       ...(uiToken ? { sidecarToken: uiToken } : {}),
       ...(env.ANTIGRAVITY_LS_ADDRESS?.trim()
@@ -1776,81 +1143,143 @@ export async function startPlexusSidecarServer(
         ? { appDataDir: env.ANTIGRAVITY_APP_DATA_DIR.trim() }
         : {}),
     }).catch(() => {});
+  };
 
-    const pump = async () => {
-      try {
-        const reader = upstream.body?.getReader();
-        if (!reader) return;
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (!wakeupStopped && !controller.signal.aborted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split(/\r?\n\r?\n/);
-          buffer = frames.pop() ?? "";
-          for (const frame of frames) {
-            const lines = frame.split(/\r?\n/);
-            let evtName = "";
-            const dataLines: string[] = [];
-            for (const line of lines) {
-              if (line.startsWith("event:")) evtName = line.slice(6).trim();
-              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-            }
-            if (evtName === "bus" && dataLines.length > 0) {
-              try {
-                const envObj = JSON.parse(dataLines.join("\n")) as BusEventEnvelope;
-                await dispatchBusEnvelope(envObj);
-              } catch {
-                // Ignore malformed SSE payload cleanly.
-              }
-            }
-          }
-        }
-      } catch {
-        // Ignore stream abort/close.
-      } finally {
-        recomputeAckedSeq(true);
-        if (!wakeupStopped) {
-          if (lastSseConnected !== false) {
-            lastSseConnected = false;
-            logSidecar(`Daemon SSE closed (ackedSeq=${ackedSeq ?? 0}); draining offline SQLite fallback.`);
-          }
-          await drainOfflineWakeupsFromSqlite();
-          scheduleWakeupRetry();
-        }
+  const registerWithCore = async (daemon: SidecarDaemonEndpoint): Promise<boolean> => {
+    try {
+      const res = await postDaemonJson(daemon, "/api/host/bridges/register", {
+        bridgeId,
+        hostKind: "antigravity",
+        callbackUrl: `http://127.0.0.1:${boundPort}/plexus/wakeup`,
+        callbackToken,
+        pid: process.pid,
+        heartbeatIntervalMs,
+        sessions: [...knownSessions.values()],
+      });
+      if (res.status >= 200 && res.status < 300) {
+        const bridgeObj = res.data.bridge as { epoch?: unknown } | undefined;
+        if (typeof bridgeObj?.epoch === "number") bridgeEpoch = bridgeObj.epoch;
+        registered = true;
+        await pushHostRuntimeContext(daemon);
+        return true;
       }
-    };
+    } catch {
+      // Retry on next cycle.
+    }
+    registered = false;
+    return false;
+  };
 
-    void pump();
+  async function syncBridgeSessionsToCore(daemon: SidecarDaemonEndpoint): Promise<void> {
+    if (!shouldEnableWakeup || stopped) return;
+    if (!registered) {
+      await registerWithCore(daemon);
+      return;
+    }
+    try {
+      const res = await postDaemonJson(
+        daemon,
+        `/api/host/bridges/${encodeURIComponent(bridgeId)}/sessions`,
+        {
+          epoch: bridgeEpoch,
+          replace: true,
+          sessions: [...knownSessions.values()],
+        },
+      );
+      if (res.status === 404) {
+        registered = false;
+        await registerWithCore(daemon);
+      }
+    } catch {
+      registered = false;
+    }
+  }
+
+  const runHeartbeatTick = async () => {
+    if (stopped || !shouldEnableWakeup) return;
+    const daemon = options.getDaemonEndpoint?.();
+    if (!daemon) {
+      registered = false;
+      return;
+    }
+    if (!registered) {
+      await registerWithCore(daemon);
+      return;
+    }
+    try {
+      const res = await postDaemonJson(
+        daemon,
+        `/api/host/bridges/${encodeURIComponent(bridgeId)}/heartbeat`,
+        {
+          epoch: bridgeEpoch,
+          sessions: [...knownSessions.values()],
+        },
+      );
+      if (res.status === 404) {
+        registered = false;
+        await registerWithCore(daemon);
+      }
+    } catch {
+      registered = false;
+    }
   };
 
   logSidecar(
-    `Started pid=${process.pid} port=${boundPort} wakeup=${shouldEnableWakeup ? "on" : "off"} agentapi=${env.ANTIGRAVITY_AGENTAPI_EXE?.trim() ? "env" : "none"} cursor=${options.cursorFilePath ? "on" : "off"} dbFallback=${options.dbPath ? "on" : "off"}`,
+    `Started pid=${process.pid} port=${boundPort} wakeup=${shouldEnableWakeup ? "callback" : "off"} agentapi=${env.ANTIGRAVITY_AGENTAPI_EXE?.trim() ? "env" : "none"}`,
   );
 
   if (shouldEnableWakeup) {
-    if (options.getDaemonEndpoint?.()) {
-      await connectAndStreamWakeup();
-    } else {
-      await drainOfflineWakeupsFromSqlite();
-      scheduleWakeupRetry();
+    const initialDaemon = options.getDaemonEndpoint?.();
+    if (initialDaemon) {
+      const ok = await registerWithCore(initialDaemon);
+      if (!ok && !stopped) {
+        retryRegisterTimer = setTimeout(() => {
+          void runHeartbeatTick();
+        }, 2_000);
+        retryRegisterTimer.unref?.();
+      }
     }
+    heartbeatTimer = setInterval(() => {
+      void runHeartbeatTick();
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
   }
 
   return {
     url: `http://127.0.0.1:${boundPort}`,
     port: boundPort,
     stop: async () => {
-      wakeupStopped = true;
-      if (wakeupRetryTimer) clearTimeout(wakeupRetryTimer);
-      if (failedWakeRetryTimer) clearTimeout(failedWakeRetryTimer);
-      wakeupAbort?.abort();
+      stopped = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
+      if (retryRegisterTimer) {
+        clearTimeout(retryRegisterTimer);
+        retryRegisterTimer = undefined;
+      }
+      if (registered) {
+        const daemon = options.getDaemonEndpoint?.();
+        if (daemon) {
+          try {
+            await fetch(
+              `${daemon.url.replace(/\/+$/, "")}/api/host/bridges/${encodeURIComponent(bridgeId)}?epoch=${bridgeEpoch}`,
+              {
+                method: "DELETE",
+                headers: { Authorization: `Bearer ${daemon.token}` },
+                signal: AbortSignal.timeout(2_000),
+              },
+            );
+          } catch {
+            // Best-effort graceful unregister.
+          }
+        }
+        registered = false;
+      }
       for (const ctrl of [...upstreamControllers]) ctrl.abort();
       for (const r of [...activeResponses]) {
         if (!r.writableEnded) r.end();
       }
-      persistCursorIfAdvanced();
       await new Promise<void>((done) => server.close(() => done()));
     },
   };

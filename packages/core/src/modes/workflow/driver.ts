@@ -16,9 +16,11 @@ import {
   type HarnessId,
   type InteractionOption,
   type ModelTarget,
+  type OwnerHostKind,
   type PermissionPolicy,
   type RuntimeErrorKind,
   type SessionRecord,
+  type StaticAdapterDescriptor,
 } from "@plexus/protocol";
 import type {
   ActorRef,
@@ -79,6 +81,8 @@ export interface WorkflowDriverOptions {
   runId: string;
   cwd: string;
   runName?: string;
+  ownerHost?: OwnerHostKind;
+  ownerLabel?: string;
   parentSessionId?: string;
   journal: SqliteJournalStore;
   sink: WorkflowReportSink;
@@ -245,16 +249,34 @@ export function validateModelReasoningSupport(input: {
   };
 }
 
-export async function resolveOwningAdapterAndTarget(input: {
+function getStaticDescriptorForAdapter(adapter: HarnessAdapter): StaticAdapterDescriptor {
+  if (adapter.staticDescriptor) {
+    return adapter.staticDescriptor();
+  }
+  const harnessId = adapter.runtime.harnessId;
+  return {
+    harnessId,
+    enabled: true,
+    ownedModelPrefixes: [harnessId],
+    ownsModel: (target) => adapter.runtime.ownsModel(target),
+  };
+}
+
+/**
+ * Pure synchronous, zero-I/O, zero-probe model resolution used by `resume()` / `amend()`
+ * preflight to validate syntax, registered owning adapters, and `$effort` reasoning levels
+ * without calling `adapter.capabilities()` or `adapter.runtime.isAvailable()`.
+ */
+export function resolveOwningAdapterStatic(input: {
   candidateModel?: string;
   adapters: readonly HarnessAdapter[];
   providers: ProviderRegistryStore;
   pinnedModel?: string;
-}): Promise<{
+}): {
   adapter: HarnessAdapter;
   target: ModelTarget;
   canonicalModel: string;
-}> {
+} {
   const raw = input.candidateModel?.trim();
   if (!raw) {
     throw new WorkflowError("ProviderStop", "No model resolved for workflow subagent", {
@@ -265,10 +287,11 @@ export async function resolveOwningAdapterAndTarget(input: {
     });
   }
 
-  const adapterCaps = await Promise.all(
-    input.adapters.map(async (adapter) => ({ adapter, caps: await adapter.capabilities() })),
-  );
-  const knownHarnessIds = new Set<string>(adapterCaps.map((a) => a.caps.harnessId));
+  const adapterDescs = input.adapters.map((adapter) => ({
+    adapter,
+    desc: getStaticDescriptorForAdapter(adapter),
+  }));
+  const knownHarnessIds = new Set<string>(adapterDescs.map((a) => a.desc.harnessId));
 
   const parsed = parseCanonicalModelString(raw, knownHarnessIds, input.providers);
   const reasoningCheck = validateModelReasoningSupport({
@@ -296,8 +319,6 @@ export async function resolveOwningAdapterAndTarget(input: {
         ? { mode: "effort", effort: parsed.effort }
         : providerProfile?.thinking;
 
-  // First enforce explicit harness routing when caller specifies `<harness>:...` or `<harness>/...`;
-  // otherwise match adapters claiming ownership via prefix before fallback probing.
   let matchedAdapter: HarnessAdapter | undefined;
   let candidateTarget: ModelTarget | undefined;
 
@@ -318,16 +339,16 @@ export async function resolveOwningAdapterAndTarget(input: {
   });
 
   if (parsed.explicitHarness !== undefined) {
-    const explicitEntry = adapterCaps.find(({ caps }) => caps.harnessId === parsed.explicitHarness);
+    const explicitEntry = adapterDescs.find(({ desc }) => desc.harnessId === parsed.explicitHarness);
     if (explicitEntry) {
-      const target = buildCandidateTarget(explicitEntry.caps.harnessId);
-      if (explicitEntry.adapter.runtime.ownsModel(target)) {
+      const target = buildCandidateTarget(explicitEntry.desc.harnessId);
+      if (explicitEntry.desc.ownsModel(target)) {
         matchedAdapter = explicitEntry.adapter;
         candidateTarget = target;
       } else {
         throw new WorkflowError(
           "ProviderStop",
-          `Owning adapter "${explicitEntry.caps.harnessId}" rejected model "${raw}"`,
+          `Owning adapter "${explicitEntry.desc.harnessId}" rejected model "${raw}"`,
           {
             providerStop: {
               kind: "model_unavailable",
@@ -340,8 +361,8 @@ export async function resolveOwningAdapterAndTarget(input: {
       }
     }
   } else {
-    for (const { adapter, caps } of adapterCaps) {
-      const ownsPrefix = caps.ownedModelPrefixes.some((prefix) => {
+    for (const { adapter, desc } of adapterDescs) {
+      const ownsPrefix = desc.ownedModelPrefixes.some((prefix) => {
         const normalized = prefix.replace(/\/+$/, "");
         return (
           Boolean(normalized) &&
@@ -349,16 +370,15 @@ export async function resolveOwningAdapterAndTarget(input: {
         );
       });
       if (ownsPrefix) {
-        const target = buildCandidateTarget(caps.harnessId);
-        if (adapter.runtime.ownsModel(target)) {
+        const target = buildCandidateTarget(desc.harnessId);
+        if (desc.ownsModel(target)) {
           matchedAdapter = adapter;
           candidateTarget = target;
           break;
         }
-        // Enforce strict sovereignty: an adapter owning this prefix refused the model — do not cross-fallback.
         throw new WorkflowError(
           "ProviderStop",
-          `Owning adapter "${caps.harnessId}" rejected model "${raw}"`,
+          `Owning adapter "${desc.harnessId}" rejected model "${raw}"`,
           {
             providerStop: {
               kind: "model_unavailable",
@@ -387,13 +407,13 @@ export async function resolveOwningAdapterAndTarget(input: {
         },
       );
     }
-    for (const { adapter, caps } of adapterCaps) {
+    for (const { adapter, desc } of adapterDescs) {
       const probeTarget: ModelTarget = {
-        ...buildCandidateTarget(parsed.providerId),
+        ...buildCandidateTarget(desc.harnessId),
       };
-      if (adapter.runtime.ownsModel(probeTarget)) {
+      if (desc.ownsModel(probeTarget)) {
         matchedAdapter = adapter;
-        candidateTarget = { ...probeTarget, harnessId: caps.harnessId };
+        candidateTarget = probeTarget;
         break;
       }
     }
@@ -403,22 +423,6 @@ export async function resolveOwningAdapterAndTarget(input: {
     throw new WorkflowError(
       "ProviderStop",
       `No registered runtime adapter owns model "${raw}". Configure an Agent Harness in Models & Runtimes.`,
-      {
-        providerStop: {
-          kind: "model_unavailable",
-          reason: "model_unavailable",
-          providerId: parsed.providerId,
-          modelId: parsed.modelId,
-        },
-      },
-    );
-  }
-
-  const available = await matchedAdapter.runtime.isAvailable();
-  if (!available) {
-    throw new WorkflowError(
-      "ProviderStop",
-      `Runtime adapter "${matchedAdapter.runtime.harnessId}" for model "${raw}" is currently unavailable`,
       {
         providerStop: {
           kind: "model_unavailable",
@@ -455,6 +459,37 @@ export async function resolveOwningAdapterAndTarget(input: {
   return { adapter: matchedAdapter, target: candidateTarget, canonicalModel };
 }
 
+export async function resolveOwningAdapterAndTarget(input: {
+  candidateModel?: string;
+  adapters: readonly HarnessAdapter[];
+  providers: ProviderRegistryStore;
+  pinnedModel?: string;
+}): Promise<{
+  adapter: HarnessAdapter;
+  target: ModelTarget;
+  canonicalModel: string;
+}> {
+  // Single source of truth: resolve owning adapter synchronously via staticDescriptor() without
+  // probing unrelated adapters, then verify live availability strictly on the matched adapter.
+  const resolved = resolveOwningAdapterStatic(input);
+  const available = await resolved.adapter.runtime.isAvailable();
+  if (!available) {
+    throw new WorkflowError(
+      "ProviderStop",
+      `Runtime adapter "${resolved.adapter.runtime.harnessId}" for model "${input.candidateModel?.trim() ?? resolved.canonicalModel}" is currently unavailable`,
+      {
+        providerStop: {
+          kind: "model_unavailable",
+          reason: "model_unavailable",
+          providerId: resolved.target.providerId,
+          modelId: resolved.target.modelId,
+        },
+      },
+    );
+  }
+  return resolved;
+}
+
 /**
  * Plexus implementation of {@link WorkflowDriver} enforcing model-to-runtime
  * sovereignty across registered external Agent Harnesses, repair<=3 / nudge<=1,
@@ -485,10 +520,23 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
   private pendingEnsures = 0;
   private providerDrainTimer: ReturnType<typeof setTimeout> | undefined;
   private disposing = false;
+  private currentOwnerHost?: OwnerHostKind;
+  private currentParentSessionId?: string;
+  private currentOwnerLabel?: string;
 
   constructor(private readonly opts: WorkflowDriverOptions) {
     this.journal = opts.journal;
     this.worldBridge = new WorkspaceWorldBridge(opts.cwd);
+    this.currentOwnerHost = opts.ownerHost;
+    this.currentParentSessionId = opts.parentSessionId;
+    this.currentOwnerLabel = opts.ownerLabel;
+  }
+
+  /** Hot-updates live owning host/session after `rebindOwner()` commits so subsequent events & escalations route to the new lead. */
+  setOwner(owner: { host: OwnerHostKind; sessionId: string; label?: string }): void {
+    this.currentOwnerHost = owner.host;
+    this.currentParentSessionId = owner.sessionId;
+    this.currentOwnerLabel = owner.label;
   }
 
   private hasOtherActiveWork(exclude?: AskAttemptState): boolean {
@@ -567,7 +615,8 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       payload: {
         runId: this.opts.runId,
         ...(this.opts.runName ? { runName: this.opts.runName } : {}),
-        ...(this.opts.parentSessionId ? { parentSessionId: this.opts.parentSessionId } : {}),
+        ...(this.currentOwnerHost ? { ownerHost: this.currentOwnerHost } : {}),
+        ...(this.currentParentSessionId ? { parentSessionId: this.currentParentSessionId } : {}),
         ...(event.type === "hole-reached" ? { siteId: event.instance.siteId } : {}),
         event,
       },
@@ -2089,6 +2138,8 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
             actorId: refToString(info.actor),
             actorName: info.actorName,
             runId: this.opts.runId,
+            ...(this.currentOwnerHost ? { ownerHost: this.currentOwnerHost } : {}),
+            ...(this.currentParentSessionId ? { parentSessionId: this.currentParentSessionId } : {}),
             ...(this.opts.runName ? { summaryLabel: this.opts.runName } : {}),
             question: `子代理「${actorLabel}」因提供方拦截/异常（${errKind}）已单独暂停，其余并行子代理不受影响正在继续执行。可直接点击「切换模型」立即更换模型重跑，或回复重试。`,
             context: outcome.error ?? errKind,
@@ -2242,6 +2293,10 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           scope: `run:${this.opts.runId}`,
           actorId: refToString(info.actor),
           actorName: info.actorName,
+          runId: this.opts.runId,
+          ...(this.currentOwnerHost ? { ownerHost: this.currentOwnerHost } : {}),
+          ...(this.currentParentSessionId ? { parentSessionId: this.currentParentSessionId } : {}),
+          ...(this.opts.runName ? { summaryLabel: this.opts.runName } : {}),
           question: escalationReq.question,
           context: escalationReq.context,
           ...(escalationReq.options ? { options: escalationReq.options } : {}),

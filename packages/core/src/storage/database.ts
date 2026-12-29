@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statfsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 
@@ -19,6 +19,10 @@ export interface PlexusDatabaseOptions {
 const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS dwf_run (
     run_id TEXT PRIMARY KEY,
+    owner_host TEXT,
+    owner_label TEXT,
+    owner_version INTEGER NOT NULL DEFAULT 1,
+    control_epoch INTEGER NOT NULL DEFAULT 0,
     parent_session_id TEXT,
     cwd TEXT,
     name TEXT,
@@ -237,6 +241,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     topic TEXT NOT NULL,
     lane_key TEXT,
     dedupe_key TEXT,
+    claim_token TEXT,
+    delivery_epoch INTEGER NOT NULL DEFAULT 0,
+    owner_host TEXT,
+    owner_session_id TEXT,
+    run_id TEXT,
+    wake_id TEXT,
+    dead_letter_reason TEXT,
     payload_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -247,12 +258,20 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS plexus_outbox_ready_idx ON plexus_outbox(status, available_at, id)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS plexus_outbox_dedupe_idx ON plexus_outbox(dedupe_key) WHERE dedupe_key IS NOT NULL AND status IN ('pending', 'running')`,
+  `CREATE TABLE IF NOT EXISTS plexus_daemon_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS plexus_interactions (
     interaction_id TEXT PRIMARY KEY,
     scope_id TEXT NOT NULL,
     source_kind TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    owner_host TEXT,
     parent_session_id TEXT,
+    run_id TEXT,
+    hole_site_id TEXT,
     actor_name TEXT,
     title TEXT NOT NULL,
     prompt TEXT NOT NULL,
@@ -287,8 +306,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS plexus_pending_approvals (
     approval_id TEXT PRIMARY KEY,
     script_hash TEXT NOT NULL,
+    owner_host TEXT,
+    owner_label TEXT,
+    parent_session_id TEXT,
+    run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
     payload_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS plexus_workflow_run_settings (
     run_id TEXT PRIMARY KEY REFERENCES dwf_run(run_id) ON DELETE CASCADE,
@@ -434,6 +459,7 @@ export class PlexusDatabase {
   private readonly statements = new Map<string, StatementSync>();
   private txDepth = 0;
   private readonly commitFrames: Array<Array<() => void>> = [];
+  private readonly rollbackFrames: Array<Array<() => void>> = [];
   private open = true;
 
   constructor(options: PlexusDatabaseOptions) {
@@ -479,6 +505,18 @@ export class PlexusDatabase {
       if (!dwfRunColNames.has("stop_source")) {
         this.db.exec(`ALTER TABLE dwf_run ADD COLUMN stop_source TEXT`);
       }
+      if (!dwfRunColNames.has("owner_host")) {
+        this.db.exec(`ALTER TABLE dwf_run ADD COLUMN owner_host TEXT`);
+      }
+      if (!dwfRunColNames.has("owner_label")) {
+        this.db.exec(`ALTER TABLE dwf_run ADD COLUMN owner_label TEXT`);
+      }
+      if (!dwfRunColNames.has("owner_version")) {
+        this.db.exec(`ALTER TABLE dwf_run ADD COLUMN owner_version INTEGER NOT NULL DEFAULT 1`);
+      }
+      if (!dwfRunColNames.has("control_epoch")) {
+        this.db.exec(`ALTER TABLE dwf_run ADD COLUMN control_epoch INTEGER NOT NULL DEFAULT 0`);
+      }
       const dwfNodeCols = this.db
         .prepare(`PRAGMA table_info(dwf_node)`)
         .all() as Array<{ name?: string }>;
@@ -508,6 +546,99 @@ export class PlexusDatabase {
       if (!interactionColNames.has("meta_json")) {
         this.db.exec(`ALTER TABLE plexus_interactions ADD COLUMN meta_json TEXT`);
       }
+      if (!interactionColNames.has("owner_host")) {
+        this.db.exec(`ALTER TABLE plexus_interactions ADD COLUMN owner_host TEXT`);
+      }
+      if (!interactionColNames.has("run_id")) {
+        this.db.exec(`ALTER TABLE plexus_interactions ADD COLUMN run_id TEXT`);
+      }
+      if (!interactionColNames.has("hole_site_id")) {
+        this.db.exec(`ALTER TABLE plexus_interactions ADD COLUMN hole_site_id TEXT`);
+      }
+      const approvalCols = this.db
+        .prepare(`PRAGMA table_info(plexus_pending_approvals)`)
+        .all() as Array<{ name?: string }>;
+      const approvalColNames = new Set(approvalCols.map((c) => c.name));
+      if (!approvalColNames.has("owner_host")) {
+        this.db.exec(`ALTER TABLE plexus_pending_approvals ADD COLUMN owner_host TEXT`);
+      }
+      if (!approvalColNames.has("owner_label")) {
+        this.db.exec(`ALTER TABLE plexus_pending_approvals ADD COLUMN owner_label TEXT`);
+      }
+      if (!approvalColNames.has("parent_session_id")) {
+        this.db.exec(`ALTER TABLE plexus_pending_approvals ADD COLUMN parent_session_id TEXT`);
+      }
+      if (!approvalColNames.has("run_id")) {
+        this.db.exec(`ALTER TABLE plexus_pending_approvals ADD COLUMN run_id TEXT`);
+      }
+      if (!approvalColNames.has("status")) {
+        this.db.exec(
+          `ALTER TABLE plexus_pending_approvals ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'`,
+        );
+      }
+      if (!approvalColNames.has("updated_at")) {
+        this.db.exec(`ALTER TABLE plexus_pending_approvals ADD COLUMN updated_at INTEGER`);
+      }
+      const outboxCols = this.db
+        .prepare(`PRAGMA table_info(plexus_outbox)`)
+        .all() as Array<{ name?: string }>;
+      const outboxColNames = new Set(outboxCols.map((c) => c.name));
+      if (!outboxColNames.has("claim_token")) {
+        this.db.exec(`ALTER TABLE plexus_outbox ADD COLUMN claim_token TEXT`);
+      }
+      if (!outboxColNames.has("delivery_epoch")) {
+        this.db.exec(
+          `ALTER TABLE plexus_outbox ADD COLUMN delivery_epoch INTEGER NOT NULL DEFAULT 0`,
+        );
+      }
+      if (!outboxColNames.has("owner_host")) {
+        this.db.exec(`ALTER TABLE plexus_outbox ADD COLUMN owner_host TEXT`);
+      }
+      if (!outboxColNames.has("owner_session_id")) {
+        this.db.exec(`ALTER TABLE plexus_outbox ADD COLUMN owner_session_id TEXT`);
+      }
+      if (!outboxColNames.has("run_id")) {
+        this.db.exec(`ALTER TABLE plexus_outbox ADD COLUMN run_id TEXT`);
+      }
+      if (!outboxColNames.has("wake_id")) {
+        this.db.exec(`ALTER TABLE plexus_outbox ADD COLUMN wake_id TEXT`);
+      }
+      if (!outboxColNames.has("dead_letter_reason")) {
+        this.db.exec(`ALTER TABLE plexus_outbox ADD COLUMN dead_letter_reason TEXT`);
+      }
+      // Post-migration indexes referencing newly migrated columns.
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS plexus_interactions_run_status_idx ON plexus_interactions(run_id, status)`,
+      );
+      this.db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS plexus_outbox_wake_id_idx ON plexus_outbox(wake_id) WHERE wake_id IS NOT NULL AND status != 'cancelled'`,
+      );
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS plexus_outbox_run_status_idx ON plexus_outbox(run_id, status)`,
+      );
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS plexus_outbox_owner_ready_idx ON plexus_outbox(owner_host, status, available_at)`,
+      );
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS plexus_pending_approvals_script_status_idx ON plexus_pending_approvals(script_hash, status)`,
+      );
+      // Backfill structured run_id / hole_site_id from meta_json once when missing.
+      this.db.exec(`
+        UPDATE plexus_interactions
+        SET run_id = COALESCE(run_id, json_extract(meta_json, '$.runId')),
+            hole_site_id = COALESCE(hole_site_id, json_extract(meta_json, '$.holeSiteId'))
+        WHERE meta_json IS NOT NULL AND (run_id IS NULL OR hole_site_id IS NULL)
+      `);
+      // Backfill legacy pending approvals columns from payload_json when null.
+      this.db.exec(`
+        UPDATE plexus_pending_approvals
+        SET parent_session_id = COALESCE(parent_session_id, json_extract(payload_json, '$.parentSessionId')),
+            owner_host = COALESCE(owner_host, json_extract(payload_json, '$.ownerHost')),
+            owner_label = COALESCE(owner_label, json_extract(payload_json, '$.ownerLabel')),
+            updated_at = COALESCE(updated_at, created_at)
+        WHERE payload_json IS NOT NULL
+          AND (parent_session_id IS NULL OR owner_host IS NULL OR owner_label IS NULL OR updated_at IS NULL)
+      `);
       const bridgeTaskCols = this.db
         .prepare(`PRAGMA table_info(plexus_bridge_tasks)`)
         .all() as Array<{ name?: string }>;
@@ -570,6 +701,46 @@ export class PlexusDatabase {
     }
   }
 
+  /**
+   * Registers a compensating callback invoked only if the enclosing transaction (or savepoint) rolls back.
+   */
+  afterRollback(fn: () => void): void {
+    const activeFrame = this.rollbackFrames[this.rollbackFrames.length - 1];
+    if (activeFrame) {
+      activeFrame.push(fn);
+    }
+  }
+
+  /** Reads a persisted daemon metadata key from `plexus_daemon_meta`. */
+  getMeta(key: string): string | undefined {
+    const row = this.prepare(`SELECT value FROM plexus_daemon_meta WHERE key = ?`).get(key) as
+      | { value?: string }
+      | undefined;
+    return typeof row?.value === "string" ? row.value : undefined;
+  }
+
+  /** Upserts a persisted daemon metadata key into `plexus_daemon_meta`. */
+  setMeta(key: string, value: string, now = Date.now()): void {
+    this.run(
+      `INSERT INTO plexus_daemon_meta (key, value, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      key,
+      value,
+      now,
+    );
+  }
+
+  /** Atomically initializes a daemon metadata key only if absent, returning the persisted value. */
+  initMetaIfAbsent(key: string, value: string, now = Date.now()): string {
+    return this.transaction(() => {
+      const existing = this.getMeta(key);
+      if (existing !== undefined) return existing;
+      this.setMeta(key, value, now);
+      return value;
+    });
+  }
+
   /** Runs `fn` atomically using `BEGIN IMMEDIATE` at depth 0 or savepoints when nested. */
   transaction<T>(fn: () => T): T {
     const depth = this.txDepth;
@@ -579,16 +750,25 @@ export class PlexusDatabase {
     } else {
       this.db.exec(`SAVEPOINT ${sp}`);
     }
-    const frame: Array<() => void> = [];
-    this.commitFrames.push(frame);
+    const commitFrame: Array<() => void> = [];
+    const rollbackFrame: Array<() => void> = [];
+    this.commitFrames.push(commitFrame);
+    this.rollbackFrames.push(rollbackFrame);
     this.txDepth += 1;
+    let committed = false;
     try {
       const result = fn();
-      this.txDepth -= 1;
-      this.commitFrames.pop();
       if (depth === 0) {
         this.db.exec("COMMIT");
-        for (const cb of frame) {
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      }
+      committed = true;
+      this.txDepth -= 1;
+      this.commitFrames.pop();
+      this.rollbackFrames.pop();
+      if (depth === 0) {
+        for (const cb of commitFrame) {
           try {
             cb();
           } catch {
@@ -596,21 +776,38 @@ export class PlexusDatabase {
           }
         }
       } else {
-        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
-        const parentFrame = this.commitFrames[this.commitFrames.length - 1];
-        if (parentFrame && frame.length > 0) {
-          parentFrame.push(...frame);
+        const parentCommit = this.commitFrames[this.commitFrames.length - 1];
+        if (parentCommit && commitFrame.length > 0) {
+          parentCommit.push(...commitFrame);
+        }
+        const parentRollback = this.rollbackFrames[this.rollbackFrames.length - 1];
+        if (parentRollback && rollbackFrame.length > 0) {
+          parentRollback.push(...rollbackFrame);
         }
       }
       return result;
     } catch (error) {
-      this.txDepth -= 1;
-      this.commitFrames.pop();
-      if (depth === 0) {
-        this.db.exec("ROLLBACK");
-      } else {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+      if (!committed) {
+        this.txDepth -= 1;
+        this.commitFrames.pop();
+        this.rollbackFrames.pop();
+        try {
+          if (depth === 0) {
+            this.db.exec("ROLLBACK");
+          } else {
+            this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+            this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+          }
+        } catch {
+          // Ignore secondary rollback failure when SQLite already rolled back the statement/tx.
+        }
+        for (const cb of rollbackFrame) {
+          try {
+            cb();
+          } catch {
+            // Isolate individual rollback listeners.
+          }
+        }
       }
       throw error;
     }
@@ -685,6 +882,96 @@ export class PlexusDatabase {
       walFramesCheckpointed,
       vacuumed,
     };
+  }
+
+  /**
+   * Upgrades legacy `auto_vacuum = 0` databases to `INCREMENTAL` and runs a single `VACUUM`
+   * only when idle, disk free space >= 2.5x DB size, free pages exist, and outside the 24h cooldown.
+   */
+  reclaimLegacyAutoVacuumIfEligible(opts?: {
+    now?: number;
+    cooldownMs?: number;
+    minFreePages?: number;
+    force?: boolean;
+  }): { upgraded: boolean; skippedReason?: string; beforeBytes: number; afterBytes: number } {
+    const before = this.getFileSizes();
+    if (this.dbPath === ":memory:") {
+      return { upgraded: false, skippedReason: "memory_db", beforeBytes: 0, afterBytes: 0 };
+    }
+    const now = opts?.now ?? Date.now();
+    const cooldownMs = opts?.cooldownMs ?? 24 * 60 * 60 * 1_000;
+    const minFreePages = opts?.minFreePages ?? 512;
+
+    try {
+      const avRow = this.db.prepare("PRAGMA auto_vacuum").get() as
+        | { auto_vacuum?: number }
+        | undefined;
+      if (Number(avRow?.auto_vacuum ?? 0) !== 0) {
+        return {
+          upgraded: false,
+          skippedReason: "already_incremental",
+          beforeBytes: before.dbBytes,
+          afterBytes: before.dbBytes,
+        };
+      }
+      const lastAttemptRaw = this.getMeta("legacy_vacuum_last_attempt_at");
+      const lastAttempt = lastAttemptRaw ? Number(lastAttemptRaw) : 0;
+      if (!opts?.force && lastAttempt > 0 && now - lastAttempt < cooldownMs) {
+        return {
+          upgraded: false,
+          skippedReason: "cooldown",
+          beforeBytes: before.dbBytes,
+          afterBytes: before.dbBytes,
+        };
+      }
+      const freeRow = this.db.prepare("PRAGMA freelist_count").get() as
+        | { freelist_count?: number }
+        | undefined;
+      const freelistCount = Number(freeRow?.freelist_count ?? 0);
+      if (!opts?.force && freelistCount < minFreePages) {
+        return {
+          upgraded: false,
+          skippedReason: "insufficient_free_pages",
+          beforeBytes: before.dbBytes,
+          afterBytes: before.dbBytes,
+        };
+      }
+      try {
+        const fsStats = statfsSync(dirname(this.dbPath));
+        const availableBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+        const requiredBytes = Math.ceil((before.dbBytes + before.walBytes) * 2.5);
+        if (!opts?.force && Number.isFinite(availableBytes) && availableBytes < requiredBytes) {
+          this.setMeta("legacy_vacuum_last_attempt_at", String(now), now);
+          return {
+            upgraded: false,
+            skippedReason: "insufficient_disk_space",
+            beforeBytes: before.dbBytes,
+            afterBytes: before.dbBytes,
+          };
+        }
+      } catch {
+        // Ignore statfs errors on unsupported filesystems and proceed carefully.
+      }
+      this.setMeta("legacy_vacuum_last_attempt_at", String(now), now);
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      this.db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+      this.db.exec("VACUUM;");
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      const after = this.getFileSizes();
+      return {
+        upgraded: true,
+        beforeBytes: before.dbBytes,
+        afterBytes: after.dbBytes,
+      };
+    } catch {
+      const after = this.getFileSizes();
+      return {
+        upgraded: false,
+        skippedReason: "vacuum_error",
+        beforeBytes: before.dbBytes,
+        afterBytes: after.dbBytes,
+      };
+    }
   }
 
   /** Returns active SQLite journal mode (typically `"wal"` for file DBs, `"memory"` for `:memory:`). */

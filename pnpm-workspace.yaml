@@ -2,6 +2,7 @@ packages:
   - "packages/*"
   - "apps/*"
   - "adapters/*"
+  - "!adapters/kettu-plugin"
 
 overrides:
   typescript: "5.9.3"

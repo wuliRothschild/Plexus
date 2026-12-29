@@ -9,6 +9,8 @@ import {
   type HarnessProfile,
   type InteractionDecision,
   type InteractionRequest,
+  type OwnerHostKind,
+  type RebindWorkflowOwnerRequest,
   type RuntimeModelCatalogEntry,
   type SkillCatalogItem,
   type SubagentRoutingPolicy,
@@ -225,6 +227,8 @@ function mapRawApproval(raw: Record<string, unknown>): PendingConfirmWorkflow | 
     scriptText,
     name: typeof raw.name === "string" ? raw.name : undefined,
     cwd: typeof raw.cwd === "string" ? raw.cwd : ".",
+    ownerHost: typeof raw.ownerHost === "string" ? (raw.ownerHost as OwnerHostKind) : undefined,
+    ownerLabel: typeof raw.ownerLabel === "string" ? raw.ownerLabel : undefined,
     parentSessionId: typeof raw.parentSessionId === "string" ? raw.parentSessionId : undefined,
     graph: raw.graph as PendingConfirmWorkflow["graph"],
     phaseNames: Array.isArray(raw.phaseNames) ? raw.phaseNames.map(String) : [],
@@ -591,6 +595,8 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
         nodesSettled: summary?.nodesSettled,
         nodesTotal: summary?.nodesTotal,
         actorsTotal: summary?.actorsTotal,
+        ...(detail?.owner ? { owner: detail.owner } : {}),
+        ...(detail?.lastWakeupStatus ? { lastWakeupStatus: detail.lastWakeupStatus } : {}),
       };
       currentStore.setWorkflowMeta(runRow.runId, metaPatch);
     }
@@ -2003,6 +2009,16 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       })
                       .catch(showErrorNote);
                   }}
+                  onLoadHostSessions={(opts) => client.getHostSessions(opts)}
+                  onRebindApprovalOwner={async (approvalId, req: RebindWorkflowOwnerRequest) => {
+                    await client.rebindPendingApprovalOwner(approvalId, {
+                      ownerHost: req.ownerHost,
+                      ownerSessionId: req.ownerSessionId,
+                      ...(req.ownerLabel ? { ownerLabel: req.ownerLabel } : {}),
+                    });
+                    setStatusNote(msg.workflow.ownerReboundNotice);
+                    await hydrateAll();
+                  }}
                 />
               ) : activeTab === "kanban" ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -2578,8 +2594,20 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       run={activeRun}
                       graph={activeGraph}
                       scriptText={activeMeta?.scriptText}
+                      cwd={activeMeta?.cwd}
                       title={activeMeta?.name}
                       maxConcurrency={activeMeta?.maxConcurrency}
+                      owner={activeMeta?.owner}
+                      lastWakeupStatus={activeMeta?.lastWakeupStatus}
+                      onLoadHostSessions={(opts) => client.getHostSessions(opts)}
+                      onRebindOwner={async (id, req) => {
+                        const res = await client.rebindWorkflowOwner(id, req);
+                        usePlexusStore.getState().setWorkflowMeta(id, {
+                          owner: res.owner,
+                          lastWakeupStatus: undefined,
+                        });
+                        setStatusNote(msg.workflow.ownerReboundNotice);
+                      }}
                       runtimeCatalog={runtimeCatalog}
                       availableModels={availableModels}
                       catalogLoading={catalogLoading}
@@ -2664,6 +2692,9 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
           scriptHash={modalApproval.scriptHash}
           scriptText={modalApproval.scriptText}
           cwd={modalApproval.cwd}
+          ownerHost={modalApproval.ownerHost}
+          ownerLabel={modalApproval.ownerLabel}
+          parentSessionId={modalApproval.parentSessionId}
           graph={modalApproval.graph}
           phaseNames={modalApproval.phaseNames}
           modelBindings={modalApproval.modelBindings}
@@ -2673,6 +2704,20 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
           availableModels={availableModels}
           catalogLoading={catalogLoading}
           onRefreshCatalog={() => refreshModelCatalog(true)}
+          onLoadHostSessions={(opts) => client.getHostSessions(opts)}
+          onRebindOwner={
+            modalApproval.approvalId && modalApproval.approvalId !== modalApproval.scriptHash
+              ? async (req) => {
+                  await client.rebindPendingApprovalOwner(modalApproval.approvalId!, {
+                    ownerHost: req.ownerHost,
+                    ownerSessionId: req.ownerSessionId,
+                    ...(req.ownerLabel ? { ownerLabel: req.ownerLabel } : {}),
+                  });
+                  setStatusNote(msg.workflow.ownerReboundNotice);
+                  await hydrateAll();
+                }
+              : undefined
+          }
           onConfirm={(opts) => {
             const id = modalApproval.approvalId;
             setActiveModalApprovalId(undefined);

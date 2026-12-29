@@ -5,6 +5,7 @@ import {
   type AgentMessage,
   type AgentMessageKind,
   type InteractionOption,
+  type OwnerHostKind,
 } from "@plexus/protocol";
 import type { PlexusDatabase } from "../storage/database.js";
 import type { EventBus } from "./event-bus.js";
@@ -73,6 +74,7 @@ export interface RaiseEscalationInput {
   scope: string;
   actorId: string;
   actorName?: string;
+  ownerHost?: OwnerHostKind;
   parentSessionId?: string;
   runId?: string;
   summaryLabel?: string;
@@ -576,6 +578,7 @@ export class MessageBroker {
           scope: input.scope,
           sourceKind: "broker_escalation",
           sessionId: input.actorId,
+          ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
           ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
           ...(input.actorName ? { actorName: input.actorName } : {}),
           ...(input.runId ? { runId: input.runId } : {}),

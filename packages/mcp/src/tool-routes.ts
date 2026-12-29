@@ -21,25 +21,90 @@ function buildQuery(params: Record<string, string | number | undefined>): string
   return parts.length > 0 ? `?${parts.join("&")}` : "";
 }
 
-export function routeWorkflowAction(input: {
-  action: "prepare" | "launch" | "status" | "list" | "resume" | "amend" | "fill_hole" | "stop" | "delete" | "hub";
-  runId?: string;
-  cwd?: string;
-  holeSiteId?: string;
-  body?: string;
-  subagentModel?: string;
-  parentSessionId?: string;
-  fallbackModels?: string[];
-  permissionPolicy?: "ask" | "auto-edit" | "full-auto" | "read-only";
-  requestApproval?: boolean;
-  includeEvents?: "full" | "summary" | "tail" | "none";
-  eventsLimit?: number;
-  afterSeq?: number;
-  includeScript?: boolean;
-  includeGraph?: boolean;
-  args?: Record<string, unknown>;
-}): DaemonHttpRoute {
+export function routeWorkflowAction(
+  input: {
+    action:
+      | "prepare"
+      | "launch"
+      | "status"
+      | "list"
+      | "resume"
+      | "amend"
+      | "fill_hole"
+      | "set_owner"
+      | "stop"
+      | "delete"
+      | "hub";
+    runId?: string;
+    approvalId?: string;
+    cwd?: string;
+    holeSiteId?: string;
+    body?: string;
+    subagentModel?: string;
+    defaultModel?: string;
+    ownerHost?: string;
+    ownerSessionId?: string;
+    ownerLabel?: string;
+    parentSessionId?: string;
+    notifyNewOwner?: boolean;
+    replayPending?: boolean;
+    expectedOwnerVersion?: number;
+    fallbackModels?: string[];
+    permissionPolicy?: "ask" | "auto-edit" | "full-auto" | "read-only";
+    requestApproval?: boolean;
+    includeEvents?: "full" | "summary" | "tail" | "none";
+    eventsLimit?: number;
+    afterSeq?: number;
+    includeScript?: boolean;
+    includeGraph?: boolean;
+    args?: Record<string, unknown>;
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonHttpRoute {
   const id = enc(input.runId);
+  const inKettu = env.KETTU_MCP_SESSION === "1";
+  const inferredOwnerHost = input.ownerHost ?? (inKettu ? "kettu" : undefined);
+  const inferredParentSessionId =
+    input.parentSessionId ??
+    (inKettu
+      ? env.KETTU_SESSION_ID?.trim() || undefined
+      : env.PLEXUS_PARENT_SESSION_ID?.trim() || undefined);
+  const prepareLaunchPayload = {
+    ...input,
+    ...(inferredOwnerHost ? { ownerHost: inferredOwnerHost } : {}),
+    ...(inferredParentSessionId ? { parentSessionId: inferredParentSessionId } : {}),
+  };
+
+  if (input.action === "set_owner") {
+    const ownerSessionId = input.ownerSessionId ?? input.parentSessionId ?? "";
+    const ownerHost = input.ownerHost ?? (inKettu ? "kettu" : "");
+    if (input.approvalId && !input.runId) {
+      return [
+        "PATCH",
+        `/api/workflows/pending-approvals/${enc(input.approvalId)}/owner`,
+        {
+          ownerHost,
+          ownerSessionId,
+          ...(input.ownerLabel ? { ownerLabel: input.ownerLabel } : {}),
+        },
+      ];
+    }
+    return [
+      "PATCH",
+      `/api/workflows/${id}/owner`,
+      {
+        ownerHost,
+        ownerSessionId,
+        ...(input.ownerLabel ? { ownerLabel: input.ownerLabel } : {}),
+        ...(input.notifyNewOwner !== undefined ? { notifyNewOwner: input.notifyNewOwner } : {}),
+        ...(input.replayPending !== undefined ? { replayPending: input.replayPending } : {}),
+        ...(input.expectedOwnerVersion !== undefined
+          ? { expectedOwnerVersion: input.expectedOwnerVersion }
+          : {}),
+      },
+    ];
+  }
+
   const statusQuery = buildQuery({
     includeEvents: input.includeEvents ?? "tail",
     eventsLimit: input.eventsLimit ?? 80,
@@ -48,8 +113,8 @@ export function routeWorkflowAction(input: {
     includeGraph: input.includeGraph ? "1" : "0",
   });
   const map: Record<string, DaemonHttpRoute> = {
-    prepare: ["POST", "/api/workflows/prepare", input],
-    launch: ["POST", "/api/workflows/launch", input],
+    prepare: ["POST", "/api/workflows/prepare", prepareLaunchPayload],
+    launch: ["POST", "/api/workflows/launch", prepareLaunchPayload],
     list: ["GET", "/api/workflows"],
     status: ["GET", `/api/workflows/${id}${statusQuery}`],
     resume: ["POST", `/api/workflows/${id}/resume`, input],
@@ -223,6 +288,7 @@ export function routeMessageAction(
     context?: string;
     runId?: string;
     holeSiteId?: string;
+    ownerHost?: string;
     parentSessionId?: string;
     actorName?: string;
     summaryLabel?: string;
@@ -309,7 +375,14 @@ export function routeMessageAction(
         `/api/interactions/${enc(input.interactionId ?? input.qid)}/escalate`,
         { ...(input.reason ? { reason: input.reason } : {}) },
       ];
-    case "request_decision":
+    case "request_decision": {
+      const inKettu = env.KETTU_MCP_SESSION === "1";
+      const resolvedOwnerHost = input.ownerHost ?? (inKettu ? "kettu" : undefined);
+      const resolvedParentSessionId =
+        input.parentSessionId ??
+        (inKettu
+          ? env.KETTU_SESSION_ID?.trim() || undefined
+          : env.PLEXUS_PARENT_SESSION_ID?.trim() || undefined);
       return [
         "POST",
         "/api/interactions/decision",
@@ -318,9 +391,8 @@ export function routeMessageAction(
           ...(input.holeSiteId ? { holeSiteId: input.holeSiteId } : {}),
           ...(input.scope ? { scope: input.scope } : {}),
           sessionId: input.fromSessionId ?? env.PLEXUS_SESSION_ID ?? input.runId ?? "agent",
-          ...(input.parentSessionId ?? env.PLEXUS_PARENT_SESSION_ID
-            ? { parentSessionId: input.parentSessionId ?? env.PLEXUS_PARENT_SESSION_ID }
-            : {}),
+          ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+          ...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {}),
           ...(input.actorName ? { actorName: input.actorName } : {}),
           title: input.title ?? input.question ?? "",
           prompt: input.prompt ?? input.body ?? "",
@@ -329,6 +401,7 @@ export function routeMessageAction(
           ...(input.summaryLabel ? { summaryLabel: input.summaryLabel } : {}),
         },
       ];
+    }
   }
 }
 
@@ -336,10 +409,14 @@ export function routeSessionAction(
   input: {
     action: "list" | "list_jobs" | "claim_job" | "complete_job" | "wake";
     scopeId?: string;
+    scope?: string;
     harnessId?: string;
+    status?: "pending" | "claimed" | "completed" | "failed" | "cancelled";
+    terminalStatus?: "completed" | "failed";
     jobId?: string;
     workerSessionId?: string;
     text?: string;
+    structuredResult?: unknown;
     error?: string;
     sessionId?: string;
     prompt?: string;
@@ -348,21 +425,38 @@ export function routeSessionAction(
 ): DaemonHttpRoute {
   switch (input.action) {
     case "list":
-      return ["GET", `/api/sessions?scopeId=${enc(input.scopeId)}`];
+      return ["GET", `/api/sessions${buildQuery({ scopeId: input.scopeId ?? input.scope })}`];
     case "list_jobs":
-      return ["GET", `/api/workers/jobs?harnessId=${enc(input.harnessId)}`];
+      return [
+        "GET",
+        `/api/workers/jobs${buildQuery({
+          harnessId: input.harnessId,
+          status: input.status,
+        })}`,
+      ];
     case "claim_job":
       return [
         "POST",
         `/api/workers/jobs/${enc(input.jobId)}/claim`,
         { workerSessionId: input.workerSessionId ?? env.PLEXUS_SESSION_ID },
       ];
-    case "complete_job":
+    case "complete_job": {
+      const explicitTerminalStatus =
+        input.terminalStatus ??
+        (input.status === "completed" || input.status === "failed" ? input.status : undefined);
       return [
         "POST",
         `/api/workers/jobs/${enc(input.jobId)}/complete`,
-        { text: input.text, error: input.error },
+        {
+          ...(input.text !== undefined ? { text: input.text } : {}),
+          ...(input.structuredResult !== undefined
+            ? { structuredResult: input.structuredResult }
+            : {}),
+          ...(input.error !== undefined ? { error: input.error } : {}),
+          ...(explicitTerminalStatus ? { status: explicitTerminalStatus } : {}),
+        },
       ];
+    }
     case "wake":
       return [
         "POST",
@@ -370,6 +464,49 @@ export function routeSessionAction(
         { prompt: input.prompt ?? input.text ?? "" },
       ];
   }
+}
+
+export function routeArtifactAction(input: {
+  action: "list" | "get" | "publish";
+  scope?: string;
+  artifactId?: string;
+  version?: number;
+  kind?: "file" | "markdown" | "json" | "chart" | "table" | "metrics" | "board";
+  title?: string;
+  description?: string;
+  contentType?: string;
+  bytes?: number;
+  uri?: string;
+  sourcePath?: string;
+  spec?: Record<string, unknown>;
+  primary?: boolean;
+}): DaemonHttpRoute {
+  if (input.action === "publish") {
+    return [
+      "POST",
+      "/api/artifacts",
+      {
+        scope: input.scope ?? "global",
+        artifactId: input.artifactId ?? "",
+        kind: input.kind ?? "file",
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        ...(input.contentType !== undefined ? { contentType: input.contentType } : {}),
+        ...(input.bytes !== undefined ? { bytes: input.bytes } : {}),
+        ...(input.uri !== undefined ? { uri: input.uri } : {}),
+        ...(input.sourcePath !== undefined ? { sourcePath: input.sourcePath } : {}),
+        ...(input.spec !== undefined ? { spec: input.spec } : {}),
+        ...(input.primary !== undefined ? { primary: input.primary } : {}),
+      },
+    ];
+  }
+  return [
+    "GET",
+    `/api/artifacts${buildQuery({
+      scope: input.scope,
+      artifactId: input.artifactId,
+    })}`,
+  ];
 }
 
 export function routeProvidersAction(input: {
@@ -781,13 +918,19 @@ export function routeGroupAction(
     case "delete":
       return ["DELETE", `/api/groups/${g}`];
     case "add_member":
-    case "join":
+    case "join": {
+      const allowAgyEnvFallback =
+        (input.harnessId ?? "").trim().toLowerCase() === "antigravity" &&
+        env.KETTU_MCP_SESSION !== "1";
       return [
         "POST",
         `/api/groups/${g}/members`,
         {
           harnessId: input.harnessId ?? "",
-          nativeSessionId: input.nativeSessionId ?? env.ANTIGRAVITY_CONVERSATION_ID ?? "",
+          nativeSessionId:
+            input.nativeSessionId ??
+            (allowAgyEnvFallback ? env.ANTIGRAVITY_CONVERSATION_ID : undefined) ??
+            "",
           ...(input.alias ? { alias: input.alias } : {}),
           ...(input.title ? { title: input.title } : {}),
           ...(input.cwd ? { cwd: input.cwd } : {}),
@@ -796,6 +939,7 @@ export function routeGroupAction(
           ...(input.channels ? { channels: input.channels } : {}),
         },
       ];
+    }
     case "rename_member":
       return [
         "PATCH",

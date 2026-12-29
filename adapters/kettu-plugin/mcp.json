@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "plexus": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/plexus-mcp.mjs"],
+      "env": {
+        "KETTU_MCP_SESSION": "1",
+        "NODE_USE_ENV_PROXY": "0"
+      }
+    }
+  }
+}

@@ -1,0 +1,138 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "plexus-kettu-bridge",
+  "displayName": "Plexus Bridge",
+  "version": "0.1.6",
+  "description": "Connects Kettu to your local Plexus daemon over loopback so workflow holes, escalations, and completion wake the owning Kettu session reliably without leaving your computer.",
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "api": 1,
+      "script": "./sh.kettu/main.js",
+      "category": "integration",
+      "title": {
+        "en": "Plexus Bridge",
+        "zh-CN": "Plexus 多宿主唤醒桥接"
+      },
+      "description": {
+        "en": "Registers Kettu with your local Plexus daemon over loopback (127.0.0.1) to sync session descriptors and deliver workflow wakeups back to the owning Kettu session.",
+        "zh-CN": "通过本机回环地址将 Kettu 注册到 Plexus 守护进程，实时同步会话目录并将工作流待填节点、求助与完成通知精准唤醒到归属的 Kettu 会话。"
+      },
+      "permissions": [
+        "sessions.summary",
+        "sessions.control",
+        "projects.paths",
+        "network.listen",
+        "network.custom",
+        "tools",
+        "background",
+        "system.notify"
+      ],
+      "events": [
+        "session.started",
+        "session.created",
+        "session.renamed",
+        "session.archived",
+        "session.unarchived",
+        "settings.changed",
+        "background.wake",
+        "network.request",
+        "view.data",
+        "view.action",
+        "action.run"
+      ],
+      "background": {
+        "start": true,
+        "every": "5m"
+      },
+      "settings": [
+        {
+          "key": "daemonUrl",
+          "type": "url",
+          "title": {
+            "en": "Plexus Daemon URL",
+            "zh-CN": "Plexus 守护进程地址"
+          },
+          "description": {
+            "en": "Loopback URL of your local Plexus daemon (default http://127.0.0.1:41777).",
+            "zh-CN": "本机 Plexus 守护进程的回环地址（默认 http://127.0.0.1:41777）。"
+          },
+          "default": "http://127.0.0.1:41777",
+          "required": true
+        },
+        {
+          "key": "daemonToken",
+          "type": "secret",
+          "title": {
+            "en": "Plexus Daemon Token",
+            "zh-CN": "Plexus 守护进程访问令牌"
+          },
+          "description": {
+            "en": "Bearer token from your local Plexus daemon.token file.",
+            "zh-CN": "本机 Plexus 数据目录中 daemon.token 文件的访问令牌。"
+          },
+          "required": false
+        },
+        {
+          "key": "notifyOnFailure",
+          "type": "boolean",
+          "title": {
+            "en": "Notify on wakeup or auth errors",
+            "zh-CN": "唤醒或鉴权异常时发送桌面通知"
+          },
+          "default": true
+        }
+      ],
+      "tools": [
+        {
+          "name": "plexus_kettu_status",
+          "description": "Inspect the live Kettu <-> Plexus wakeup bridge registration state, daemon URL, and synchronized session count.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "plexus_kettu_sync_sessions",
+          "description": "Immediately resynchronize active Kettu session descriptors and bridge registration with the local Plexus daemon.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      ],
+      "views": [
+        {
+          "id": "bridge-status",
+          "kind": "detail",
+          "title": {
+            "en": "Plexus Bridge",
+            "zh-CN": "Plexus 桥接"
+          },
+          "icon": "link",
+          "pane": true
+        }
+      ],
+      "actions": [
+        {
+          "id": "sync-now",
+          "title": {
+            "en": "Sync Plexus Bridge",
+            "zh-CN": "同步 Plexus 桥接"
+          },
+          "icon": "reload"
+        },
+        {
+          "id": "open-status",
+          "title": {
+            "en": "Open Plexus Bridge Status",
+            "zh-CN": "查看 Plexus 桥接状态"
+          },
+          "icon": "link"
+        }
+      ]
+    }
+  }
+}

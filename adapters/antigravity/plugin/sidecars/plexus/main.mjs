@@ -22,7 +22,9 @@ export function resolvePlexusHomeDir(env = process.env) {
     env.PLEXUS_HOME?.trim() ||
     (process.platform === "win32"
       ? join(env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"), "Plexus")
-      : join(env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"), "plexus"))
+      : process.platform === "darwin"
+        ? join(env.HOME?.trim() || homedir(), "Library", "Application Support", "Plexus")
+        : join(env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"), "plexus"))
   );
 }
 
@@ -92,12 +94,9 @@ if (isDirectRun) {
   }
   const { startPlexusSidecarServer } = await import(pathToFileURL(bridgeEntry).href);
 
-  const plexusHome = resolvePlexusHomeDir(process.env);
   void ensureDaemonIfMissing(manifest);
   const handle = await startPlexusSidecarServer({
     getDaemonEndpoint: () => readDaemonConnectionSafe(process.env),
-    cursorFilePath: join(plexusHome, "sidecar-wakeup-cursor.json"),
-    dbPath: join(plexusHome, "plexus.db"),
   });
 
   const watchedFiles = [

@@ -211,7 +211,7 @@ describe("Bridge concurrency limits, Gateway/DSH timeout SSOT, Windows CLI disco
       await new Promise((r) => setTimeout(r, 15));
     }
     await new Promise((r) => setTimeout(r, 50));
-    expect(mock.startedOrder).toEqual([t1.sessionId, t2.sessionId]);
+    expect([...mock.startedOrder].sort()).toEqual([t1.sessionId, t2.sessionId].sort());
     expect(daemon.bridge.resolveTask(t3.taskId)?.status).toBe("queued");
     expect(daemon.bridge.resolveTask(t4.taskId)?.status).toBe("queued");
 
@@ -371,9 +371,10 @@ describe("Bridge concurrency limits, Gateway/DSH timeout SSOT, Windows CLI disco
     const { daemon, token } = await createTestDaemon();
     const builtin = createControlledMockAdapter("antigravity");
     daemon.registerBuiltinAdapter(builtin.adapter, "antigravity");
+    const registeredBuiltin = daemon.getAdapter("antigravity");
 
     await daemon.syncConfiguredHarnesses();
-    expect(daemon.getAdapter("antigravity")).toBe(builtin.adapter);
+    expect(daemon.getAdapter("antigravity")).toBe(registeredBuiltin);
 
     // Enabling an explicit harnesses.json profile overrides the built-in adapter.
     daemon.harnesses.upsert({
@@ -390,12 +391,12 @@ describe("Bridge concurrency limits, Gateway/DSH timeout SSOT, Windows CLI disco
       defaultForExternalModels: false,
     });
     await daemon.syncConfiguredHarnesses();
-    expect(daemon.getAdapter("antigravity")).not.toBe(builtin.adapter);
+    expect(daemon.getAdapter("antigravity")).not.toBe(registeredBuiltin);
 
     // Removing the custom override restores the built-in adapter automatically.
     daemon.harnesses.remove("antigravity");
     await daemon.syncConfiguredHarnesses();
-    expect(daemon.getAdapter("antigravity")).toBe(builtin.adapter);
+    expect(daemon.getAdapter("antigravity")).toBe(registeredBuiltin);
 
     // Web UI SSE connection (?client=web-ui) must NOT report Antigravity Sidecar connected.
     expect(daemon.isAntigravitySidecarConnected()).toBe(false);

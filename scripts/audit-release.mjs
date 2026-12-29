@@ -11,6 +11,7 @@ const checkGitAuthor = args.includes("--check-git-author");
 const requireBinary = args.includes("--require-binary");
 
 const PUBLIC_ROOTS = [
+  ".gitattributes",
   ".gitignore",
   "LICENSE",
   "NOTICE.md",
@@ -130,6 +131,8 @@ function checkVersionParity(violations) {
     "packages/skills/package.json",
     "adapters/antigravity/package.json",
     "adapters/antigravity/plugin/plugin.json",
+    "adapters/kettu-plugin/package.json",
+    "adapters/kettu-plugin/plugin.json",
     "adapters/hosts/plugins/plexus/plugin.json",
     "adapters/hosts/plugins/plexus/kimi.plugin.json",
     "adapters/hosts/plugins/plexus/.zcode-plugin/plugin.json",
@@ -298,8 +301,25 @@ function verifyGitAuthor(violations) {
   }
 }
 
+function verifySkillsParity(violations) {
+  const syncScript = join(repoRoot, "scripts", "sync-skills.mjs");
+  if (!existsSync(syncScript)) return;
+  try {
+    execSync(`"${process.execPath}" "${syncScript}" --check`, {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  } catch (err) {
+    const stderr =
+      err && typeof err === "object" && "stderr" in err ? String(err.stderr ?? "").trim() : "";
+    violations.push(`skills_drift: ${stderr || "mirrors out of sync with packages/skills/skills"}`);
+  }
+}
+
 const violations = [];
 const version = checkVersionParity(violations);
+verifySkillsParity(violations);
 const publicFiles = collectPublicFiles();
 scanPublicFiles(publicFiles, violations);
 const auditedBinary = scanDesktopBinary(violations);

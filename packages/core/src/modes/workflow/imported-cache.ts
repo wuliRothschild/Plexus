@@ -12,11 +12,64 @@ import {
 
 export class AmendPredecessorError extends Error {
   constructor(
-    public readonly code: "PredecessorNotFound" | "MissingMessageBoundary",
+    public readonly code:
+      | "PredecessorNotFound"
+      | "MissingMessageBoundary"
+      | "AlreadySuperseded",
     message: string,
   ) {
     super(message);
     this.name = "AmendPredecessorError";
+  }
+}
+
+/**
+ * Non-mutating preflight check verifying that all completed ask nodes on unique named actors
+ * in `predecessorRunId` carry a numeric `messageBoundary`, so `amend()` can fail fast BEFORE
+ * aborting a running predecessor.
+ */
+export function validatePredecessorMessageBoundaries(
+  journal: JournalStorePort,
+  predecessorRunId: string,
+): void {
+  const allActors = journal.listActors(predecessorRunId, { withPersona: true });
+  const nameCounts = new Map<string, number>();
+  for (const actor of allActors) {
+    if (actor.name) {
+      nameCounts.set(actor.name, (nameCounts.get(actor.name) ?? 0) + 1);
+    }
+  }
+  const askNodes = journal.listNodes(predecessorRunId, {
+    kinds: ["ask"],
+    withResult: false,
+  });
+  const nodesByActorKey = new Map<string, NodeRecord[]>();
+  for (const node of askNodes) {
+    if (!node.actorSiteId || node.actorOrdinal === undefined) continue;
+    const k = `${node.actorSiteId}@${node.actorOrdinal}`;
+    const list = nodesByActorKey.get(k) ?? [];
+    list.push(node);
+    nodesByActorKey.set(k, list);
+  }
+  for (const actor of allActors) {
+    if (!actor.name || nameCounts.get(actor.name) !== 1 || !actor.persona) continue;
+    const actorNodes = (nodesByActorKey.get(`${actor.siteId}@${actor.ordinal}`) ?? []).sort(
+      (a, b) => (a.actorSeq ?? 0) - (b.actorSeq ?? 0),
+    );
+    for (let seq = 0; seq < actorNodes.length; seq += 1) {
+      const n = actorNodes[seq]!;
+      if (n.actorSeq !== seq) break;
+      if (n.status === "completed") {
+        if (typeof n.messageBoundary !== "number") {
+          throw new AmendPredecessorError(
+            "MissingMessageBoundary",
+            `Completed ask ${n.siteId}#${n.ordinal} on actor "${actor.name}" lacks messageBoundary`,
+          );
+        }
+      } else {
+        break;
+      }
+    }
   }
 }
 

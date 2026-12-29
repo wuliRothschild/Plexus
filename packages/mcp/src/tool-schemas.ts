@@ -2,9 +2,24 @@ import { z } from "zod";
 
 export const WORKFLOW_TOOL_SCHEMA = {
   action: z
-    .enum(["prepare", "launch", "status", "list", "resume", "amend", "fill_hole", "stop", "delete", "hub"])
-    .describe("Workflow lifecycle action: prepare -> confirm -> launch, or inspect/resume/amend/fill_hole/stop/delete/hub."),
-  runId: z.string().optional().describe("Target workflow run ID (required for status/resume/amend/fill_hole/stop/delete)."),
+    .enum([
+      "prepare",
+      "launch",
+      "status",
+      "list",
+      "resume",
+      "amend",
+      "fill_hole",
+      "set_owner",
+      "stop",
+      "delete",
+      "hub",
+    ])
+    .describe(
+      "Workflow lifecycle action: prepare -> confirm -> launch, or inspect/resume/amend/fill_hole/set_owner/stop/delete/hub.",
+    ),
+  runId: z.string().optional().describe("Target workflow run ID (required for status/resume/amend/fill_hole/set_owner/stop/delete)."),
+  approvalId: z.string().optional().describe("Pending approval ID (optional target for action=set_owner on unlaunched workflows)."),
   cwd: z.string().optional().describe("Workspace directory path where the workflow operates."),
   scriptText: z.string().optional().describe("TypeScript Dynamic Workflow (.dwf.ts) source text for prepare/launch/amend."),
   savedWorkflowId: z.string().optional().describe("Saved hub workflow ID to launch instead of inline scriptText."),
@@ -14,7 +29,14 @@ export const WORKFLOW_TOOL_SCHEMA = {
   body: z.string().optional().describe("TypeScript code/value filling the requested hole site."),
   maxConcurrency: z.number().int().positive().optional().describe("Maximum concurrent workflow subagents."),
   subagentModel: z.string().optional().describe("Default model target for workflow subagents (canonical harness:provider/model$effort)."),
+  defaultModel: z.string().optional().describe("Alias for default subagent model target when preparing or launching."),
+  ownerHost: z.string().optional().describe("Authoritative lead host runtime owning wakeups (e.g. 'kettu', 'antigravity', 'plexus')."),
+  ownerSessionId: z.string().optional().describe("New lead session ID when rebinding ownership via action=set_owner."),
+  ownerLabel: z.string().optional().describe("Human-readable display label for the bound lead session."),
   parentSessionId: z.string().optional().describe("Lead/parent conversation ID to wake at holes, escalations, and completion."),
+  notifyNewOwner: z.boolean().optional().describe("On action=set_owner: send a structured <workflow-owner-handoff> summary to the new lead session."),
+  replayPending: z.boolean().optional().describe("On action=set_owner: replay open holes, escalations, and decisions to the new lead session (default true)."),
+  expectedOwnerVersion: z.number().int().nonnegative().optional().describe("Optional optimistic concurrency guard for action=set_owner."),
   fallbackModels: z.array(z.string()).optional().describe("Ordered fallback model refs if primary subagentModel fails."),
   permissionPolicy: z
     .enum(["ask", "auto-edit", "full-auto", "read-only"])
@@ -124,6 +146,7 @@ export const MESSAGE_TOOL_SCHEMA = {
   context: z.string().optional().describe("Optional supporting details for request_decision."),
   runId: z.string().optional().describe("Associated workflow run ID for request_decision."),
   holeSiteId: z.string().optional().describe("Associated workflow hole site ID for request_decision."),
+  ownerHost: z.string().optional().describe("Authoritative lead host runtime to wake once the user responds (e.g. 'kettu', 'antigravity', 'plexus')."),
   parentSessionId: z.string().optional().describe("Parent session ID to wake once the user responds."),
   actorName: z.string().optional().describe("Display name of the requesting agent."),
   summaryLabel: z.string().optional().describe("Short badge/group label for the decision card."),
@@ -150,25 +173,42 @@ export const SESSION_TOOL_SCHEMA = {
     .enum(["list", "list_jobs", "claim_job", "complete_job", "wake"])
     .describe("Unified session listing, host-pull worker job queue, or session wake action."),
   scopeId: z.string().optional().describe("Optional scope filter for action=list."),
+  scope: z.string().optional().describe("Optional alias for scopeId on action=list."),
   harnessId: z.string().optional().describe("Optional harness filter for action=list_jobs."),
+  status: z
+    .enum(["pending", "claimed", "completed", "failed", "cancelled"])
+    .optional()
+    .describe("Optional job status filter on action=list_jobs, or terminal status ('completed' | 'failed') on action=complete_job."),
+  terminalStatus: z
+    .enum(["completed", "failed"])
+    .optional()
+    .describe("Explicit terminal status ('completed' or 'failed') on action=complete_job."),
   jobId: z.string().optional().describe("Worker job ID for claim_job/complete_job."),
   workerSessionId: z.string().optional().describe("Session ID claiming a worker job."),
   text: z.string().optional().describe("Completed job output text or wake prompt."),
+  structuredResult: z.unknown().optional().describe("Optional structured JSON result payload on action=complete_job."),
   error: z.string().optional().describe("Error string when reporting a failed job in complete_job."),
   sessionId: z.string().optional().describe("Target session ID for action=wake."),
   prompt: z.string().optional().describe("Prompt delivered to the target session on action=wake."),
 };
 
 export const ARTIFACT_TOOL_SCHEMA = {
-  action: z.enum(["list", "publish"]).describe("List existing artifacts or publish a new versioned artifact."),
+  action: z.enum(["list", "get", "publish"]).describe("List existing artifacts, fetch a specific artifact, or publish a new versioned artifact."),
   scope: z.string().optional().describe("Scope owning the artifact (e.g. run:<id>, board:<id>)."),
-  artifactId: z.string().optional().describe("Optional explicit artifact ID."),
+  artifactId: z.string().optional().describe("Artifact ID (optional on list/publish, targeted on get)."),
+  version: z.number().int().positive().optional().describe("Optional artifact version hint."),
   kind: z
     .enum(["file", "markdown", "json", "chart", "table", "metrics", "board"])
     .optional()
     .describe("Artifact media/rendering kind."),
   title: z.string().optional().describe("Display title for the artifact card."),
+  description: z.string().optional().describe("Optional human-readable summary of the artifact."),
+  contentType: z.string().optional().describe("Optional MIME content type."),
+  bytes: z.number().int().nonnegative().optional().describe("Optional byte size."),
   uri: z.string().optional().describe("Local file path or URI pointing to the artifact content."),
+  sourcePath: z.string().optional().describe("Optional workspace-relative or absolute source file path."),
+  spec: z.record(z.string(), z.unknown()).optional().describe("Optional structured visualization/data specification."),
+  primary: z.boolean().optional().describe("Mark as the primary artifact for its scope."),
 };
 
 export const PROVIDERS_TOOL_SCHEMA = {

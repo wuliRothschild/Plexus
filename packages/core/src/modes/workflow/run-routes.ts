@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
 import {
+  normalizeOwnerHostKind,
+  RebindWorkflowOwnerRequestSchema,
   SwitchModelRequestSchema,
   WorkflowStopRequestSchema,
   WORKFLOW_WORKSPACE_LIMITS,
+  type OwnerHostKind,
   type PermissionPolicy,
 } from "@plexus/protocol";
+import { resolveEffectiveOwnerHost } from "../../daemon/owner-target.js";
 import { ModelSwitchValidationError } from "../../runtime/model-switch-service.js";
-import { holeInteractionId } from "../../bus/interactions.js";
+import { holeInteractionId, InteractionAlreadyResolvedError } from "../../bus/interactions.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
 import { AmendPredecessorError } from "./imported-cache.js";
 import type {
@@ -80,10 +83,66 @@ export function registerWorkflowRoutes(
       return true;
     }
 
+    const validateLeadHostBinding = (opts: {
+      explicitHost?: string;
+      parentSessionId?: string;
+      callerHostHeader?: string;
+    }):
+      | { ok: true; ownerHost?: OwnerHostKind; parentSessionId?: string }
+      | { ok: false; code: string; error: string } => {
+      const headerHost = normalizeOwnerHostKind(opts.callerHostHeader);
+      const bodyHost = normalizeOwnerHostKind(opts.explicitHost);
+      const effectiveHost = bodyHost ?? headerHost;
+      const sid = opts.parentSessionId?.trim() || undefined;
+
+      if (effectiveHost === "kettu") {
+        if (!sid) {
+          return {
+            ok: false,
+            code: "owner_session_required",
+            error:
+              'Kettu workflow prepare/launch requires explicit parentSessionId (call kettu get_session() to obtain your Kettu session id)',
+          };
+        }
+        // Prefer exact `(kettu, sid)` match FIRST so a same-id Antigravity session with a newer
+        // timestamp can NEVER falsely reject a valid Kettu session (P0-1).
+        if (!daemon.bridges.hasSessionOnHost("kettu", sid)) {
+          const isKnownAgyBridge = daemon.bridges.hasSessionOnHost("antigravity", sid);
+          const isKnownAgyCtx = daemon
+            .listHostContexts()
+            .some(
+              (e) =>
+                e.conversationId === sid &&
+                normalizeOwnerHostKind(e.harnessId) === "antigravity",
+            );
+          if (isKnownAgyBridge || isKnownAgyCtx) {
+            return {
+              ok: false,
+              code: "owner_host_session_mismatch",
+              error: `Session "${sid}" belongs to Antigravity, not Kettu. Pass your Kettu session id from get_session().`,
+            };
+          }
+        }
+      }
+      return { ok: true, ownerHost: effectiveHost, parentSessionId: sid };
+    };
+
+    const isChildOrScopedCaller = (): boolean => {
+      const callerHeader = String(ctx.req.headers["x-plexus-caller"] ?? "").trim();
+      if (callerHeader.startsWith("task:")) return true;
+      const auth = String(ctx.req.headers.authorization ?? "");
+      const candidate = auth.startsWith("Bearer ")
+        ? auth.slice("Bearer ".length).trim()
+        : (ctx.url.searchParams.get("token")?.trim() ?? "");
+      return Boolean(candidate && daemon.resolveSessionToken(candidate));
+    };
+
     if (ctx.pathname === "/api/workflows/prepare" && ctx.method === "POST") {
       const body = await ctx.readJsonBody<
         Parameters<WorkflowRunService["prepare"]>[0] & {
           name?: string;
+          ownerHost?: string;
+          ownerLabel?: string;
           parentSessionId?: string;
           maxConcurrency?: number;
           fallbackModels?: string[];
@@ -91,50 +150,82 @@ export function registerWorkflowRoutes(
           requestApproval?: boolean;
         }
       >();
-      const prepared = await service.prepare(body);
+      const callerHostHeader =
+        typeof ctx.req.headers["x-plexus-caller-host"] === "string"
+          ? ctx.req.headers["x-plexus-caller-host"]
+          : undefined;
+      const binding = validateLeadHostBinding({
+        explicitHost: body.ownerHost,
+        parentSessionId: body.parentSessionId,
+        callerHostHeader,
+      });
+      if (!binding.ok) {
+        ctx.sendJson(400, { ok: false, code: binding.code, error: binding.error });
+        return true;
+      }
+
+      const effectiveCwd =
+        body.cwd?.trim() ||
+        daemon.resolveHostWorkspaceCwd({
+          ...(binding.ownerHost ? { host: binding.ownerHost } : {}),
+          ...(binding.parentSessionId ? { sessionId: binding.parentSessionId } : {}),
+        });
+      if (!effectiveCwd) {
+        ctx.sendJson(400, {
+          ok: false,
+          code: "cwd_required",
+          error:
+            "Unable to resolve workspace cwd for this host session; pass an explicit cwd or ensure the owning host bridge reports the session project path.",
+        });
+        return true;
+      }
+
+      const prepared = await service.prepare({ ...body, cwd: effectiveCwd });
       const { compiled: _compiled, ...serializable } = prepared;
       let approvalId: string | undefined;
       if (prepared.ok && body.requestApproval !== false) {
-        const normPrepCwd = resolve(body.cwd).toLowerCase();
-        const normPrepName = body.name?.trim().toLowerCase() || undefined;
         const parentSessionId =
-          body.parentSessionId?.trim() || daemon.getLatestHostConversationId(body.cwd);
-        for (const existingAppr of service.listPendingApprovals()) {
-          const sameCwd = resolve(existingAppr.cwd).toLowerCase() === normPrepCwd;
-          const sameHash = existingAppr.scriptHash === prepared.scriptHash && sameCwd;
-          const sameName = Boolean(
-            sameCwd && normPrepName && existingAppr.name?.trim().toLowerCase() === normPrepName,
-          );
-          const sameParent = Boolean(
-            sameCwd && parentSessionId && existingAppr.parentSessionId?.trim() === parentSessionId,
-          );
-          if (sameHash || sameName || sameParent) {
-            service.deletePendingApproval(existingAppr.approvalId);
-            daemon.bus.publish({
-              scope: "global",
-              type: "workflow.approval_resolved",
-              payload: {
-                approvalId: existingAppr.approvalId,
-                scriptHash: existingAppr.scriptHash,
-                outcome: "superseded",
-              },
-            });
-          }
-        }
+          binding.parentSessionId ||
+          (binding.ownerHost === "kettu"
+            ? undefined
+            : daemon.getLatestHostConversationId(effectiveCwd));
+        const resolvedOwnerHost = resolveEffectiveOwnerHost({
+          explicitHost: binding.ownerHost,
+          parentSessionId,
+          isPlexusSession: (sid) => daemon.db.isOpen && Boolean(daemon.sessions.get(sid)),
+          lookupBridgeHost: (sid) => daemon.bridges.lookupHostForSession(sid),
+          fallbackLegacy: true,
+        });
+        const replaceable = service.findReplaceablePendingApprovals({
+          scriptHash: prepared.scriptHash,
+          cwd: effectiveCwd,
+          name: body.name,
+          ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+        });
         approvalId = `appr_${randomUUID()}`;
         const approval: PendingWorkflowApproval = {
           approvalId,
           scriptText: prepared.scriptText,
           scriptHash: prepared.scriptHash,
           ...(body.name ? { name: body.name } : {}),
-          cwd: body.cwd,
+          cwd: effectiveCwd,
+          ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+          ...(body.ownerLabel?.trim() ? { ownerLabel: body.ownerLabel.trim() } : {}),
           ...(parentSessionId ? { parentSessionId } : {}),
+          status: "pending",
           ...(body.subagentModel ? { subagentModel: body.subagentModel } : {}),
           ...(body.defaultModel ? { defaultModel: body.defaultModel } : {}),
           ...(body.maxConcurrency !== undefined ? { maxConcurrency: body.maxConcurrency } : {}),
           ...(Object.keys(prepared.resolvedArgs).length > 0 ? { args: prepared.resolvedArgs } : {}),
           ...(body.fallbackModels ? { fallbackModels: body.fallbackModels } : {}),
-          permissionPolicy: body.permissionPolicy ?? daemon.getInheritedHostPermissionPolicy(),
+          permissionPolicy:
+            body.permissionPolicy ??
+            daemon.getInheritedHostPermissionPolicy({
+              ...(resolvedOwnerHost ? { host: resolvedOwnerHost } : {}),
+              ...(parentSessionId ? { sessionId: parentSessionId } : {}),
+            }),
+          permissionPolicyExplicit: body.permissionPolicy !== undefined,
           ...(prepared.boundedGraph ? { graph: prepared.boundedGraph } : {}),
           phaseNames: prepared.phaseNames,
           modelBindings: prepared.modelBindings,
@@ -142,7 +233,20 @@ export function registerWorkflowRoutes(
           worldRunCommands: prepared.worldRunCommands,
           createdAt: Date.now(),
         };
-        service.savePendingApproval(approval);
+        // Atomically supersede old pending drafts AND insert the new approval in ONE SQLite transaction
+        // so an INSERT failure NEVER drops existing pending approvals (P1-11 / P1-12).
+        const replacedApprovals = service.replacePendingApprovalsAtomically(replaceable, approval);
+        for (const existingAppr of replacedApprovals) {
+          daemon.bus.publish({
+            scope: "global",
+            type: "workflow.approval_resolved",
+            payload: {
+              approvalId: existingAppr.approvalId,
+              scriptHash: existingAppr.scriptHash,
+              outcome: "superseded",
+            },
+          });
+        }
         daemon.bus.publish({
           scope: "global",
           type: "workflow.approval_pending",
@@ -158,56 +262,178 @@ export function registerWorkflowRoutes(
       return true;
     }
 
+    const apprOwnerMatch = /^\/api\/workflows\/pending-approvals\/([^/]+)\/owner$/.exec(
+      ctx.pathname,
+    );
+    if (apprOwnerMatch && ctx.method === "PATCH") {
+      if (isChildOrScopedCaller()) {
+        ctx.sendJson(403, { error: "Child subagent sessions cannot rebind approval ownership" });
+        return true;
+      }
+      const approvalId = decodeURIComponent(apprOwnerMatch[1]!);
+      const parsed = RebindWorkflowOwnerRequestSchema.safeParse(await ctx.readJsonBody());
+      if (!parsed.success) {
+        ctx.sendJson(400, {
+          ok: false,
+          code: "invalid_rebind_request",
+          error: parsed.error.issues.map((i) => i.message).join("; "),
+        });
+        return true;
+      }
+      const existing = service.getPendingApproval(approvalId);
+      if (!existing) {
+        ctx.sendJson(404, { ok: false, code: "not_found", error: `Pending approval "${approvalId}" not found` });
+        return true;
+      }
+      if (existing.status === "launching") {
+        ctx.sendJson(409, { ok: false, code: "approval_launching", error: `Pending approval "${approvalId}" is currently launching` });
+        return true;
+      }
+      const updated = service.rebindPendingApprovalOwner(approvalId, {
+        ownerHost: parsed.data.ownerHost,
+        ownerSessionId: parsed.data.ownerSessionId,
+        ...(parsed.data.ownerLabel ? { ownerLabel: parsed.data.ownerLabel } : {}),
+      });
+      if (!updated) {
+        ctx.sendJson(409, { ok: false, code: "approval_not_pending", error: `Pending approval "${approvalId}" is no longer pending` });
+        return true;
+      }
+      ctx.sendJson(200, { ok: true, approval: updated });
+      return true;
+    }
+
     const approveMatch = /^\/api\/workflows\/pending-approvals\/([^/]+)\/approve$/.exec(
       ctx.pathname,
     );
     if (approveMatch && ctx.method === "POST") {
       const approvalId = decodeURIComponent(approveMatch[1]!);
-      const approval = service.getPendingApproval(approvalId);
-      if (!approval) {
-        ctx.sendJson(404, {
-          error: `Pending approval "${approvalId}" not found or already resolved`,
-        });
+      const releasePendingWork = service.beginPendingWork();
+      try {
+        let body: {
+          subagentModel?: string;
+          maxConcurrency?: number;
+          cwd?: string;
+        };
+        try {
+          body = await ctx.readJsonBody<{
+            subagentModel?: string;
+            maxConcurrency?: number;
+            cwd?: string;
+          }>();
+        } catch (err) {
+          ctx.sendJson(400, {
+            ok: false,
+            code: "invalid_json",
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return true;
+        }
+        const existing = service.getPendingApproval(approvalId);
+        if (!existing) {
+          ctx.sendJson(404, {
+            error: `Pending approval "${approvalId}" not found or already resolved`,
+          });
+          return true;
+        }
+        // Single-flight claim: prevents double-launch, binds durable `launchedRunId`, and preserves draft if launch fails.
+        const approval = service.claimPendingApprovalForLaunch(approvalId);
+        if (!approval) {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "approval_already_launching",
+            error: `Pending approval "${approvalId}" is already launching`,
+          });
+          return true;
+        }
+        let handle: { runId: string };
+        try {
+          handle = await service.launch({
+            ...(approval.launchedRunId ? { runId: approval.launchedRunId } : {}),
+            scriptText: approval.scriptText,
+            cwd: body.cwd ?? approval.cwd,
+            name: approval.name,
+            ownerHost: approval.ownerHost,
+            ownerLabel: approval.ownerLabel,
+            parentSessionId: approval.parentSessionId,
+            launchingApprovalId: approvalId,
+            subagentModel: body.subagentModel ?? approval.subagentModel,
+            defaultModel: approval.defaultModel,
+            maxConcurrency: body.maxConcurrency ?? approval.maxConcurrency,
+            args: approval.args,
+            fallbackModels: approval.fallbackModels,
+            // INV-1: Only pass stored `permissionPolicy` when explicitly pinned at prepare time;
+            // otherwise re-derive live from the current `(ownerHost, parentSessionId)` (Item 3).
+            ...(approval.permissionPolicyExplicit && approval.permissionPolicy
+              ? { permissionPolicy: approval.permissionPolicy }
+              : {}),
+            confirmed: true,
+          });
+        } catch (err) {
+          service.releasePendingApprovalLaunch(approvalId);
+          const message = err instanceof Error ? err.message : String(err);
+          ctx.sendJson(400, {
+            ok: false,
+            code: "approval_launch_failed",
+            error: message,
+          });
+          return true;
+        }
+
+        // Launch has succeeded (point of no return): NEVER revert draft to `pending` if DB deletion
+        // encounters a transient SQLITE_BUSY; keep `launching` guard active and retry deletion with
+        // capped exponential backoff until the DB recovers (never giving up after 6 attempts, P1-11).
+        const tryDeleteApproved = (attempt = 0): void => {
+          if (!daemon.db.isOpen) return;
+          try {
+            service.deletePendingApproval(approvalId);
+          } catch {
+            if (daemon.db.isOpen) {
+              const delayMs = Math.min(1_000, 50 * Math.pow(2, Math.min(5, attempt)));
+              const timer = setTimeout(() => tryDeleteApproved(attempt + 1), delayMs);
+              timer.unref?.();
+            }
+          }
+        };
+        tryDeleteApproved(0);
+
+        try {
+          daemon.bus.publish({
+            scope: "global",
+            type: "workflow.approval_resolved",
+            payload: {
+              approvalId,
+              scriptHash: approval.scriptHash,
+              approved: true,
+              runId: handle.runId,
+              ...(approval.ownerHost ? { ownerHost: approval.ownerHost } : {}),
+              ...(approval.parentSessionId ? { parentSessionId: approval.parentSessionId } : {}),
+              ...(approval.name ? { runName: approval.name } : {}),
+            },
+          });
+        } catch {
+          // Launch already committed; never misreport 400 or reopen approval on transient bus publish error.
+        }
+        ctx.sendJson(202, { runId: handle.runId, status: "running" });
         return true;
+      } finally {
+        releasePendingWork();
       }
-      const body = await ctx.readJsonBody<{
-        subagentModel?: string;
-        maxConcurrency?: number;
-        cwd?: string;
-      }>();
-      service.deletePendingApproval(approvalId);
-      const handle = await service.launch({
-        scriptText: approval.scriptText,
-        cwd: body.cwd ?? approval.cwd,
-        name: approval.name,
-        parentSessionId: approval.parentSessionId,
-        subagentModel: body.subagentModel ?? approval.subagentModel,
-        defaultModel: approval.defaultModel,
-        maxConcurrency: body.maxConcurrency ?? approval.maxConcurrency,
-        args: approval.args,
-        fallbackModels: approval.fallbackModels,
-        permissionPolicy: approval.permissionPolicy,
-        confirmed: true,
-      });
-      daemon.bus.publish({
-        scope: "global",
-        type: "workflow.approval_resolved",
-        payload: {
-          approvalId,
-          scriptHash: approval.scriptHash,
-          approved: true,
-          runId: handle.runId,
-          ...(approval.parentSessionId ? { parentSessionId: approval.parentSessionId } : {}),
-          ...(approval.name ? { runName: approval.name } : {}),
-        },
-      });
-      ctx.sendJson(202, { runId: handle.runId, status: "running" });
-      return true;
     }
 
     const rejectMatch = /^\/api\/workflows\/pending-approvals\/([^/]+)\/reject$/.exec(ctx.pathname);
     if (rejectMatch && ctx.method === "POST") {
       const approvalId = decodeURIComponent(rejectMatch[1]!);
+      let body: { reason?: string };
+      try {
+        body = await ctx.readJsonBody<{ reason?: string }>();
+      } catch (err) {
+        ctx.sendJson(400, {
+          ok: false,
+          code: "invalid_json",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return true;
+      }
       const approval = service.getPendingApproval(approvalId);
       if (!approval) {
         ctx.sendJson(404, {
@@ -215,8 +441,30 @@ export function registerWorkflowRoutes(
         });
         return true;
       }
-      const body = await ctx.readJsonBody<{ reason?: string }>();
-      service.deletePendingApproval(approvalId);
+      if (approval.status === "launching") {
+        ctx.sendJson(409, {
+          ok: false,
+          code: "approval_launching",
+          error: `Pending approval "${approvalId}" is currently launching`,
+        });
+        return true;
+      }
+      const deleted = service.deletePendingApproval(approvalId, { onlyStatus: "pending" });
+      if (!deleted) {
+        const latest = service.getPendingApproval(approvalId);
+        if (latest?.status === "launching") {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "approval_launching",
+            error: `Pending approval "${approvalId}" is currently launching`,
+          });
+        } else {
+          ctx.sendJson(404, {
+            error: `Pending approval "${approvalId}" not found or already resolved`,
+          });
+        }
+        return true;
+      }
       daemon.bus.publish({
         scope: "global",
         type: "workflow.approval_resolved",
@@ -225,6 +473,7 @@ export function registerWorkflowRoutes(
           scriptHash: approval.scriptHash,
           approved: false,
           ...(body.reason ? { reason: body.reason } : {}),
+          ...(approval.ownerHost ? { ownerHost: approval.ownerHost } : {}),
           ...(approval.parentSessionId ? { parentSessionId: approval.parentSessionId } : {}),
           ...(approval.name ? { runName: approval.name } : {}),
         },
@@ -234,10 +483,48 @@ export function registerWorkflowRoutes(
     }
 
     if (ctx.pathname === "/api/workflows/launch" && ctx.method === "POST") {
-      const body = await ctx.readJsonBody<LaunchWorkflowInput>();
-      const handle = await service.launch(body);
-      ctx.sendJson(202, { runId: handle.runId, status: "running" });
-      return true;
+      const releasePendingWork = service.beginPendingWork();
+      try {
+        const body = await ctx.readJsonBody<LaunchWorkflowInput & { ownerHost?: string; ownerLabel?: string }>();
+        const callerHostHeader =
+          typeof ctx.req.headers["x-plexus-caller-host"] === "string"
+            ? ctx.req.headers["x-plexus-caller-host"]
+            : undefined;
+        const binding = validateLeadHostBinding({
+          explicitHost: body.ownerHost,
+          parentSessionId: body.parentSessionId,
+          callerHostHeader,
+        });
+        if (!binding.ok) {
+          ctx.sendJson(400, { ok: false, code: binding.code, error: binding.error });
+          return true;
+        }
+        const effectiveCwd =
+          body.cwd?.trim() ||
+          daemon.resolveHostWorkspaceCwd({
+            ...(binding.ownerHost ? { host: binding.ownerHost } : {}),
+            ...(binding.parentSessionId ? { sessionId: binding.parentSessionId } : {}),
+          });
+        if (!effectiveCwd) {
+          ctx.sendJson(400, {
+            ok: false,
+            code: "cwd_required",
+            error:
+              "Unable to resolve workspace cwd for this host session; pass an explicit cwd or ensure the owning host bridge reports the session project path.",
+          });
+          return true;
+        }
+        const handle = await service.launch({
+          ...body,
+          cwd: effectiveCwd,
+          ...(binding.ownerHost ? { ownerHost: binding.ownerHost } : {}),
+          ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
+        });
+        ctx.sendJson(202, { runId: handle.runId, status: "running" });
+        return true;
+      } finally {
+        releasePendingWork();
+      }
     }
 
     if (ctx.pathname === "/api/workflows/reorder" && ctx.method === "POST") {
@@ -285,28 +572,78 @@ export function registerWorkflowRoutes(
       }
       const parentSessionId = run.parentSessionId ?? daemon.getLatestHostConversationId(run.cwd);
       const interactionId = holeInteractionId(runId, siteId);
-      const existingInteraction = daemon.interactions.get(interactionId);
+      let existingInteraction = daemon.interactions.get(interactionId);
+      if (!existingInteraction) {
+        // Verify that `siteId` is an actual currently waiting hole before accepting any decision (P1-15).
+        const state = service.getLiveRunState(runId) ?? service.projectColdRunState(runId);
+        const holeEntry = state?.holes?.find((h) => h.siteId === siteId);
+        if (!holeEntry) {
+          ctx.sendJson(404, {
+            ok: false,
+            code: "hole_not_found",
+            error: `Hole "${siteId}" does not exist on workflow run "${runId}"`,
+          });
+          return true;
+        }
+        if (holeEntry.state !== "waiting") {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "hole_not_waiting",
+            error: `Hole "${siteId}" on workflow run "${runId}" is "${holeEntry.state}", not waiting`,
+          });
+          return true;
+        }
+        const resolvedOwnerHost = normalizeOwnerHostKind(run.ownerHost);
+        service.ensureHoleInteraction({
+          runId,
+          siteId,
+          holeName: holeEntry.name,
+          runName: run.name,
+          ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+          parentSessionId,
+          cwd: run.cwd,
+        });
+        existingInteraction = daemon.interactions.get(interactionId);
+      }
+
+      if (!existingInteraction) {
+        ctx.sendJson(409, {
+          ok: false,
+          code: "hole_interaction_unavailable",
+          error: `Unable to settle hole "${siteId}" for run "${runId}"`,
+        });
+        return true;
+      }
+
       if (
-        existingInteraction &&
-        (existingInteraction.status === "pending" || existingInteraction.status === "escalated")
+        existingInteraction.status !== "pending" &&
+        existingInteraction.status !== "escalated"
       ) {
+        ctx.sendJson(409, {
+          ok: false,
+          code: "already_resolved",
+          error: `Hole "${siteId}" for run "${runId}" is already "${existingInteraction.status}"`,
+          interaction: existingInteraction,
+        });
+        return true;
+      }
+      try {
         daemon.interactions.respond(
           interactionId,
           { outcome: "answered", value: decision, text: decision },
           "human",
         );
-      } else {
-        daemon.bus.publish({
-          scope: `run:${runId}`,
-          type: "workflow.hole_decision",
-          payload: {
-            runId,
-            siteId,
-            ...(run.name ? { runName: run.name } : {}),
-            decision,
-            ...(parentSessionId ? { parentSessionId } : {}),
-          },
-        });
+      } catch (err) {
+        if (err instanceof InteractionAlreadyResolvedError) {
+          ctx.sendJson(409, {
+            ok: false,
+            code: err.code,
+            error: err.message,
+            interaction: err.interaction,
+          });
+          return true;
+        }
+        throw err;
       }
       ctx.sendJson(200, { ok: true, runId, siteId });
       return true;
@@ -320,6 +657,23 @@ export function registerWorkflowRoutes(
       const siteId = decodeURIComponent(holeNudgeMatch[2]!);
       const res = service.nudgeHole(runId, siteId);
       ctx.sendJson(res.ok ? 200 : 404, res);
+      return true;
+    }
+
+    const ownerMatch = /^\/api\/workflows\/([^/]+)\/owner$/.exec(ctx.pathname);
+    if (ownerMatch && ctx.method === "PATCH") {
+      if (isChildOrScopedCaller()) {
+        ctx.sendJson(403, {
+          ok: false,
+          code: "forbidden_child_rebind",
+          error: "Bridged subagent or scoped child sessions cannot rebind workflow ownership",
+        });
+        return true;
+      }
+      const runId = decodeURIComponent(ownerMatch[1]!);
+      const body = await ctx.readJsonBody();
+      const outcome = service.rebindOwner(runId, body);
+      ctx.sendJson(outcome.ok ? 200 : outcome.status, outcome);
       return true;
     }
 
@@ -555,6 +909,8 @@ export function registerWorkflowRoutes(
 
       ctx.sendJson(200, {
         run: runPayload,
+        owner: service.buildWorkflowOwnerView(run),
+        lastWakeupStatus: daemon.outbox.getLatestWakeupStatusForRun(runId),
         projection: service.getLiveRunState(runId) ?? service.projectColdRunState(runId),
         ...(includeGraph ? { graph: service.getRunGraph(runId) } : {}),
         meta: daemon.journal.getRunMetadata(runId),
@@ -577,6 +933,7 @@ export function registerWorkflowRoutes(
     const resumeMatch = /^\/api\/workflows\/([^/]+)\/resume$/.exec(ctx.pathname);
     if (resumeMatch && ctx.method === "POST") {
       const runId = decodeURIComponent(resumeMatch[1]!);
+      const releasePendingWork = service.beginPendingWork();
       try {
         const body = await ctx.readJsonBody<Record<string, unknown>>();
         const res = await service.resume(runId, body);
@@ -598,6 +955,8 @@ export function registerWorkflowRoutes(
         } else {
           ctx.sendJson(500, { ok: false, code: "resume_failed", error: message, message });
         }
+      } finally {
+        releasePendingWork();
       }
       return true;
     }
@@ -605,6 +964,7 @@ export function registerWorkflowRoutes(
     const amendMatch = /^\/api\/workflows\/([^/]+)\/amend$/.exec(ctx.pathname);
     if (amendMatch && ctx.method === "POST") {
       const runId = decodeURIComponent(amendMatch[1]!);
+      const releasePendingWork = service.beginPendingWork();
       try {
         const body = await ctx.readJsonBody<{
           scriptText?: string;
@@ -626,6 +986,8 @@ export function registerWorkflowRoutes(
         } else {
           ctx.sendJson(400, { ok: false, code: "amend_failed", error: message, message });
         }
+      } finally {
+        releasePendingWork();
       }
       return true;
     }

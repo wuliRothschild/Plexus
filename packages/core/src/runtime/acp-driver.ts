@@ -1,4 +1,4 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -374,13 +374,14 @@ function findWindowsStoreCodexExe(
   env: NodeJS.ProcessEnv,
   isFile: (candidate: string) => boolean,
 ): string | undefined {
+  const systemDrive = (env.SystemDrive?.trim() || "C:").replace(/[\\/]+$/, "");
   const roots = Array.from(
     new Set(
       [
         env.PLEXUS_WINDOWS_APPS_DIR?.trim(),
         env.ProgramFiles?.trim() ? join(env.ProgramFiles.trim(), "WindowsApps") : undefined,
         env.PROGRAMFILES?.trim() ? join(env.PROGRAMFILES.trim(), "WindowsApps") : undefined,
-        "C:\\Program Files\\WindowsApps",
+        join(`${systemDrive}\\`, "Program Files", "WindowsApps"),
       ].filter((d): d is string => Boolean(d)),
     ),
   );
@@ -405,6 +406,215 @@ function findWindowsStoreCodexExe(
     }
   }
   return undefined;
+}
+
+function queryWindowsRegistrySafe(regKey: string, valueName?: string): string | undefined {
+  if (process.platform !== "win32") return undefined;
+  try {
+    const args = valueName ? ["query", regKey, "/v", valueName] : ["query", regKey, "/ve"];
+    const out = execFileSync("reg.exe", args, {
+      encoding: "utf8",
+      timeout: 1_500,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      const match = /REG_(?:EXPAND_)?SZ\s+(.+)$/i.exec(line);
+      if (match?.[1]?.trim()) return match[1].trim();
+    }
+  } catch {
+    // Registry key missing or inaccessible.
+  }
+  return undefined;
+}
+
+function expandWindowsEnvRefs(raw: string, env: NodeJS.ProcessEnv): string {
+  return raw.replace(/%([^%]+)%/g, (full, name: string) => {
+    const hit = env[name] ?? env[name.toUpperCase()] ?? env[name.toLowerCase()];
+    return hit ?? full;
+  });
+}
+
+function extractExeRootFromCommandString(raw: string): string | undefined {
+  const quoted = /"([^"]+\.exe)"/i.exec(raw);
+  if (quoted?.[1]) return dirname(quoted[1]);
+  const bare = /^([^\s"]+\.exe)/i.exec(raw.trim());
+  if (bare?.[1]) return dirname(bare[1]);
+  return undefined;
+}
+
+function findDshCliInAppRoot(
+  appRoot: string,
+  isFile: (candidate: string) => boolean,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const candidates =
+    platform === "win32"
+      ? [
+          join(appRoot, "resources", "runtime", "cli", "bin", "dsh.cmd"),
+          join(appRoot, "resources", "runtime", "cli", "bin", "dsh.exe"),
+          join(appRoot, "resources", "runtime", "cli", "bin", "dsh.bat"),
+          join(appRoot, "bin", "dsh.cmd"),
+          join(appRoot, "dsh.cmd"),
+        ]
+      : platform === "darwin"
+        ? [
+            join(appRoot, "Contents", "Resources", "runtime", "cli", "bin", "dsh"),
+            join(appRoot, "resources", "runtime", "cli", "bin", "dsh"),
+            join(appRoot, "bin", "dsh"),
+          ]
+        : [
+            join(appRoot, "resources", "runtime", "cli", "bin", "dsh"),
+            join(appRoot, "bin", "dsh"),
+            join(appRoot, "dsh"),
+          ];
+  for (const cand of candidates) {
+    if (isFile(cand)) return resolve(cand);
+  }
+  return undefined;
+}
+
+/**
+ * Cross-platform, zero-hardcoded auto-discovery for the managed DeepSeek Harness Desktop App CLI.
+ * Checks `DSH_CLI_PATH`, live Windows registry `Environment\Path` / `dsh://` protocol / Uninstall keys,
+ * and standard platform application roots.
+ */
+export function findManagedDshCli(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  opts?: { skipRegistry?: boolean },
+): string | undefined {
+  const isFile = (candidate: string): boolean => {
+    try {
+      return existsSync(candidate) && statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  const explicit = env.DSH_CLI_PATH?.trim();
+  if (explicit && isFile(explicit)) return resolve(explicit);
+
+  const userHome = env.USERPROFILE?.trim() || env.HOME?.trim() || homedir();
+
+  if (platform === "win32") {
+    const winExts = [".cmd", ".exe", ".bat", ".ps1"];
+    // 1. Live Windows user/machine PATH from registry (handles fresh installs before shell restart).
+    if (!opts?.skipRegistry && process.platform === "win32") {
+      const regPaths = [
+        queryWindowsRegistrySafe("HKCU\\Environment", "Path"),
+        queryWindowsRegistrySafe(
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+          "Path",
+        ),
+      ].filter((p): p is string => Boolean(p));
+      for (const rawRegPath of regPaths) {
+        const expanded = expandWindowsEnvRefs(rawRegPath, env);
+        for (const dir of expanded.split(";").map((d) => d.trim()).filter(Boolean)) {
+          for (const ext of winExts) {
+            const cand = join(dir, `dsh${ext}`);
+            if (isFile(cand)) return resolve(cand);
+          }
+        }
+      }
+
+      // 2. Windows `dsh://` URL protocol handler & Uninstall entries.
+      const protoCommands = [
+        queryWindowsRegistrySafe("HKCU\\Software\\Classes\\dsh\\shell\\open\\command"),
+        queryWindowsRegistrySafe("HKCR\\dsh\\shell\\open\\command"),
+      ].filter((v): v is string => Boolean(v));
+      for (const cmdStr of protoCommands) {
+        const root = extractExeRootFromCommandString(expandWindowsEnvRefs(cmdStr, env));
+        if (root) {
+          const hit = findDshCliInAppRoot(root, isFile, platform);
+          if (hit) return hit;
+        }
+      }
+
+      for (const uninstallRoot of [
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+      ]) {
+        for (const subkey of ["DeepSeek Harness", "DSH", "dsh"]) {
+          const installLoc = queryWindowsRegistrySafe(`${uninstallRoot}\\${subkey}`, "InstallLocation");
+          if (installLoc) {
+            const hit = findDshCliInAppRoot(expandWindowsEnvRefs(installLoc, env), isFile, platform);
+            if (hit) return hit;
+          }
+          const displayIcon = queryWindowsRegistrySafe(`${uninstallRoot}\\${subkey}`, "DisplayIcon");
+          if (displayIcon) {
+            const root = extractExeRootFromCommandString(expandWindowsEnvRefs(displayIcon, env));
+            if (root) {
+              const hit = findDshCliInAppRoot(root, isFile, platform);
+              if (hit) return hit;
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Dynamic standard Windows application install roots (zero hardcoded drive letters).
+    const systemDrive = (env.SystemDrive?.trim() || "C:").replace(/[\\/]+$/, "");
+    const localAppData = env.LOCALAPPDATA?.trim() || join(userHome, "AppData", "Local");
+    const progFiles = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim() || join(`${systemDrive}\\`, "Program Files");
+    const progFilesX86 = env["ProgramFiles(x86)"]?.trim();
+    const candidateRoots = Array.from(
+      new Set(
+        [
+          env.DSH_INSTALL_DIR?.trim(),
+          join(`${systemDrive}\\`, "DSH"),
+          join(localAppData, "Programs", "DeepSeek Harness"),
+          join(localAppData, "Programs", "DSH"),
+          join(localAppData, "Programs", "dsh"),
+          join(localAppData, "DSH"),
+          join(progFiles, "DeepSeek Harness"),
+          join(progFiles, "DSH"),
+          ...(progFilesX86 ? [join(progFilesX86, "DeepSeek Harness"), join(progFilesX86, "DSH")] : []),
+        ].filter((r): r is string => Boolean(r)),
+      ),
+    );
+    for (const root of candidateRoots) {
+      const hit = findDshCliInAppRoot(root, isFile, platform);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  if (platform === "darwin") {
+    const candidateRoots = [
+      env.DSH_INSTALL_DIR?.trim(),
+      "/Applications/DeepSeek Harness.app",
+      "/Applications/DSH.app",
+      join(userHome, "Applications", "DeepSeek Harness.app"),
+      join(userHome, "Applications", "DSH.app"),
+    ].filter((r): r is string => Boolean(r));
+    for (const root of candidateRoots) {
+      const hit = findDshCliInAppRoot(root, isFile, platform);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  // Linux / other POSIX
+  const linuxRoots = [
+    env.DSH_INSTALL_DIR?.trim(),
+    "/opt/dsh",
+    "/opt/DeepSeek Harness",
+    join(userHome, ".local", "share", "dsh"),
+    join(userHome, ".local"),
+  ].filter((r): r is string => Boolean(r));
+  for (const root of linuxRoots) {
+    const hit = findDshCliInAppRoot(root, isFile, platform);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function isStaleManagedDshPath(commandPath: string): boolean {
+  const base = basename(commandPath).toLowerCase();
+  return base === "dsh" || base === "dsh.cmd" || base === "dsh.exe" || base === "dsh.bat";
 }
 
 /**
@@ -482,7 +692,19 @@ export function resolveExecutableCommand(
       }
     }
     if (!hasExplicitExt && isFile(trimmed)) return resolve(trimmed);
+    // Smart fallback ONLY when a configured path points to a stale/uninstalled DSH wrapper
+    // (e.g. legacy npm `dsh.cmd`); never silently hijack explicit missing custom non-DSH binaries.
+    if (isStaleManagedDshPath(trimmed)) {
+      const fromPath = resolveExecutableCommand("dsh", env, platform);
+      if (fromPath) return fromPath;
+    }
     return undefined;
+  }
+
+  const lowerBareName = trimmed.toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/i, "");
+  if (lowerBareName === "dsh") {
+    const explicitDsh = env.DSH_CLI_PATH?.trim();
+    if (explicitDsh && isFile(explicitDsh)) return resolve(explicitDsh);
   }
 
   const pathEnv = env.PATH ?? env.Path ?? "";
@@ -502,8 +724,13 @@ export function resolveExecutableCommand(
     }
   }
 
+  if (lowerBareName === "dsh") {
+    const managedDsh = findManagedDshCli(env, platform);
+    if (managedDsh) return managedDsh;
+  }
+
   if (platform === "win32") {
-    const lowerName = trimmed.toLowerCase().replace(/\.(exe|cmd|bat|com|ps1)$/i, "");
+    const lowerName = lowerBareName;
     const userHome = env.USERPROFILE?.trim() || env.HOME?.trim() || homedir();
     const appData = env.APPDATA?.trim() || join(userHome, "AppData", "Roaming");
     const localAppData = env.LOCALAPPDATA?.trim() || join(userHome, "AppData", "Local");
@@ -673,11 +900,12 @@ export async function probeAcpHarness(
     baseEnv,
   });
   const cwd = profile.cwd ? resolve(profile.cwd) : process.cwd();
-  const child = spawnAcpChild(resolved, isolation.args, cwd, {
-    ...baseEnv,
-    ...(profile.env ?? {}),
-    ...isolation.envOverrides,
+  const probeEnv = buildIsolatedChildEnv({
+    baseEnv,
+    profileEnv: profile.env,
+    overrides: isolation.envOverrides,
   });
+  const child = spawnAcpChild(resolved, isolation.args, cwd, probeEnv);
 
   const stderrLines: string[] = [];
   child.stderr.setEncoding("utf8");
@@ -857,6 +1085,16 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       getSessionStatus: async (sessionId) => this.sessions.get(sessionId)?.record,
       dispose: async () => this.dispose(),
       [Symbol.asyncDispose]: async () => this.dispose(),
+    };
+  }
+
+  staticDescriptor() {
+    return {
+      harnessId: this.profile.id,
+      displayName: this.profile.displayName,
+      enabled: this.profile.enabled,
+      ownedModelPrefixes: [this.profile.id],
+      ownsModel: (target: ModelTarget) => this.ownsModelImpl(target),
     };
   }
 

@@ -31,7 +31,7 @@ function writeRichAcpServerScript(
   writeFileSync(
     scriptPath,
     `
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const mode = ${JSON.stringify(opts.mode)};
@@ -39,6 +39,11 @@ const stateFile = ${JSON.stringify(opts.stateFile ?? "")};
 const externalFile = ${JSON.stringify(opts.externalFile ?? "")};
 const rl = createInterface({ input: process.stdin });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const saveState = (st) => {
+  const tmp = stateFile + "." + process.pid + "." + Math.random().toString(36).slice(2) + ".tmp";
+  writeFileSync(tmp, JSON.stringify(st), "utf8");
+  renameSync(tmp, stateFile);
+};
 
 let capturedSystemPrompt = "";
 let setConfigCalls = [];
@@ -69,7 +74,7 @@ rl.on("line", (line) => {
       const st = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { step1: 0, step2: 0 };
       st.resumeCalls = (st.resumeCalls ?? 0) + 1;
       st.lastResumedSessionId = msg.params?.sessionId;
-      writeFileSync(stateFile, JSON.stringify(st), "utf8");
+      saveState(st);
     }
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     return;
@@ -79,7 +84,7 @@ rl.on("line", (line) => {
     if (mode === "flaky" && stateFile) {
       const st = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { step1: 0, step2: 0 };
       st.closeCalls = (st.closeCalls ?? 0) + 1;
-      writeFileSync(stateFile, JSON.stringify(st), "utf8");
+      saveState(st);
     }
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     return;
@@ -196,7 +201,7 @@ rl.on("line", (line) => {
       const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { step1: 0, step2: 0 };
       if (promptText.includes("STEP_TWO")) {
         state.step2 += 1;
-        writeFileSync(stateFile, JSON.stringify(state), "utf8");
+        saveState(state);
         if (state.failStep2) {
           send({
             jsonrpc: "2.0",
@@ -217,7 +222,7 @@ rl.on("line", (line) => {
         return;
       }
       state.step1 += 1;
-      writeFileSync(stateFile, JSON.stringify(state), "utf8");
+      saveState(state);
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -670,21 +675,31 @@ describe("Workflow Parity: ACP Tuple+$Effort Routing, Deterministic Skills, Prov
     }
     const holeEvt = busEvents.find((e) => e.type === "workflow.hole-reached");
     expect(holeEvt?.payload?.parentSessionId).toBe("conv-main-999");
+    const holeSiteId = String(
+      (holeEvt?.payload?.event as { instance?: { siteId?: string } } | undefined)?.instance
+        ?.siteId ??
+        holeEvt?.payload?.siteId ??
+        "",
+    );
+    expect(holeSiteId).toBeTruthy();
 
-    // Push human-language hole decision
-    const decRes = await fetch(`${conn.url}/api/workflows/${encodeURIComponent(runId)}/holes/hole%231/decision`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${conn.token}`,
-        "Content-Type": "application/json",
+    // Push human-language hole decision against the actual waiting hole siteId
+    const decRes = await fetch(
+      `${conn.url}/api/workflows/${encodeURIComponent(runId)}/holes/${encodeURIComponent(holeSiteId)}/decision`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${conn.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ decision: "选择主路径 A 继续执行" }),
       },
-      body: JSON.stringify({ decision: "选择主路径 A 继续执行" }),
-    });
+    );
     expect(decRes.status).toBe(200);
     const decEvt = busEvents.find((e) => e.type === "workflow.hole_decision");
     expect(decEvt?.payload).toMatchObject({
       runId,
-      siteId: "hole#1",
+      siteId: holeSiteId,
       decision: "选择主路径 A 继续执行",
       parentSessionId: "conv-main-999",
     });

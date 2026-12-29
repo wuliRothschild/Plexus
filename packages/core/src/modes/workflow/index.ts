@@ -9,6 +9,7 @@ export {
   PlexusWorkflowDriver,
   findProviderProfileByAlias,
   resolveOwningAdapterAndTarget,
+  resolveOwningAdapterStatic,
   validateModelReasoningSupport,
   type WorkflowDriverOptions,
 } from "./driver.js";
@@ -33,6 +34,8 @@ export {
   type LaunchedWorkflowHandle,
   type PendingWorkflowApproval,
   type PreparedWorkflow,
+  type RebindWorkflowOwnerOutcome,
+  type RebindWorkflowOwnerResult,
   type ResumeRejectedCode,
   type ResumeWorkflowResult,
   type UpdateWorkflowSettingsResult,

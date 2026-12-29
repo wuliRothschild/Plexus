@@ -5,13 +5,20 @@ export {
   type DiagnosticLevel,
 } from "./diagnostic-log.js";
 export {
+  HostBridgeRegistry,
+  type ActiveHostBridgeRecord,
+  type HostBridgeRegistryOptions,
+} from "./host-bridge-registry.js";
+export {
   DaemonAlreadyRunningError,
   acquireDaemonLock,
+  acquireExclusiveDaemonLock,
   ensureDaemonToken,
   isProcessAlive,
   readDaemonConnection,
   readDaemonLock,
   type DaemonLockInfo,
+  type ExclusiveDaemonLockHandle,
 } from "./lock.js";
 export {
   buildNativeSessionOpenPlan,
@@ -26,6 +33,13 @@ export {
   type OpenNativeSessionResult,
 } from "./native-session-opener.js";
 export {
+  backfillLegacyInteractionOwnership,
+  resolveEffectiveOwnerHost,
+  resolveEffectiveOwnerTarget,
+  type ResolveOwnerHostInput,
+} from "./owner-target.js";
+export {
+  DEFAULT_DAEMON_PORT,
   PlexusDaemon,
   type AntigravityRuntimeContext,
   type DaemonRouteContext,

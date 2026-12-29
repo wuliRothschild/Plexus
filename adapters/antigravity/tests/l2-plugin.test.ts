@@ -208,7 +208,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     });
   });
 
-  it("pushes live daemon workflow wakeups into active Antigravity conversation and skips pre-connect backlog", async () => {
+  it("delivers Core Outbox wakeups to Antigravity Sidecar over authenticated loopback callback and enforces strict host/auth guards", async () => {
     const homeDir = mkdtempSync(join(tmpdir(), "plexus-wake-home-"));
     const repoDir = mkdtempSync(join(tmpdir(), "plexus-wake-repo-"));
     cleanups.push(() => {
@@ -221,11 +221,19 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     const daemonConn = await daemon.start();
     cleanups.push(() => daemon.stop());
 
-    // Pre-connect historical event should NOT replay when sidecar connects later.
+    // Event published while Antigravity Sidecar is offline is durably queued in Core Outbox
+    // and delivered immediately once the Sidecar registers.
     daemon.bus.publish({
-      scope: "run:old_run",
+      scope: "run:offline_run",
       type: "workflow.notification",
-      payload: { kind: "settled", runId: "old_run", status: "completed", parentSessionId: "conv-main-1" },
+      payload: {
+        kind: "settled",
+        runId: "offline_run",
+        runName: "OfflineRun",
+        status: "completed",
+        ownerHost: "antigravity",
+        parentSessionId: "conv-main-1",
+      },
     });
 
     const wakes: Array<{ conversationId: string; message: string }> = [];
@@ -240,13 +248,23 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     });
     cleanups.push(() => sidecar.stop());
 
-    // Auth guard on /_sidecar/send-message and /api/register-conversation
+    // Auth guard on /api/register-conversation and /plexus/wakeup & /plexus/health
     const unauthReg = await fetch(`${sidecar.url}/api/register-conversation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ conversationId: "conv-registered-2" }),
     });
     expect(unauthReg.status).toBe(401);
+
+    const unauthWake = await fetch(`${sidecar.url}/plexus/wakeup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ownerHost: "antigravity", sessionId: "conv-main-1", message: "hi" }),
+    });
+    expect(unauthWake.status).toBe(401);
+
+    const unauthHealth = await fetch(`${sidecar.url}/plexus/health`);
+    expect(unauthHealth.status).toBe(401);
 
     const regRes = await fetch(`${sidecar.url}/api/register-conversation`, {
       method: "POST",
@@ -258,24 +276,28 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     });
     expect(regRes.status).toBe(200);
 
+    // Kettu-owned event MUST NEVER be delivered to Antigravity Sidecar (Single Wakeup Authority).
+    daemon.bus.publish({
+      scope: "run:kettu_only",
+      type: "workflow.hole-reached",
+      payload: {
+        runId: "kettu_only",
+        runName: "KettuPipeline",
+        ownerHost: "kettu",
+        parentSessionId: "kettu-sess-99",
+        event: { type: "hole-reached", siteId: "hole#k1", name: "kettu_gate", prompt: "kettu only" },
+      },
+    });
+
     daemon.bus.publish({
       scope: "run:r1",
       type: "workflow.hole-reached",
       payload: {
         runId: "r1",
         runName: "DemoPipeline",
+        ownerHost: "antigravity",
         parentSessionId: "conv-main-1",
         event: { type: "hole-reached", siteId: "hole#1", name: "stage4_gate", prompt: "请确认方案" },
-      },
-    });
-    daemon.bus.publish({
-      scope: "run:r1",
-      type: "workflow.hole_decision",
-      payload: {
-        runId: "r1",
-        runName: "DemoPipeline",
-        siteId: "hole#1",
-        decision: "选择方案A进行验证",
       },
     });
     daemon.bus.publish({
@@ -285,6 +307,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
         kind: "settled",
         runId: "r1",
         runName: "DemoPipeline",
+        ownerHost: "antigravity",
         parentSessionId: "conv-main-1",
         status: "stopped",
         reason: "provider",
@@ -298,16 +321,10 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     }
 
     expect(wakes).toHaveLength(3);
-    expect(wakes[0]?.conversationId).toBe("conv-main-1");
-    expect(wakes[0]?.message).toContain("<workflow-hole");
-    expect(wakes[0]?.message).toContain("hole#1");
-    expect(wakes[1]?.conversationId).toBe("conv-registered-2");
-    expect(wakes[1]?.message).toContain("<workflow-hole-decision");
-    expect(wakes[1]?.message).toContain("选择方案A进行验证");
-    expect(wakes[2]?.conversationId).toBe("conv-main-1");
-    expect(wakes[2]?.message).toContain("<workflow-stopped");
-    expect(wakes[2]?.message).toContain("Quota exhausted");
-    expect(wakes.some((w) => w.message.includes("old_run"))).toBe(false);
+    expect(wakes.some((w) => w.message.includes("offline_run"))).toBe(true);
+    expect(wakes.some((w) => w.message.includes("<workflow-hole") && w.message.includes("hole#1"))).toBe(true);
+    expect(wakes.some((w) => w.message.includes("<workflow-stopped") && w.message.includes("Quota exhausted"))).toBe(true);
+    expect(wakes.some((w) => w.message.includes("kettu_only") || w.conversationId === "kettu-sess-99")).toBe(false);
   });
 
   it("installs plugin cleanly to an external directory with resolved .plexus-paths.json and rules/AGENTS.md", () => {
@@ -342,7 +359,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(existsSync(join(targetDir, "assets", "logo.svg"))).toBe(true);
   });
 
-  it("formats <workflow-stopped> for user/interrupted stops, recovers from initial connect failures, persists wakeup cursor across restarts, and receives final SSE on daemon.stop()", async () => {
+  it("formats <workflow-stopped> via @plexus/core SSOT, recovers from initial daemon unreachability, and replays missed wakeups across Sidecar restarts via Core Outbox", async () => {
     const stoppedUserMsg = formatWorkflowWakeupMessage({
       sequence: 10,
       timestamp: Date.now(),
@@ -399,7 +416,6 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
 
     const homeDir = mkdtempSync(join(tmpdir(), "plexus-agy-resume-home-"));
     const repoDir = mkdtempSync(join(tmpdir(), "plexus-agy-resume-repo-"));
-    const cursorFilePath = join(homeDir, "sidecar-wakeup-cursor.json");
     cleanups.push(() => {
       rmSync(homeDir, { recursive: true, force: true });
       rmSync(repoDir, { recursive: true, force: true });
@@ -411,16 +427,13 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
       enableLock: false,
     });
     const conn = await daemon.start();
-    let daemonStopped = false;
-    cleanups.push(async () => {
-      if (!daemonStopped) await daemon.stop();
-    });
+    cleanups.push(() => daemon.stop());
 
-    // Sidecar starts while endpoint is initially unreachable -> later resolves live daemon endpoint
+    // Sidecar starts while endpoint is initially unreachable -> self-heals and registers once available.
     let endpointReady = false;
     const wakes1: Array<{ conversationId: string; message: string }> = [];
     const sidecar1 = await startPlexusSidecarServer({
-      cursorFilePath,
+      heartbeatIntervalMs: 250,
       getDaemonEndpoint: () =>
         endpointReady
           ? { url: conn.url, token: conn.token }
@@ -431,9 +444,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     });
     cleanups.push(() => sidecar1.stop());
 
-    // Flip endpoint ready; reconnect loop must recover even though initial connect failed
     endpointReady = true;
-    await new Promise((r) => setTimeout(r, 1350));
 
     daemon.bus.publish({
       scope: "run:r-live",
@@ -442,21 +453,21 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
         kind: "settled",
         runId: "r-live",
         runName: "RecoveredRun",
+        ownerHost: "antigravity",
         parentSessionId: "conv-parent-a",
         status: "stopped",
         reason: "user",
       },
     });
 
-    const d1 = Date.now() + 4000;
+    const d1 = Date.now() + 5000;
     while (Date.now() < d1 && wakes1.length < 1) {
       await new Promise((r) => setTimeout(r, 25));
     }
     expect(wakes1).toHaveLength(1);
     expect(wakes1[0]!.message).toContain('<workflow-stopped run_id="r-live"');
-    expect(existsSync(cursorFilePath)).toBe(true);
 
-    // Simulate Sidecar restart while offline missed a workflow interruption notification
+    // Simulate Sidecar restart while offline missed an interruption notification -> Core Outbox delivers on reconnect!
     await sidecar1.stop();
     daemon.bus.publish({
       scope: "run:r-offline",
@@ -465,6 +476,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
         kind: "settled",
         runId: "r-offline",
         runName: "OfflineInterrupted",
+        ownerHost: "antigravity",
         parentSessionId: "conv-parent-a",
         status: "stopped",
         reason: "interrupted",
@@ -473,7 +485,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
 
     const wakes2: Array<{ conversationId: string; message: string }> = [];
     const sidecar2 = await startPlexusSidecarServer({
-      cursorFilePath,
+      heartbeatIntervalMs: 250,
       getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
       onWakeConversation: (t) => {
         wakes2.push({ conversationId: t.conversationId, message: t.message });
@@ -481,154 +493,96 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     });
     cleanups.push(() => sidecar2.stop());
 
-    const d2 = Date.now() + 4000;
+    const d2 = Date.now() + 5000;
     while (Date.now() < d2 && wakes2.length < 1) {
       await new Promise((r) => setTimeout(r, 25));
     }
     expect(wakes2).toHaveLength(1);
     expect(wakes2[0]!.message).toContain('run_id="r-offline"');
     expect(wakes2[0]!.message).toContain('reason="interrupted"');
-    // Must not replay r-live which sidecar1 already delivered & persisted
+    // Must not replay r-live which Core Outbox already marked completed
     expect(wakes2.some((w) => w.message.includes("r-live"))).toBe(false);
-
-    // Daemon shutdown hook publishes final workflow.notification -> delivered before SSE sockets close
-    daemon.registerBeforeStop(() => {
-      daemon.bus.publish({
-        scope: "run:r-shutdown",
-        type: "workflow.notification",
-        payload: {
-          kind: "settled",
-          runId: "r-shutdown",
-          runName: "ShutdownRun",
-          parentSessionId: "conv-parent-a",
-          status: "stopped",
-          reason: "interrupted",
-        },
-      });
-    });
-
-    daemonStopped = true;
-    await daemon.stop();
-    const d3 = Date.now() + 2000;
-    while (Date.now() < d3 && wakes2.length < 2) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    expect(wakes2.some((w) => w.message.includes('run_id="r-shutdown"'))).toBe(true);
     await sidecar2.stop();
   });
 
-  it("retries failed wakeups without prematurely advancing cursor, and drains unacked wakeups from read-only SQLite when daemon is offline", async () => {
+  it("retries transient callback failures via Core Outbox and dead-letters missing conversations (410) without re-sending", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "plexus-agy-retry-repo-"));
     const homeDir = mkdtempSync(join(tmpdir(), "plexus-agy-retry-home-"));
     cleanups.push(() => rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
     cleanups.push(() => rmSync(homeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
-    const cursorFilePath = join(homeDir, "sidecar-wakeup-cursor.json");
     const paths = resolvePlexusPaths({ plexusHome: homeDir, cwd: repoDir });
     const daemon = new PlexusDaemon({ paths, port: 0, enableLock: false });
     const conn = await daemon.start();
-    let daemonStopped = false;
-    cleanups.push(async () => {
-      if (!daemonStopped) await daemon.stop();
-    });
+    cleanups.push(() => daemon.stop());
 
-    // Establish initial cursor and exercise transient failure beyond the inline 3-attempt burst.
     let flakyAttempts = 0;
+    let missingAttempts = 0;
     const delivered: Array<{ conversationId: string; message: string }> = [];
     const sidecar = await startPlexusSidecarServer({
-      cursorFilePath,
-      dbPath: paths.dbPath,
-      wakeRetryBaseMs: 40,
-      maxWakeAttempts: 6,
-      getDaemonEndpoint: () => (daemonStopped ? undefined : { url: conn.url, token: conn.token }),
+      heartbeatIntervalMs: 250,
+      getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
       onWakeConversation: (target) => {
         if (target.message.includes("r-flaky")) {
           flakyAttempts += 1;
-          if (flakyAttempts <= 4) {
-            throw new Error(`temporary agentapi error #${flakyAttempts}`);
+          if (flakyAttempts === 1) {
+            throw new Error("temporary agentapi glitch");
           }
+        }
+        if (target.conversationId === "conv-deleted-410") {
+          missingAttempts += 1;
+          throw new Error("unknown conversation: not found");
         }
         delivered.push({ conversationId: target.conversationId, message: target.message });
       },
     });
     cleanups.push(() => sidecar.stop());
 
-    const flakyEnv = daemon.bus.publish({
+    // Wait for bridge registration before publishing
+    const regDeadline = Date.now() + 3000;
+    while (Date.now() < regDeadline && !daemon.bridges.getActiveBridgeForHost("antigravity")) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(daemon.bridges.getActiveBridgeForHost("antigravity")).toBeDefined();
+
+    daemon.bus.publish({
       scope: "run:r-flaky",
       type: "workflow.notification",
       payload: {
         kind: "settled",
         runId: "r-flaky",
         runName: "FlakyRun",
+        ownerHost: "antigravity",
         parentSessionId: "conv-parent-b",
         status: "stopped",
         reason: "user",
       },
     });
     daemon.bus.publish({
-      scope: "run:r-after",
+      scope: "run:r-missing",
       type: "workflow.notification",
       payload: {
         kind: "settled",
-        runId: "r-after",
-        runName: "AfterRun",
-        parentSessionId: "conv-parent-b",
+        runId: "r-missing",
+        runName: "MissingRun",
+        ownerHost: "antigravity",
+        parentSessionId: "conv-deleted-410",
         status: "stopped",
         reason: "user",
       },
     });
 
-    // Wait for both inline and backoff retries to complete; r-flaky must succeed on attempt #5 without duplicate r-after.
-    const d1 = Date.now() + 4000;
-    while (Date.now() < d1 && delivered.length < 2) {
-      await new Promise((r) => setTimeout(r, 20));
+    // Core Outbox retries r-flaky (503 -> backoff -> retry succeeds) and immediately dead-letters r-missing (410).
+    const d1 = Date.now() + 8000;
+    while (Date.now() < d1 && (delivered.length < 1 || missingAttempts < 1)) {
+      await new Promise((r) => setTimeout(r, 50));
     }
-    expect(flakyAttempts).toBe(5);
+    expect(flakyAttempts).toBe(2);
     expect(delivered.filter((w) => w.message.includes('run_id="r-flaky"'))).toHaveLength(1);
-    expect(delivered.filter((w) => w.message.includes('run_id="r-after"'))).toHaveLength(1);
-    const savedAfterRetry = JSON.parse(readFileSync(cursorFilePath, "utf8")) as { lastWakeSeq: number };
-    expect(savedAfterRetry.lastWakeSeq).toBeGreaterThan(flakyEnv.sequence);
+    expect(missingAttempts).toBe(1);
+    const missingStatus = daemon.outbox.getLatestWakeupStatusForRun("r-missing");
+    expect(missingStatus?.state).toBe("target_missing");
     await sidecar.stop();
-
-    // Publish an interruption notification right before daemon exits (while NO Sidecar is connected),
-    // stop the daemon completely, then boot a Sidecar with daemon offline — read-only SQLite fallback MUST deliver it.
-    daemon.bus.publish({
-      scope: "run:r-sqlite-only",
-      type: "workflow.notification",
-      payload: {
-        kind: "settled",
-        runId: "r-sqlite-only",
-        runName: "QuitWhileDisconnected",
-        parentSessionId: "conv-parent-b",
-        status: "stopped",
-        reason: "interrupted",
-        error: { code: "Interrupted", message: "Desktop exited" },
-      },
-    });
-    daemonStopped = true;
-    await daemon.stop();
-
-    const offlineWakes: Array<{ conversationId: string; message: string }> = [];
-    const offlineSidecar = await startPlexusSidecarServer({
-      cursorFilePath,
-      dbPath: paths.dbPath,
-      getDaemonEndpoint: () => undefined,
-      onWakeConversation: (target) => {
-        offlineWakes.push({ conversationId: target.conversationId, message: target.message });
-      },
-    });
-    cleanups.push(() => offlineSidecar.stop());
-
-    const d2 = Date.now() + 3000;
-    while (Date.now() < d2 && offlineWakes.length < 1) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(offlineWakes).toHaveLength(1);
-    expect(offlineWakes[0]!.conversationId).toBe("conv-parent-b");
-    expect(offlineWakes[0]!.message).toContain('run_id="r-sqlite-only"');
-    expect(offlineWakes[0]!.message).toContain('reason="interrupted"');
-    expect(offlineWakes.some((w) => w.message.includes("r-flaky"))).toBe(false);
-    await offlineSidecar.stop();
   });
 
   it("extracts nested instance.siteId on workflow.hole-reached and delivers human_responded wakeups via interaction.parentSessionId", async () => {
@@ -656,21 +610,25 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
 
     const root = mkdtempSync(join(tmpdir(), "plexus-l2-human-resp-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-    const paths = resolvePlexusPaths({ homeDir: join(root, ".plexus"), appDataDir: join(root, ".appdata") });
+    const paths = resolvePlexusPaths({ plexusHome: join(root, ".plexus") });
     const daemon = new PlexusDaemon({ paths, enableLock: false });
     cleanups.push(() => daemon.stop());
     const conn = await daemon.start();
 
-    const wakes: Array<{ conversationId: string; message: string }> = [];
+    const wakes: Array<{ conversationId: string; projectId?: string; message: string }> = [];
     const sidecar = await startPlexusSidecarServer({
-      cursorFilePath: join(root, "wake-cursor.json"),
-      dbPath: paths.dbPath,
+      heartbeatIntervalMs: 250,
       getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
       onWakeConversation: (target) => {
-        wakes.push({ conversationId: target.conversationId, message: target.message });
+        wakes.push(target);
       },
     });
     cleanups.push(() => sidecar.stop());
+
+    const regDeadline = Date.now() + 3000;
+    while (Date.now() < regDeadline && !daemon.bridges.getActiveBridgeForHost("antigravity")) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
 
     daemon.bus.publish({
       scope: "session:conv-standalone-parent",
@@ -681,6 +639,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
           title: "最终方案确认",
           summaryLabel: "架构重构流水线",
           runId: "dwfrun-hole-live",
+          ownerHost: "antigravity",
           parentSessionId: "conv-standalone-parent",
         },
         decision: {
@@ -691,32 +650,6 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
         },
       },
     });
-
-    const deadline = Date.now() + 4000;
-    while (Date.now() < deadline && wakes.length < 1) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(wakes).toHaveLength(1);
-    expect(wakes[0]!.conversationId).toBe("conv-standalone-parent");
-    expect(wakes[0]!.message).toContain("<interaction-decision");
-    expect(wakes[0]!.message).toContain("方案 A（主分支验证） (opt_a)");
-    expect(wakes[0]!.message).toContain("补充说明：保持核心接口兼容性");
-
-    // Verify group.native_wakeup delivers directly to targetConversationId + projectId
-    const groupWakes: Array<{ conversationId: string; projectId?: string; message: string }> = [];
-    const sidecarGroup = await startPlexusSidecarServer({
-      cursorFilePath: join(root, "group-wake-cursor.json"),
-      dbPath: paths.dbPath,
-      getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
-      onWakeConversation: (target) => {
-        groupWakes.push(target);
-      },
-    });
-    cleanups.push(() => sidecarGroup.stop());
-    const sseReadyDeadline = Date.now() + 3000;
-    while (Date.now() < sseReadyDeadline && daemon.activeSseClientCount < 2) {
-      await new Promise((r) => setTimeout(r, 20));
-    }
 
     daemon.bus.publish({
       scope: "group:grp_demo",
@@ -731,6 +664,7 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
         channel: "main",
         fromAlias: "codex-1",
         targetAlias: "agy-2",
+        ownerHost: "antigravity",
         targetConversationId: "conv-agy-member-2",
         projectId: "proj-agy-workspace-2",
         body: "@agy-2 请检查最新看板卡片",
@@ -738,15 +672,20 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
       },
     });
 
-    const gDeadline = Date.now() + 4000;
-    while (Date.now() < gDeadline && groupWakes.length < 1) {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline && wakes.length < 2) {
       await new Promise((r) => setTimeout(r, 20));
     }
-    expect(groupWakes).toHaveLength(1);
-    expect(groupWakes[0]!.conversationId).toBe("conv-agy-member-2");
-    expect(groupWakes[0]!.projectId).toBe("proj-agy-workspace-2");
-    expect(groupWakes[0]!.message).toContain('<plexus-group-message group_id="grp_demo"');
-    expect(groupWakes[0]!.message).toContain("@agy-2 请检查最新看板卡片");
+    expect(wakes).toHaveLength(2);
+    const decisionWake = wakes.find((w) => w.conversationId === "conv-standalone-parent");
+    expect(decisionWake?.message).toContain("<interaction-decision");
+    expect(decisionWake?.message).toContain("方案 A（主分支验证） (opt_a)");
+    expect(decisionWake?.message).toContain("补充说明：保持核心接口兼容性");
+
+    const groupWake = wakes.find((w) => w.conversationId === "conv-agy-member-2");
+    expect(groupWake?.projectId).toBe("proj-agy-workspace-2");
+    expect(groupWake?.message).toContain('<plexus-group-message group_id="grp_demo"');
+    expect(groupWake?.message).toContain("@agy-2 请检查最新看板卡片");
 
     // Multimodal group.native_wakeup carries staged image/file paths & /skills cleanly (including empty body).
     const mmWakeMsg = formatWorkflowWakeupMessage({
@@ -775,7 +714,6 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(mmWakeMsg).toContain("file-01-spec.pdf");
     expect(mmWakeMsg).toContain("read_file");
 
-    await sidecarGroup.stop();
     await sidecar.stop();
   });
 });

@@ -310,6 +310,16 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     };
   }
 
+  staticDescriptor() {
+    return {
+      harnessId: this.profile.id,
+      displayName: this.profile.displayName,
+      enabled: this.profile.enabled,
+      ownedModelPrefixes: [`${this.profile.id}/`],
+      ownsModel: (target: ModelTarget) => this.runtime.ownsModel(target),
+    };
+  }
+
   async capabilities(): Promise<AdapterCapabilities> {
     return {
       harnessId: this.profile.id,

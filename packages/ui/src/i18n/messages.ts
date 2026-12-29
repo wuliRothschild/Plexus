@@ -295,6 +295,38 @@ export interface PlexusMessages {
     expandItemBtn: string;
     collapseItemBtn: string;
     templateRequiredError: string;
+    ownerLeadLabel: string;
+    ownerUnboundLabel: string;
+    ownerSwitchBtn: string;
+    ownerModalTitle: string;
+    ownerRefreshBtn: string;
+    ownerBridgeOnline: string;
+    ownerBridgeOffline: string;
+    ownerDiscoveredSessionsLabel: string;
+    ownerLoadingSessions: string;
+    ownerNoDiscoveredSessions: string;
+    ownerSameCwdBadge: string;
+    ownerManualSectionTitle: string;
+    ownerHostLabel: string;
+    ownerSessionIdLabel: string;
+    ownerSessionIdPlaceholder: string;
+    ownerLabelInput: string;
+    ownerLabelPlaceholder: string;
+    ownerOfflineQueueHint: string;
+    ownerReplayPendingLabel: string;
+    ownerNotifyNewLabel: string;
+    ownerConfirmBtn: string;
+    ownerSavingBtn: string;
+    ownerSessionRequiredError: string;
+    ownerReboundNotice: string;
+    ownerWakeupDelivered: string;
+    ownerWakeupRetrying: string;
+    ownerWakeupPending: string;
+    ownerWakeupTargetMissing: string;
+    ownerWakeupDeadLetter: string;
+    ownerWakeupUnresolved: string;
+    ownerWakeupFailedHint: string;
+    ownerTerminalReadonlyHint: string;
   };
   kanban: {
     title: string;
@@ -1024,6 +1056,38 @@ const ZH_CN: PlexusMessages = {
     expandItemBtn: "展开",
     collapseItemBtn: "收起",
     templateRequiredError: "请填写模板名称和工作流脚本内容",
+    ownerLeadLabel: "主会话",
+    ownerUnboundLabel: "未绑定",
+    ownerSwitchBtn: "切换主会话",
+    ownerModalTitle: "切换工作流主会话",
+    ownerRefreshBtn: "刷新会话",
+    ownerBridgeOnline: "在线",
+    ownerBridgeOffline: "离线",
+    ownerDiscoveredSessionsLabel: "已发现的宿主会话",
+    ownerLoadingSessions: "正在获取在线宿主会话...",
+    ownerNoDiscoveredSessions: "暂未发现在线宿主会话，可在下方手动填写目标宿主与会话 ID。",
+    ownerSameCwdBadge: "同目录",
+    ownerManualSectionTitle: "手动指定 / 离线目标",
+    ownerHostLabel: "宿主运行时",
+    ownerSessionIdLabel: "主会话 ID",
+    ownerSessionIdPlaceholder: "输入 Kettu / Antigravity / Plexus 会话 ID...",
+    ownerLabelInput: "显示备注（可选）",
+    ownerLabelPlaceholder: "例如：Kettu 主控窗口",
+    ownerOfflineQueueHint: "目标宿主桥接当前离线，保存后待送唤醒将安全保存在 Outbox 中，待该宿主上线自动补送。",
+    ownerReplayPendingLabel: "立即向新主会话补发当前待处理的待填节点与求助",
+    ownerNotifyNewLabel: "向新主会话发送交接摘要消息",
+    ownerConfirmBtn: "确认切换",
+    ownerSavingBtn: "正在切换...",
+    ownerSessionRequiredError: "请指定有效的宿主运行时与主会话 ID。",
+    ownerReboundNotice: "已切换工作流主会话",
+    ownerWakeupDelivered: "唤醒已送达",
+    ownerWakeupRetrying: "正在重试唤醒",
+    ownerWakeupPending: "等待唤醒投递",
+    ownerWakeupTargetMissing: "原主会话已失效",
+    ownerWakeupDeadLetter: "唤醒投递失败",
+    ownerWakeupUnresolved: "未绑定主会话",
+    ownerWakeupFailedHint: "最近一次唤醒未能送达原主会话，请切换到活跃的主会话继续接收节点通知。",
+    ownerTerminalReadonlyHint: "已完成或已被替代的工作流不可切换主会话",
     tabWorkspace: "脚本步骤",
     readsUnit: "次读取",
     script: {
@@ -1845,6 +1909,38 @@ const EN: PlexusMessages = {
     expandItemBtn: "Expand",
     collapseItemBtn: "Collapse",
     templateRequiredError: "Template name and script text are required",
+    ownerLeadLabel: "Lead",
+    ownerUnboundLabel: "Unbound",
+    ownerSwitchBtn: "Switch Lead",
+    ownerModalTitle: "Rebind Workflow Lead Session",
+    ownerRefreshBtn: "Refresh",
+    ownerBridgeOnline: "online",
+    ownerBridgeOffline: "offline",
+    ownerDiscoveredSessionsLabel: "Discovered Host Sessions",
+    ownerLoadingSessions: "Loading online host sessions...",
+    ownerNoDiscoveredSessions: "No live host sessions discovered yet. Enter a host and session ID manually below.",
+    ownerSameCwdBadge: "Same cwd",
+    ownerManualSectionTitle: "Manual / Offline Target",
+    ownerHostLabel: "Host Runtime",
+    ownerSessionIdLabel: "Lead Session ID",
+    ownerSessionIdPlaceholder: "Enter Kettu / Antigravity / Plexus session ID...",
+    ownerLabelInput: "Display Label (optional)",
+    ownerLabelPlaceholder: "e.g. Kettu main window",
+    ownerOfflineQueueHint: "This host bridge is currently offline. Wakeups will remain durably queued in the Outbox and deliver automatically once it reconnects.",
+    ownerReplayPendingLabel: "Replay open holes, escalations, and pending decisions to the new lead",
+    ownerNotifyNewLabel: "Send a <workflow-owner-handoff> summary message to the new lead",
+    ownerConfirmBtn: "Confirm Rebind",
+    ownerSavingBtn: "Rebinding...",
+    ownerSessionRequiredError: "Both host runtime and lead session ID are required.",
+    ownerReboundNotice: "Workflow lead session updated",
+    ownerWakeupDelivered: "Wakeup delivered",
+    ownerWakeupRetrying: "Retrying wakeup",
+    ownerWakeupPending: "Wakeup queued",
+    ownerWakeupTargetMissing: "Lead session missing",
+    ownerWakeupDeadLetter: "Wakeup failed",
+    ownerWakeupUnresolved: "Lead unbound",
+    ownerWakeupFailedHint: "The last wakeup could not reach the previous lead session. Rebind to an active session to resume notifications.",
+    ownerTerminalReadonlyHint: "Completed or superseded runs cannot change lead ownership",
   },
   kanban: {
     title: "Kanban",

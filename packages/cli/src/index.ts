@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, truncateSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AntigravityHarnessAdapter, installAntigravityPlugin } from "@plexus/adapter-antigravity";
 import {
   AppSettingsStore,
+  DEFAULT_DAEMON_PORT,
   GroupService,
   PlexusDaemon,
   PlexusDatabase,
@@ -272,7 +273,7 @@ async function resolveTarget(
   } catch {
     stderrFd = undefined;
   }
-  const child = spawn(process.execPath, [resolve(__dirnameFallback()), "daemon", "start"], {
+  const child = spawn(process.execPath, [resolveCliSelfEntry(), "daemon", "start"], {
     detached: true,
     stdio: stderrFd !== undefined ? ["ignore", "ignore", stderrFd] : "ignore",
     env: { ...process.env, PLEXUS_HOME: paths.homeDir },
@@ -296,8 +297,8 @@ async function resolveTarget(
   throw new Error(`Timed out waiting for auto-started Plexus daemon under ${paths.homeDir}`);
 }
 
-function __dirnameFallback(): string {
-  return resolve(process.argv[1] ?? "");
+function resolveCliSelfEntry(): string {
+  return fileURLToPath(import.meta.url);
 }
 
 async function apiRequest(
@@ -344,7 +345,7 @@ export async function runCli(
       [
         "Usage: plexus <command> [args] [--flags]",
         "Bridge:   spawn | send | wait | inbox | status | result | cancel | ask | reply | tell | approve | deny | pending | models | guide | config | routing | gc | skill",
-        "Local plugins: plugin install <codex|zcode|kimi-code|dsh|all> | plugin status [host|all]",
+        "Local plugins: plugin install <antigravity|kettu|codex|zcode|kimi-code|dsh|all> | plugin status [host|all]",
         "Platform: daemon | plugin | workflow | kanban | group | team | message | session | artifact | adapters | harnesses | providers",
       ].join("\n"),
     );
@@ -529,13 +530,106 @@ export async function runCli(
   }
 
   if (group === "plugin") {
-    if (action === "status" || (action === "install" && positional[2] && positional[2] !== "antigravity")) {
-      const result = await nativePlugins(action, positional[2] ?? "all", env, paths);
+    const targetName = positional[2];
+    if (targetName === "kettu") {
+      const repoRootDir = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+      const kettuPluginDir = resolve(repoRootDir, "adapters", "kettu-plugin");
+      const manifestPath = join(kettuPluginDir, "plugin.json");
+      const scriptPath = join(kettuPluginDir, "sh.kettu", "main.js");
+      // Store machine-specific entry paths strictly under user PLEXUS_HOME (never inside the repo tree).
+      const pathsManifestPath = join(paths.homeDir, "kettu-plugin-paths.json");
+
+      if (action === "install") {
+        if (env.PLEXUS_BRIDGE_TASK_ID?.trim()) {
+          throw new Error("Cannot install plugins in a bridged subagent");
+        }
+        if (!existsSync(manifestPath) || !existsSync(scriptPath)) {
+          throw new Error(`Kettu plugin directory is incomplete at ${kettuPluginDir}`);
+        }
+        mkdirSync(paths.homeDir, { recursive: true });
+        const mcpEntry = resolve(repoRootDir, "packages", "mcp", "dist", "index.js");
+        const cliEntry = resolve(repoRootDir, "packages", "cli", "dist", "index.js");
+        const cardsDir = resolve(repoRootDir, "apps", "web", "dist-cards");
+        writeFileSync(
+          pathsManifestPath,
+          `${JSON.stringify({ mcpEntry, cliEntry, cardsDir }, null, 2)}\n`,
+          "utf8",
+        );
+        io.stdout(
+          JSON.stringify(
+            {
+              ok: true,
+              plugin: "kettu",
+              pluginDir: kettuPluginDir,
+              pathsFile: pathsManifestPath,
+              defaultDaemonUrl: `http://127.0.0.1:${DEFAULT_DAEMON_PORT}`,
+              tokenPath: paths.tokenPath,
+              nextSteps: [
+                `Install local plugin folder in Kettu: ${kettuPluginDir}`,
+                `Set the "Plexus Daemon Token" secret in Kettu plugin settings from: ${paths.tokenPath}`,
+              ],
+            },
+            null,
+            2,
+          ),
+        );
+        return 0;
+      }
+
+      if (action === "status") {
+        let daemonOnline = false;
+        let kettuBridgeOnline = false;
+        let bridgeCount = 0;
+        const conn = readDaemonConnection(paths);
+        if (conn) {
+          try {
+            const res = await fetch(`${conn.url}/api/host/bridges`, {
+              headers: { Authorization: `Bearer ${conn.token}` },
+              signal: AbortSignal.timeout(2_000),
+            });
+            if (res.ok) {
+              daemonOnline = true;
+              const data = (await res.json()) as {
+                bridges?: Array<{ hostKind?: string; status?: string }>;
+              };
+              const kettuBridges = (data.bridges ?? []).filter((b) => b.hostKind === "kettu");
+              bridgeCount = kettuBridges.length;
+              kettuBridgeOnline = kettuBridges.some((b) => b.status === "online");
+            }
+          } catch {
+            daemonOnline = false;
+          }
+        }
+        const ok = existsSync(manifestPath) && existsSync(scriptPath);
+        io.stdout(
+          JSON.stringify(
+            {
+              ok,
+              plugin: "kettu",
+              pluginDir: kettuPluginDir,
+              manifestPresent: existsSync(manifestPath),
+              scriptPresent: existsSync(scriptPath),
+              pathsConfigured: existsSync(pathsManifestPath),
+              daemonOnline,
+              kettuBridgeOnline,
+              bridgeCount,
+            },
+            null,
+            2,
+          ),
+        );
+        return ok ? 0 : 1;
+      }
+      throw new Error(`Unknown plugin subcommand: ${action}`);
+    }
+
+    if (action === "status" || (action === "install" && targetName && targetName !== "antigravity")) {
+      const result = await nativePlugins(action, targetName ?? "all", env, paths);
       io.stdout(JSON.stringify(result, null, 2));
       return result.ok ? 0 : 1;
     }
     if (action === "install") {
-      const which = positional[2] ?? "antigravity";
+      const which = targetName ?? "antigravity";
       if (which !== "antigravity") {
         throw new Error(`Unsupported plugin target: ${which}`);
       }
@@ -605,8 +699,10 @@ export async function runCli(
   }
 
   if (group === "daemon" && action === "start") {
-    const port = Number(flagStr(flags, "port") ?? process.env.PLEXUS_PORT ?? "0");
-    const explicitUiDir = flagStr(flags, "ui-dir") ?? process.env.PLEXUS_UI_DIR;
+    const explicitPortRaw = flagStr(flags, "port") ?? env.PLEXUS_PORT;
+    const hasExplicitPort = explicitPortRaw !== undefined && explicitPortRaw.trim() !== "";
+    const port = hasExplicitPort ? Number(explicitPortRaw) : DEFAULT_DAEMON_PORT;
+    const explicitUiDir = flagStr(flags, "ui-dir") ?? env.PLEXUS_UI_DIR;
     const defaultUiDir = resolve(
       dirname(fileURLToPath(import.meta.url)),
       "../../../apps/web/dist",
@@ -616,6 +712,7 @@ export async function runCli(
     const daemon = new PlexusDaemon({
       paths,
       port,
+      fallbackToEphemeralPort: !hasExplicitPort,
       enableLock: true,
       staticUiDir,
       inheritHostPermissions: true,
@@ -659,7 +756,6 @@ export async function runCli(
     };
     daemon.setShutdownHandler(() => stopDaemon("api_shutdown"));
     const info = await daemon.start();
-    workflows.recoverOrphansOnBoot();
     io.stdout(
       JSON.stringify({
         ok: true,
@@ -1120,6 +1216,11 @@ export async function runCli(
           scriptText,
           savedWorkflowId: flagStr(flags, "hub-id"),
           subagentModel: flagStr(flags, "subagent-model"),
+          ...(flagStr(flags, "owner-host") ? { ownerHost: flagStr(flags, "owner-host") } : {}),
+          ...(flagStr(flags, "parent-session")
+            ? { parentSessionId: flagStr(flags, "parent-session") }
+            : {}),
+          ...(flagStr(flags, "owner-label") ? { ownerLabel: flagStr(flags, "owner-label") } : {}),
           args: flagJson(flags, "args"),
         });
         break;
@@ -1130,6 +1231,11 @@ export async function runCli(
           savedWorkflowId: flagStr(flags, "hub-id"),
           name: flagStr(flags, "name"),
           subagentModel: flagStr(flags, "subagent-model"),
+          ...(flagStr(flags, "owner-host") ? { ownerHost: flagStr(flags, "owner-host") } : {}),
+          ...(flagStr(flags, "parent-session")
+            ? { parentSessionId: flagStr(flags, "parent-session") }
+            : {}),
+          ...(flagStr(flags, "owner-label") ? { ownerLabel: flagStr(flags, "owner-label") } : {}),
           args: flagJson(flags, "args"),
           maxConcurrency: flagStr(flags, "concurrency")
             ? Number(flagStr(flags, "concurrency"))
@@ -1167,6 +1273,57 @@ export async function runCli(
           { body: flagStr(flags, "body") ?? flagStr(flags, "code") ?? scriptText },
         );
         break;
+      case "set-owner": {
+        const approvalId = flagStr(flags, "approval");
+        const runId = positional[2];
+        const ownerHost = flagStr(flags, "host") ?? flagStr(flags, "owner-host");
+        const ownerSessionId = flagStr(flags, "session") ?? flagStr(flags, "owner-session");
+        const ownerLabel = flagStr(flags, "label") ?? flagStr(flags, "owner-label");
+        if (!ownerHost || !ownerSessionId) {
+          throw new Error(
+            "workflow set-owner requires --host <hostKind> and --session <sessionId>",
+          );
+        }
+        if (approvalId && !runId) {
+          result = await apiRequest(
+            target,
+            "PATCH",
+            `/api/workflows/pending-approvals/${encodeURIComponent(approvalId)}/owner`,
+            {
+              ownerHost,
+              ownerSessionId,
+              ...(ownerLabel ? { ownerLabel } : {}),
+            },
+          );
+        } else {
+          if (!runId) {
+            throw new Error(
+              "workflow set-owner requires <runId> (or --approval <approvalId>) --host <host> --session <id>",
+            );
+          }
+          const expectedVerRaw = flagStr(flags, "expected-version");
+          const replayPending =
+            flags["no-replay-pending"] === true
+              ? false
+              : flags["replay-pending"] === true
+                ? true
+                : undefined;
+          result = await apiRequest(
+            target,
+            "PATCH",
+            `/api/workflows/${encodeURIComponent(runId)}/owner`,
+            {
+              ownerHost,
+              ownerSessionId,
+              ...(ownerLabel ? { ownerLabel } : {}),
+              ...(flags.notify === true ? { notifyNewOwner: true } : {}),
+              ...(replayPending !== undefined ? { replayPending } : {}),
+              ...(expectedVerRaw !== undefined ? { expectedOwnerVersion: Number(expectedVerRaw) } : {}),
+            },
+          );
+        }
+        break;
+      }
       case "stop": {
         const rawReason = flagStr(flags, "reason");
         const reason =

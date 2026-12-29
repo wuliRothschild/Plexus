@@ -18,6 +18,7 @@ import {
   requestDaemonHttp,
 } from "./http-transport.js";
 import {
+  routeArtifactAction,
   routeBridgeAction,
   routeGroupAction,
   routeKanbanAction,
@@ -71,9 +72,31 @@ function loadCardHtml(fileName: string, title: string, daemonUrl?: string): stri
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body><div id="app" data-card="${fileName}" data-daemon="${daemonUrl ?? ""}"><h3>${title}</h3><script>window.parent.postMessage({jsonrpc:"2.0",id:1,method:"ui/initialize",params:{protocolVersion:"2025-11-21"}},"*");</script></div></body></html>`;
 }
 
+function buildMcpCallerHeaders(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const headers: Record<string, string> = {
+    "X-Plexus-Source": "mcp",
+  };
+  const bridgeTaskId = env.PLEXUS_BRIDGE_TASK_ID?.trim();
+  if (bridgeTaskId) {
+    headers["X-Plexus-Caller"] = `task:${bridgeTaskId}`;
+    return headers;
+  }
+  if (env.KETTU_MCP_SESSION === "1") {
+    headers["X-Plexus-Caller-Host"] = "kettu";
+    const kettuSessionId = env.KETTU_SESSION_ID?.trim();
+    if (kettuSessionId) {
+      headers["X-Plexus-Caller"] = `kettu:${kettuSessionId}`;
+    }
+  } else if (env.ANTIGRAVITY_CONVERSATION_ID?.trim() || env.ANTIGRAVITY_LS_ADDRESS?.trim()) {
+    headers["X-Plexus-Caller-Host"] = "antigravity";
+  }
+  return headers;
+}
+
 async function forwardDaemon(
   endpoint: () => DaemonEndpoint | Promise<DaemonEndpoint>,
   [method, path, body]: DaemonHttpRoute,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
   const { url, token } = await endpoint();
   const res = await requestDaemonHttp({
@@ -82,7 +105,9 @@ async function forwardDaemon(
     method,
     path,
     ...(body !== undefined ? { body } : {}),
+    headers: buildMcpCallerHeaders(env),
     timeoutMs: DEFAULT_MCP_HTTP_TIMEOUT_MS,
+    env,
   });
   if (res.status < 200 || res.status >= 300) {
     throw new Error(`Daemon ${method} ${path} -> ${res.status}: ${res.text}`);
@@ -95,7 +120,6 @@ export function createPlexusMcpServer(
 ): McpServer {
   const server = new McpServer({ name: "plexus", version: PLEXUS_VERSION });
   const textOk = (data: string) => ({ content: [{ type: "text" as const, text: guardMcpFrameText(data) }] });
-  const q = (val?: string) => (val ? encodeURIComponent(val) : "");
 
   for (const card of UI_CARDS) {
     server.registerResource(
@@ -122,7 +146,8 @@ export function createPlexusMcpServer(
   server.registerTool(
     "plexus_workflow",
     {
-      description: "Prepare, launch, inspect, resume, amend, fill holes, stop, delete, or list Dynamic Workflows.",
+      description:
+        "Prepare, launch, inspect, resume, amend, fill holes, rebind lead owner (set_owner), stop, delete, or list Dynamic Workflows. Pass ownerHost and parentSessionId so holes, escalations, and completion wake the authoritative lead session.",
       inputSchema: WORKFLOW_TOOL_SCHEMA,
       _meta: { ui: { resourceUri: "ui://plexus/workflow-card" } },
     },
@@ -171,18 +196,10 @@ export function createPlexusMcpServer(
   server.registerTool(
     "plexus_artifact",
     {
-      description: "Publish or list versioned artifacts across runs and boards.",
+      description: "Publish, fetch, or list versioned artifacts across runs and boards.",
       inputSchema: ARTIFACT_TOOL_SCHEMA,
     },
-    async (input) =>
-      textOk(
-        await forwardDaemon(
-          getEndpoint,
-          input.action === "publish"
-            ? ["POST", "/api/artifacts", input]
-            : ["GET", `/api/artifacts?scope=${q(input.scope)}`],
-        ),
-      ),
+    async (input) => textOk(await forwardDaemon(getEndpoint, routeArtifactAction(input))),
   );
 
   server.registerTool(

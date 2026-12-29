@@ -8,20 +8,27 @@ import type {
   InteractionRequest,
   InteractionSourceKind,
   InteractionStatus,
+  OwnerHostKind,
 } from "@plexus/protocol";
-import { InteractionQuestionSchema, InteractionRequestSchema } from "@plexus/protocol";
+import {
+  InteractionQuestionSchema,
+  InteractionRequestSchema,
+  normalizeOwnerHostKind,
+} from "@plexus/protocol";
 import type { Clock } from "../kernel/clock.js";
 import { systemClock } from "../kernel/clock.js";
 import type { SessionLaneRegistry } from "../kernel/session-lane.js";
 import type { PlexusDatabase } from "../storage/database.js";
 import { OutboxWorker, type OutboxHandler, type OutboxStore } from "../storage/outbox.js";
 import type { EventBus } from "./event-bus.js";
+import { formatParentInteractionWakePrompt } from "./wakeup-formatter.js";
 
 export interface RaiseInteractionInput {
   interactionId?: string;
   scope: string;
   sourceKind: InteractionSourceKind;
   sessionId: string;
+  ownerHost?: OwnerHostKind;
   parentSessionId?: string;
   actorName?: string;
   title: string;
@@ -39,6 +46,8 @@ export interface RaiseInteractionInput {
 export interface UpsertInteractionInput extends RaiseInteractionInput {
   preserveReadyBrief?: boolean;
   reopen?: boolean;
+  /** Reopens ONLY a `cancelled` interaction (e.g. boot-cancelled hole re-reached on resume), never `answered`. */
+  reopenIfCancelled?: boolean;
 }
 
 export interface PublishDecisionBriefInput {
@@ -46,6 +55,7 @@ export interface PublishDecisionBriefInput {
   holeSiteId?: string;
   scope?: string;
   sessionId?: string;
+  ownerHost?: OwnerHostKind;
   parentSessionId?: string;
   actorName?: string;
   title: string;
@@ -76,7 +86,10 @@ interface RawInteractionRow {
   scope_id: string;
   source_kind: InteractionSourceKind;
   session_id: string;
+  owner_host?: string | null;
   parent_session_id: string | null;
+  run_id?: string | null;
+  hole_site_id?: string | null;
   actor_name: string | null;
   title: string;
   prompt: string;
@@ -97,7 +110,8 @@ interface LiveInteractionWaiter {
 }
 
 const SELECT_INTERACTION_COLS = `
-  interaction_id, scope_id, source_kind, session_id, parent_session_id, actor_name,
+  interaction_id, scope_id, source_kind, session_id, owner_host, parent_session_id,
+  run_id, hole_site_id, actor_name,
   title, prompt, context_json, options_json, status, decision_json, responder_id,
   meta_json, created_at, updated_at, resolved_at
 `.trim();
@@ -147,11 +161,15 @@ function serializeMetaJson(input: InteractionMeta): string | null {
 
 function decodeRow(row: RawInteractionRow): InteractionRequest {
   const meta = parseMetaJson(row.meta_json);
+  const ownerHost = normalizeOwnerHostKind(row.owner_host);
+  const resolvedRunId = row.run_id?.trim() || meta.runId;
+  const resolvedHoleSiteId = row.hole_site_id?.trim() || meta.holeSiteId;
   return InteractionRequestSchema.parse({
     interactionId: row.interaction_id,
     scope: row.scope_id,
     sourceKind: row.source_kind,
     sessionId: row.session_id,
+    ...(ownerHost ? { ownerHost } : {}),
     ...(row.parent_session_id !== null ? { parentSessionId: row.parent_session_id } : {}),
     ...(row.actor_name !== null ? { actorName: row.actor_name } : {}),
     title: row.title,
@@ -166,8 +184,8 @@ function decodeRow(row: RawInteractionRow): InteractionRequest {
       ? { decision: JSON.parse(row.decision_json) as InteractionDecision }
       : {}),
     ...(row.responder_id !== null ? { responderId: row.responder_id } : {}),
-    ...(meta.runId ? { runId: meta.runId } : {}),
-    ...(meta.holeSiteId ? { holeSiteId: meta.holeSiteId } : {}),
+    ...(resolvedRunId ? { runId: resolvedRunId } : {}),
+    ...(resolvedHoleSiteId ? { holeSiteId: resolvedHoleSiteId } : {}),
     ...(meta.briefState ? { briefState: meta.briefState } : {}),
     ...(meta.summaryLabel ? { summaryLabel: meta.summaryLabel } : {}),
     createdAt: Number(row.created_at),
@@ -176,7 +194,7 @@ function decodeRow(row: RawInteractionRow): InteractionRequest {
   });
 }
 
-function wakeDedupeKey(interactionId: string): string {
+export function wakeDedupeKey(interactionId: string): string {
   return `wake:interaction:${interactionId}`;
 }
 
@@ -232,6 +250,7 @@ export class InteractionStore {
       scope: input.scope,
       sourceKind: input.sourceKind,
       sessionId: input.sessionId,
+      ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
       ...(input.actorName ? { actorName: input.actorName } : {}),
       title: input.title,
@@ -250,13 +269,25 @@ export class InteractionStore {
   }
 
   private enqueueParentWakeIfNeeded(record: InteractionRequest): void {
-    // Only native daemon sessions waiting on an agent answer need outbox wakes;
-    // workflow_hole wakes Sidecar directly via workflow.hole-reached, and ready briefs await human input.
+    // Single Wakeup Authority (P0-4):
+    // - Workflow-owned interactions (`runId` set), workflow escalations (`broker_escalation` in `run:*`),
+    //   and external host owners (`ownerHost !== "plexus"`) wake exclusively through `HostWakeupDispatcher`
+    //   (`host.wakeup`), NEVER via legacy `interaction.wake_parent`.
+    // - Ordinary local standalone sessions (`!runId`, `!ownerHost || ownerHost === "plexus"`) retain
+    //   InteractionReactor local wake + unreachable-parent auto-escalation semantics.
+    const isWorkflowOwned = Boolean(record.runId);
+    const isWorkflowEscalation =
+      record.sourceKind === "broker_escalation" &&
+      (isWorkflowOwned || record.scope.startsWith("run:"));
+    const isExternalOwner = Boolean(record.ownerHost && record.ownerHost !== "plexus");
     if (
       !record.parentSessionId ||
       record.status !== "pending" ||
       record.sourceKind === "workflow_hole" ||
-      record.briefState === "ready"
+      record.briefState === "ready" ||
+      isWorkflowOwned ||
+      isWorkflowEscalation ||
+      isExternalOwner
     ) {
       return;
     }
@@ -264,8 +295,12 @@ export class InteractionStore {
       topic: TOPIC_WAKE_PARENT,
       laneKey: `session:${record.parentSessionId}`,
       dedupeKey: wakeDedupeKey(record.interactionId),
+      ...(record.ownerHost ? { ownerHost: record.ownerHost } : {}),
+      ownerSessionId: record.parentSessionId,
+      ...(record.runId ? { runId: record.runId } : {}),
       payload: {
         interactionId: record.interactionId,
+        ...(record.ownerHost ? { ownerHost: record.ownerHost } : {}),
         parentSessionId: record.parentSessionId,
         sessionId: record.sessionId,
         scope: record.scope,
@@ -281,14 +316,18 @@ export class InteractionStore {
   private insertRecord(record: InteractionRequest): void {
     this.db.run(
       `INSERT INTO plexus_interactions (
-        interaction_id, scope_id, source_kind, session_id, parent_session_id, actor_name,
+        interaction_id, scope_id, source_kind, session_id, owner_host, parent_session_id,
+        run_id, hole_site_id, actor_name,
         title, prompt, context_json, options_json, status, meta_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       record.interactionId,
       record.scope,
       record.sourceKind,
       record.sessionId,
+      record.ownerHost ?? null,
       record.parentSessionId ?? null,
+      record.runId ?? null,
+      record.holeSiteId ?? null,
       record.actorName ?? null,
       record.title,
       record.prompt,
@@ -350,7 +389,10 @@ export class InteractionStore {
       }
 
       const isOpen = existing.status === "pending" || existing.status === "escalated";
-      if (!isOpen && !input.reopen) {
+      const canReopen =
+        Boolean(input.reopen) ||
+        (Boolean(input.reopenIfCancelled) && existing.status === "cancelled");
+      if (!isOpen && !canReopen) {
         return { record: existing, created: false };
       }
 
@@ -392,6 +434,7 @@ export class InteractionStore {
           : (input.initialStatus ?? "pending");
       const mergedInput: RaiseInteractionInput = {
         ...input,
+        ownerHost: input.ownerHost ?? existing.ownerHost,
         parentSessionId: input.parentSessionId ?? existing.parentSessionId,
         actorName: input.actorName ?? existing.actorName,
         runId: input.runId ?? existing.runId,
@@ -401,14 +444,18 @@ export class InteractionStore {
       const record = this.buildRecord(mergedInput, interactionId, existing.createdAt, now, nextStatus);
       this.db.run(
         `UPDATE plexus_interactions
-         SET scope_id = ?, source_kind = ?, session_id = ?, parent_session_id = ?, actor_name = ?,
+         SET scope_id = ?, source_kind = ?, session_id = ?, owner_host = ?, parent_session_id = ?,
+             run_id = ?, hole_site_id = ?, actor_name = ?,
              title = ?, prompt = ?, context_json = ?, options_json = ?, status = ?,
              decision_json = NULL, responder_id = NULL, resolved_at = NULL, meta_json = ?, updated_at = ?
          WHERE interaction_id = ?`,
         record.scope,
         record.sourceKind,
         record.sessionId,
+        record.ownerHost ?? null,
         record.parentSessionId ?? null,
+        record.runId ?? null,
+        record.holeSiteId ?? null,
         record.actorName ?? null,
         record.title,
         record.prompt,
@@ -452,6 +499,7 @@ export class InteractionStore {
         scope,
         sourceKind: "workflow_hole",
         sessionId,
+        ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
         parentSessionId: input.parentSessionId,
         actorName: input.actorName ?? "主代理",
         title: input.title,
@@ -469,6 +517,7 @@ export class InteractionStore {
       scope,
       sourceKind: "workflow_ask",
       sessionId,
+      ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
       parentSessionId: input.parentSessionId,
       actorName: input.actorName ?? "主代理",
       title: input.title,
@@ -647,7 +696,9 @@ export class InteractionStore {
           payload: {
             interaction: updated as unknown as Record<string, unknown>,
             decision: storedDecision as unknown as Record<string, unknown>,
+            ...(updated.ownerHost ? { ownerHost: updated.ownerHost } : {}),
             parentSessionId: updated.parentSessionId,
+            ...(updated.runId ? { runId: updated.runId } : {}),
             responderId,
           },
         });
@@ -677,11 +728,58 @@ export class InteractionStore {
     );
   }
 
+  listOpenForRun(runId: string): InteractionRequest[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${SELECT_INTERACTION_COLS}
+         FROM plexus_interactions
+         WHERE status IN ('pending', 'escalated')
+           AND (run_id = ? OR scope_id = ? OR scope_id = ?)
+         ORDER BY created_at ASC`,
+      )
+      .all(runId, `run:${runId}`, runId) as unknown as RawInteractionRow[];
+    return rows.map(decodeRow);
+  }
+
+  /** Atomically retargets all open (`pending`/`escalated`) interactions for `runId` onto a new owner. */
+  retargetOpenForRun(
+    runId: string,
+    target: { ownerHost: OwnerHostKind; ownerSessionId: string },
+  ): InteractionRequest[] {
+    return this.db.transaction(() => {
+      const open = this.listOpenForRun(runId);
+      const now = this.clock.now();
+      const updated: InteractionRequest[] = [];
+      for (const item of open) {
+        this.db.run(
+          `UPDATE plexus_interactions
+           SET owner_host = ?, parent_session_id = ?, run_id = COALESCE(run_id, ?), updated_at = ?
+           WHERE interaction_id = ? AND status IN ('pending', 'escalated')`,
+          target.ownerHost,
+          target.ownerSessionId,
+          runId,
+          now,
+          item.interactionId,
+        );
+        const refreshed = this.get(item.interactionId);
+        if (refreshed) {
+          this.bus.publish({
+            scope: refreshed.scope,
+            type: "interaction.updated",
+            senderId: refreshed.sessionId,
+            targetIds: [target.ownerSessionId],
+            payload: { interaction: refreshed as unknown as Record<string, unknown> },
+          });
+          updated.push(refreshed);
+        }
+      }
+      return updated;
+    });
+  }
+
   cancelOpenForRun(runId: string, reason = "Workflow settled"): InteractionRequest[] {
     return this.db.transaction(() => {
-      const open = this.list({ statuses: ["pending", "escalated"] }).filter(
-        (item) => item.runId === runId || item.scope === `run:${runId}` || item.scope === runId,
-      );
+      const open = this.listOpenForRun(runId);
       return open.map((item) =>
         this.respond(item.interactionId, { outcome: "cancelled", reason }, "system"),
       );
@@ -817,47 +915,11 @@ export interface InteractionReactorOptions {
   ) => Promise<boolean>;
   clock?: Clock;
   pollMs?: number;
-}
-
-function formatParentWakePrompt(interaction: InteractionRequest): string {
-  const lines = [
-    `[Plexus Child Interaction ${interaction.interactionId}]`,
-    `Child session "${interaction.sessionId}"${interaction.actorName ? ` (${interaction.actorName})` : ""} is paused awaiting input (${interaction.sourceKind}).`,
-    `Title: ${interaction.title}`,
-    `Prompt: ${interaction.prompt}`,
-  ];
-  if (interaction.context) {
-    lines.push(`Context: ${interaction.context}`);
-  }
-  if (interaction.questions && interaction.questions.length > 0) {
-    lines.push(
-      `Structured Questions: ${JSON.stringify(
-        interaction.questions.map((q) => ({
-          id: q.id,
-          ...(q.header ? { header: q.header } : {}),
-          question: q.question,
-          ...(q.options ? { options: q.options.map((o) => o.label) } : {}),
-        })),
-      )}`,
-    );
-  }
-  if (interaction.options && interaction.options.length > 0) {
-    lines.push(
-      `Options: ${interaction.options
-        .map((o) => `${o.label} (value=${o.value}${o.optionId ? `, optionId=${o.optionId}` : ""})`)
-        .join("; ")}`,
-    );
-  }
-  lines.push(
-    interaction.scope.startsWith("bridge:") && interaction.sourceKind === "user_input"
-      ? `Answer via plexus_bridge(action="reply", qid="${interaction.interactionId}", answer="..." | answers={...}) or plexus_message(action="respond_interaction", interactionId="${interaction.interactionId}", ...).`
-      : `If answerable from task instructions, call plexus_message(action="respond_interaction", interactionId="${interaction.interactionId}", ...). Otherwise call plexus_message(action="escalate_interaction", interactionId="${interaction.interactionId}") for the human inbox.`,
-  );
-  return lines.join("\n");
+  onOutboxError?: (err: unknown, context: string) => void;
 }
 
 /**
- * Drives `interaction.wake_parent` outbox items serially on parent `SessionLane`s
+ * Drives `interaction.wake_parent` and registered outbox items serially on parent `SessionLane`s
  * and escalates cleanly to the human inbox when no parent coordinator is reachable.
  */
 export class InteractionReactor implements AsyncDisposable {
@@ -872,6 +934,7 @@ export class InteractionReactor implements AsyncDisposable {
       lanes: opts.lanes,
       clock: opts.clock ?? systemClock,
       pollMs: opts.pollMs ?? 250,
+      ...(opts.onOutboxError ? { onError: opts.onOutboxError } : {}),
       handlers: new Map([
         [
           TOPIC_WAKE_PARENT,
@@ -882,7 +945,7 @@ export class InteractionReactor implements AsyncDisposable {
             if (!current || current.status !== "pending" || !current.parentSessionId) {
               return;
             }
-            const prompt = formatParentWakePrompt(current);
+            const prompt = formatParentInteractionWakePrompt(current);
             const delivered = await this.opts.deliverWake(
               current.parentSessionId,
               prompt,

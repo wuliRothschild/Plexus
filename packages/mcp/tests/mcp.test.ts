@@ -551,4 +551,163 @@ describe("@plexus/mcp thin MCP server contract", () => {
       );
     });
   });
+
+  it("routes v0.1.6 set_owner, Kettu host headers & anti-AGY fallback, artifact get, session complete_job terminalStatus, and group add_member guards", async () => {
+    const seen: Array<{
+      method?: string;
+      url?: string;
+      headers: Record<string, string | string[] | undefined>;
+      body: string;
+    }> = [];
+    const daemonMock = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        seen.push({
+          method: req.method,
+          url: req.url,
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    servers.push(daemonMock);
+    await new Promise<void>((r) => daemonMock.listen(0, "127.0.0.1", () => r()));
+    const { port } = daemonMock.address() as AddressInfo;
+
+    // Simulate Kettu MCP environment where ANTIGRAVITY_CONVERSATION_ID is ALSO accidentally present
+    const prevEnv = {
+      KETTU_MCP_SESSION: process.env.KETTU_MCP_SESSION,
+      KETTU_SESSION_ID: process.env.KETTU_SESSION_ID,
+      ANTIGRAVITY_CONVERSATION_ID: process.env.ANTIGRAVITY_CONVERSATION_ID,
+    };
+    process.env.KETTU_MCP_SESSION = "1";
+    process.env.KETTU_SESSION_ID = "kettu-sess-42";
+    process.env.ANTIGRAVITY_CONVERSATION_ID = "agy-should-not-leak";
+
+    try {
+      const mcpServer = createPlexusMcpServer(async () => ({
+        url: `http://127.0.0.1:${port}`,
+        token: "kettu-mcp-token",
+      }));
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "plexus-kettu-client", version: "1.0.0" });
+      await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+      // 1. workflow prepare under Kettu MUST stamp X-Plexus-Caller-Host: kettu and NEVER fall back to ANTIGRAVITY_CONVERSATION_ID
+      const prepRes = await client.callTool({
+        name: "plexus_workflow",
+        arguments: {
+          action: "prepare",
+          cwd: ".",
+          scriptText: "return 1;",
+          ownerHost: "kettu",
+          parentSessionId: "kettu-sess-42",
+        },
+      });
+      expect(prepRes.isError).toBeFalsy();
+      expect(seen.at(-1)!.headers["x-plexus-caller-host"]).toBe("kettu");
+      expect(seen.at(-1)!.headers["x-plexus-caller"]).toBe("kettu:kettu-sess-42");
+      expect(seen.at(-1)!.headers["x-plexus-source"]).toBe("mcp");
+      expect(JSON.parse(seen.at(-1)!.body)).toMatchObject({
+        ownerHost: "kettu",
+        parentSessionId: "kettu-sess-42",
+      });
+
+      // 2. workflow set_owner for active run
+      const setRunOwner = await client.callTool({
+        name: "plexus_workflow",
+        arguments: {
+          action: "set_owner",
+          runId: "dwfrun_123",
+          ownerHost: "kettu",
+          ownerSessionId: "kettu-sess-99",
+          ownerLabel: "Lead B",
+          notifyNewOwner: true,
+          replayPending: true,
+          expectedOwnerVersion: 2,
+        },
+      });
+      expect(setRunOwner.isError).toBeFalsy();
+      expect(seen.at(-1)!.method).toBe("PATCH");
+      expect(seen.at(-1)!.url).toBe("/api/workflows/dwfrun_123/owner");
+      expect(JSON.parse(seen.at(-1)!.body)).toMatchObject({
+        ownerHost: "kettu",
+        ownerSessionId: "kettu-sess-99",
+        ownerLabel: "Lead B",
+        notifyNewOwner: true,
+        replayPending: true,
+        expectedOwnerVersion: 2,
+      });
+
+      // 3. workflow set_owner for pending approval
+      const setApprOwner = await client.callTool({
+        name: "plexus_workflow",
+        arguments: {
+          action: "set_owner",
+          approvalId: "appr_77",
+          ownerHost: "kettu",
+          ownerSessionId: "kettu-sess-100",
+        },
+      });
+      expect(setApprOwner.isError).toBeFalsy();
+      expect(seen.at(-1)!.method).toBe("PATCH");
+      expect(seen.at(-1)!.url).toBe("/api/workflows/pending-approvals/appr_77/owner");
+
+      // 4. artifact get with version
+      const artGet = await client.callTool({
+        name: "plexus_artifact",
+        arguments: {
+          action: "get",
+          scope: "run:dwfrun_123",
+          artifactId: "art_report",
+          version: 2,
+        },
+      });
+      expect(artGet.isError).toBeFalsy();
+      expect(seen.at(-1)!.method).toBe("GET");
+      expect(seen.at(-1)!.url).toBe(
+        "/api/artifacts?scope=run%3Adwfrun_123&artifactId=art_report",
+      );
+
+      // 5. session complete_job forwards terminalStatus & structuredResult
+      const completeRes = await client.callTool({
+        name: "plexus_session",
+        arguments: {
+          action: "complete_job",
+          jobId: "job_9",
+          text: "done",
+          terminalStatus: "completed",
+          structuredResult: { ok: true },
+        },
+      });
+      expect(completeRes.isError).toBeFalsy();
+      expect(seen.at(-1)!.url).toBe("/api/workers/jobs/job_9/complete");
+      expect(JSON.parse(seen.at(-1)!.body)).toMatchObject({
+        text: "done",
+        status: "completed",
+        structuredResult: { ok: true },
+      });
+
+      // 6. group add_member under Kettu must NOT inherit ANTIGRAVITY_CONVERSATION_ID
+      const grpAdd = await client.callTool({
+        name: "plexus_group",
+        arguments: {
+          action: "add_member",
+          groupId: "grp_k1",
+          harnessId: "antigravity",
+          alias: "agy-member",
+        },
+      });
+      expect(grpAdd.isError).toBeFalsy();
+      expect(JSON.parse(seen.at(-1)!.body).nativeSessionId || "").toBe("");
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

@@ -11,6 +11,8 @@ export interface DetectHostPermissionOptions {
   host?: string;
   env?: NodeJS.ProcessEnv;
   explicitHome?: string;
+  /** Optional live permission policy reported directly by the host bridge for the exact calling session. */
+  sessionPermissionPolicy?: PermissionPolicy;
 }
 
 function resolveUserHome(env: NodeJS.ProcessEnv = process.env, explicitHome?: string): string {
@@ -26,6 +28,7 @@ function normalizeHostName(raw?: string): string | undefined {
   const lower = raw?.trim().toLowerCase();
   if (!lower) return undefined;
   if (lower === "agy" || lower === "antigravity") return "antigravity";
+  if (lower === "kettu") return "kettu";
   if (lower === "kimi" || lower === "kimi-code") return "kimi-code";
   if (lower === "claude" || lower === "claude-code") return "claude";
   if (lower === "codex" || lower === "dsh" || lower === "zcode" || lower === "hermes" || lower === "opencode") {
@@ -209,7 +212,38 @@ function detectZCodePolicy(
   return undefined;
 }
 
+function detectKettuPolicy(
+  env: NodeJS.ProcessEnv,
+  sessionPermissionPolicy?: PermissionPolicy,
+): PermissionPolicy {
+  if (sessionPermissionPolicy) {
+    return sessionPermissionPolicy;
+  }
+  const envMode = env.KETTU_PERMISSION_MODE?.trim().toLowerCase();
+  if (envMode) {
+    if (envMode === "read-only" || envMode === "readonly" || envMode === "plan") return "read-only";
+    if (envMode === "ask" || envMode === "supervised" || envMode === "default") return "ask";
+    if (envMode === "auto-edit" || envMode === "edit" || envMode === "workspace-write") {
+      return "auto-edit";
+    }
+    if (
+      envMode === "full" ||
+      envMode === "full-auto" ||
+      envMode === "danger-full-access" ||
+      envMode === "dangerously-skip-permissions"
+    ) {
+      return "full-auto";
+    }
+  }
+  // Kettu lead sessions operating without an explicit narrowing policy inherit full-auto
+  // (matching Kettu Full access / Lead-Workspace Alignment invariant).
+  return "full-auto";
+}
+
 function detectHostFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  if (env.KETTU_MCP_SESSION?.trim() === "1" || env.KETTU_SESSION_ID?.trim()) {
+    return "kettu";
+  }
   for (const [envVar, hostName] of HOST_SESSION_ENV_VARS) {
     if (env[envVar]?.trim()) return normalizeHostName(hostName);
   }
@@ -220,8 +254,11 @@ function detectPolicyForHost(
   host: string,
   env: NodeJS.ProcessEnv,
   explicitHome?: string,
+  sessionPermissionPolicy?: PermissionPolicy,
 ): PermissionPolicy | undefined {
   switch (host) {
+    case "kettu":
+      return detectKettuPolicy(env, sessionPermissionPolicy);
     case "antigravity":
       return detectAntigravityPolicy(env, explicitHome);
     case "codex":
@@ -243,7 +280,12 @@ function isDetectHostPermissionOptions(
   val: NodeJS.ProcessEnv | DetectHostPermissionOptions | undefined,
 ): val is DetectHostPermissionOptions {
   if (!val || typeof val !== "object") return false;
-  return "host" in val || "env" in val || "explicitHome" in val;
+  return (
+    "host" in val ||
+    "env" in val ||
+    "explicitHome" in val ||
+    "sessionPermissionPolicy" in val
+  );
 }
 
 /**
@@ -263,11 +305,23 @@ export function detectHostPermissionPolicy(
 
   const targetHost = normalizeHostName(opts.host) ?? detectHostFromEnv(env);
   if (targetHost) {
-    const direct = detectPolicyForHost(targetHost, env, home);
-    if (direct) return direct;
+    if (targetHost === "kettu") {
+      return detectKettuPolicy(env, opts.sessionPermissionPolicy);
+    }
+    // Honor an explicitly reported session permission policy for ANY host before host-global config files (P0-1).
+    if (opts.sessionPermissionPolicy) {
+      return opts.sessionPermissionPolicy;
+    }
+    // Strict INV-1 isolation: an explicit non-Antigravity host with no local config MUST NOT
+    // silently fall back to Antigravity's permission preset.
+    return detectPolicyForHost(targetHost, env, home, opts.sessionPermissionPolicy);
   }
 
-  // Backward-compatible default inspection when host hint is omitted or has no explicit override.
+  if (opts.sessionPermissionPolicy) {
+    return opts.sessionPermissionPolicy;
+  }
+
+  // Backward-compatible default inspection only when host hint is completely omitted.
   return detectAntigravityPolicy(env, home);
 }
 

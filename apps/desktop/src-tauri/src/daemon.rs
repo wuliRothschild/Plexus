@@ -70,10 +70,19 @@ impl ManagedDaemon {
                 return Ok(existing);
             }
             if let Some(lock_info) = read_lock_and_token(home) {
-                let status =
-                    http_post_shutdown(&lock_info.host, lock_info.port, &lock_info.token, true)
-                        .unwrap_or(0);
-                if status == 409 {
+                let shutdown_res =
+                    http_post_shutdown(&lock_info.host, lock_info.port, &lock_info.token, true);
+                let status = shutdown_res.as_ref().map(|(s, _)| *s).unwrap_or(0);
+                let is_deferred = shutdown_res.as_ref().is_some_and(|(s, body)| {
+                    *s == 409
+                        || serde_json::from_str::<serde_json::Value>(body)
+                            .ok()
+                            .is_some_and(|val| {
+                                val["deferred"].as_bool() == Some(true)
+                                    || val["activeRuns"].as_u64().unwrap_or(0) > 0
+                            })
+                });
+                if is_deferred {
                     return Ok(existing);
                 }
                 if (200..300).contains(&status) {
@@ -87,7 +96,10 @@ impl ManagedDaemon {
                         }
                         std::thread::sleep(Duration::from_millis(80));
                     }
-                    self.shutdown();
+                    let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(mut child) = guard.take() {
+                        let _ = child.try_wait();
+                    }
                 } else {
                     return Ok(existing);
                 }
@@ -110,17 +122,23 @@ impl ManagedDaemon {
         std::fs::create_dir_all(home)
             .map_err(|e| format!("Failed creating PLEXUS_HOME {}: {e}", home.display()))?;
 
+        let stderr_stdio = open_bounded_daemon_stderr(home);
+
         let mut cmd = Command::new("node");
         cmd.arg(&script_path)
             .arg("daemon")
             .arg("start")
             .arg("--home")
-            .arg(home)
-            .arg("--port")
-            .arg("0")
-            .stdin(Stdio::null())
+            .arg(home);
+        if let Ok(port_env) = std::env::var("PLEXUS_PORT") {
+            let trimmed = port_env.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("--port").arg(trimmed);
+            }
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_stdio);
 
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -153,7 +171,8 @@ impl ManagedDaemon {
         ))
     }
 
-    /// Terminates only a daemon process spawned by this desktop instance.
+    /// Terminates only a daemon process spawned by this desktop instance (used in unit test cleanup).
+    #[cfg(test)]
     pub fn shutdown(&self) {
         let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(mut child) = guard.take() {
@@ -162,8 +181,9 @@ impl ManagedDaemon {
         }
     }
 
-    /// Stops BOTH any desktop-spawned child AND any attached external PlexusDaemon owning `home`
-    /// via `POST /api/shutdown`, falling back to verified daemon-process termination if needed.
+    /// Gracefully asks PlexusDaemon to shut down ONLY when idle (`POST /api/shutdown?ifIdle=1`).
+    /// If workflows, bridge subagents, or standalone session turns are active (`deferred: true`),
+    /// detaches cleanly without killing the daemon so background work continues uninterrupted (P1-22).
     pub fn shutdown_all(&self, home: &Path) {
         let lock_info = read_lock_and_token(home);
         let managed_pid = {
@@ -176,19 +196,39 @@ impl ManagedDaemon {
             return;
         }
 
-        let shutdown_accepted = lock_info
+        let shutdown_resp = lock_info
             .as_ref()
-            .and_then(|info| http_post_shutdown(&info.host, info.port, &info.token, false))
-            .is_some_and(|status| (200..300).contains(&status));
+            .and_then(|info| http_post_shutdown(&info.host, info.port, &info.token, true));
+
+        let is_deferred_active = shutdown_resp.as_ref().is_some_and(|(status, body)| {
+            if *status == 409 {
+                return true;
+            }
+            if !(200..300).contains(status) {
+                return false;
+            }
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .is_some_and(|val| {
+                    val["deferred"].as_bool() == Some(true)
+                        || val["activeRuns"].as_u64().unwrap_or(0) > 0
+                })
+        });
+
+        if is_deferred_active {
+            // Active orchestration work is running — detach child handle cleanly without killing!
+            let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = guard.take();
+            return;
+        }
+
+        let shutdown_accepted = shutdown_resp
+            .as_ref()
+            .is_some_and(|(status, _)| (200..300).contains(status));
 
         if let Some(pid) = target_pid {
-            if shutdown_accepted || is_process_alive(pid) {
-                let wait_budget = if shutdown_accepted {
-                    Duration::from_millis(3000)
-                } else {
-                    Duration::from_millis(400)
-                };
-                let deadline = Instant::now() + wait_budget;
+            if shutdown_accepted {
+                let deadline = Instant::now() + Duration::from_millis(4000);
                 while Instant::now() < deadline {
                     let child_done = {
                         let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
@@ -205,18 +245,16 @@ impl ManagedDaemon {
             }
         }
 
-        self.shutdown();
+        // Detach child handle without force-killing so neither active runs nor slow SQLite flushes are ever truncated.
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mut child) = guard.take() {
+                let _ = child.try_wait();
+            }
+        }
 
         if let Some(ref info) = lock_info {
             if let Some(pid) = info.pid {
-                if pid != std::process::id() && is_process_alive(pid) && is_plexus_daemon_process(pid)
-                {
-                    force_kill_process_tree(pid);
-                    let wait_dead = Instant::now() + Duration::from_millis(1200);
-                    while Instant::now() < wait_dead && is_process_alive(pid) {
-                        std::thread::sleep(Duration::from_millis(40));
-                    }
-                }
                 if !is_process_alive(pid) {
                     cleanup_stale_lock_for_pid(home, pid);
                 }
@@ -227,7 +265,37 @@ impl ManagedDaemon {
 
 impl Drop for ManagedDaemon {
     fn drop(&mut self) {
-        self.shutdown();
+        // Detach without force-killing on drop so active daemons survive desktop shell teardown cleanly.
+        if let Ok(mut guard) = self.child.lock() {
+            let _ = guard.take();
+        }
+    }
+}
+
+fn open_bounded_daemon_stderr(home: &Path) -> Stdio {
+    let logs_dir = home.join("logs");
+    if std::fs::create_dir_all(&logs_dir).is_err() {
+        return Stdio::null();
+    }
+    let stderr_path = logs_dir.join("daemon-stderr.log");
+    let too_large = std::fs::metadata(&stderr_path)
+        .map(|m| m.len() > 1_048_576)
+        .unwrap_or(false);
+    let open_res = if too_large {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&stderr_path)
+    } else {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stderr_path)
+    };
+    match open_res {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
     }
 }
 
@@ -243,7 +311,15 @@ pub fn resolve_plexus_home() -> PathBuf {
         let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(base).join("Plexus")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Plexus")
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let base = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
@@ -365,14 +441,18 @@ pub fn probe_daemon_health(host: &str, port: u16, token: &str) -> bool {
     probe_daemon_health_info(host, port, token).is_some()
 }
 
-fn http_post_shutdown(host: &str, port: u16, token: &str, if_idle: bool) -> Option<u16> {
+fn http_post_shutdown(
+    host: &str,
+    port: u16,
+    token: &str,
+    if_idle: bool,
+) -> Option<(u16, String)> {
     let path = if if_idle {
         "/api/shutdown?ifIdle=1"
     } else {
         "/api/shutdown"
     };
-    let (status, _) = http_request_simple(host, port, "POST", path, token)?;
-    Some(status)
+    http_request_simple(host, port, "POST", path, token)
 }
 
 fn compute_cli_build_hash(cli_script: &Path) -> Option<String> {
@@ -483,59 +563,6 @@ fn is_process_alive(pid: u32) -> bool {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
-    }
-}
-
-fn is_plexus_daemon_process(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        let script = format!(
-            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' -ErrorAction SilentlyContinue; if ($p -and $p.Name -ieq 'node.exe' -and $p.CommandLine -match 'daemon\\s+start') {{ exit 0 }} else {{ exit 1 }}"
-        );
-        Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-    #[cfg(not(windows))]
-    {
-        let Ok(out) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            return false;
-        };
-        let cmdline = String::from_utf8_lossy(&out.stdout);
-        cmdline.contains("daemon") && cmdline.contains("start")
-    }
-}
-
-fn force_kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -805,5 +832,76 @@ mod tests {
             "empty shutdown_all should return immediately"
         );
         let _ = std::fs::remove_dir_all(&empty_home);
+    }
+
+    #[test]
+    fn shutdown_all_detaches_without_killing_when_daemon_reports_active_work_409() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_if_idle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_clone = seen_if_idle.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf) {
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("POST /api/shutdown?ifIdle=1") {
+                        seen_clone.store(true, Ordering::SeqCst);
+                    }
+                    let body = r#"{"ok":false,"reason":"active_runs","activeRuns":2}"#;
+                    let resp = format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut sleeper = Command::new("node");
+        sleeper
+            .args(["-e", "setInterval(() => {}, 60000);"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        sleeper.creation_flags(CREATE_NO_WINDOW);
+        let mut child = sleeper.spawn().expect("spawn mock active daemon");
+        let child_pid = child.id();
+
+        let temp_home = std::env::temp_dir().join(format!(
+            "plexus-busy-detach-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_home);
+        std::fs::write(
+            temp_home.join("daemon.lock.json"),
+            format!(r#"{{"host":"127.0.0.1","port":{port},"pid":{child_pid}}}"#),
+        )
+        .unwrap();
+        std::fs::write(temp_home.join("daemon.token"), "busy-tok").unwrap();
+
+        let manager = ManagedDaemon::new();
+        manager.shutdown_all(&temp_home);
+        server_thread.join().unwrap();
+
+        assert!(
+            seen_if_idle.load(Ordering::SeqCst),
+            "shutdown_all must send POST /api/shutdown?ifIdle=1"
+        );
+        assert!(
+            is_process_alive(child_pid),
+            "active daemon must survive desktop shutdown_all cleanly"
+        );
+        assert!(
+            temp_home.join("daemon.lock.json").exists(),
+            "lock file must not be removed while daemon is alive"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&temp_home);
     }
 }

@@ -42,7 +42,7 @@ Plexus 用于在本地统一调度多个原生 Agent Harness，协同完成复�
 
 动态工作流使用带类型检查的 TypeScript 脚本编写，由编译器转为因果有向无环图（DAG）。脚本里用 `phase()` 划分阶段，用 `agent()` 创建子代理并做并行扇出，共享并发上限由 `within()` 资源池约束。结构化输出交给 `ask<T>()` 校验并在格式不符时自动修复；阶段进度通过 `report()` 流式记录，版本化产物由 `artifact.*` 发布（支持 `metrics`、`board`、`table`、`chart`、`markdown` 和 `file`），需要人工或主代理介入时可插入 `hole<T>()` 留白，确认后再原地续跑。
 
-所有执行事件写入 SQLite，支持确定性重放与原地 `resume` 或 `amend`。上游遇到内容拦截（`content_blocked`）、额度耗尽（`usage_limit`）、瞬时网络或 CLI 启动鉴权失败以及纯文本配额提示时，异常只隔离在出错的单个子代理，同阶段其余健康代理继续推进。无响应轮次重试会原地重发，不会重复堆叠提示词；`maxConcurrency` 并发上限与子代理默认模型也能在运行中或暂停态随时上下调整。大规模多阶段与 `fill_hole` 动态展开工作流支持高达 512 步、256 条车道与 128 个阶段投影，超出静态界限时自动按运行时状态兜底合成节点卡片，并在缓存命中与恢复运行后保留轮次与工具计数，全部子代理药丸均可直接点击进入会话。
+所有执行事件写入 SQLite，支持零探针原地 `resume` 或 `amend`（不探测无关离线运行时）。上游遇到内容拦截（`content_blocked`）、额度耗尽（`usage_limit`）、瞬时网络或 CLI 启动鉴权失败以及纯文本配额提示时，异常只隔离在出错的单个子代理，同阶段其余健康代理继续推进。每条工作流与待审批草稿均通过 `HostBridgeRegistry` 与事务性 Outbox 绑定到唯一权威主会话（`OwnerTarget`，严格禁止跨宿主回退），支持运行中/暂停态热切换主会话（`PATCH /api/workflows/:runId/owner`、MCP `set_owner`、CLI `workflow set-owner` 与界面「切换主会话」弹窗），并支持高达 512 步、256 条车道与 128 个阶段投影及运行时兜底合成。
 
 ### 看板集群（Kanban Swarm）
 
@@ -111,7 +111,8 @@ Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`�
 | `packages/cli` | `@plexus/cli` | 命令行入口（`daemon`、`spawn`/`wait`/`inbox`、`group`、`workflow`、`kanban`、`team`、`routing`、`plugin`） |
 | `packages/ui` | `@plexus/ui` | 共享 React 19 组件库（工作流画布、群组、统一多模态会话输入器与消息原语、看板、团队、待我处理、设置） |
 | `packages/skills` | `@plexus/skills` | 内置编排技能（`plexus-bridge`、`plexus-group`、`plexus-dynamic-workflow`、`plexus-kanban-swarm`、`plexus-teamwork`） |
-| `adapters/antigravity` | `@plexus/adapter-antigravity` | Antigravity L1 运行时驱动与 L2 插件 / Sidecar 桥 |
+| `adapters/antigravity` | `@plexus/adapter-antigravity` | Antigravity L1 运行时驱动与 L2 轻量回调 Sidecar 桥 |
+| `adapters/kettu-plugin` | `plexus-kettu-bridge` | 官方 Kettu 桌面插件（`@kettuai/plugin-api`），提供回环唤醒回调、活跃会话同步与 Kettu MCP 接入 |
 | `adapters/hosts` | 原生宿主插件 | 面向 Codex、ZCode、Kimi Code 与 DeepSeek Harness 的原生插件与路由接入清单 |
 | `apps/web` | `@plexus/web` | Vite + React 19 独立 Web 控制台与单文件 SEP-1865 卡片 |
 | `apps/desktop` | `plexus-desktop` | Tauri 2 原生桌面壳（`src-tauri`） |
@@ -121,7 +122,7 @@ Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`�
 
 ### 下载预编译程序（Windows x64）
 
-1. 前往 [v0.1.5 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.5) 下载 `Plexus-v0.1.5-windows-x64.exe`。
+1. 前往 [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6) 下载 `Plexus-v0.1.6-windows-x64.exe`。
 2. 搭配本地守护进程运行需要本机装有 Node.js 24 或更高版本（如需完整 CLI、MCP 和插件安装，建议按下方步骤从源码构建）。
 3. 打开软件后在「模型与运行时」页面添加自己的模型提供方与 Agent Harness，默认配置为空，不含任何预置密钥或本机路径。
 
@@ -172,7 +173,8 @@ node packages/cli/dist/index.js plugin status
 | Codex | 本地市场插件、用户级 MCP 和 Hooks | 运行 `codex mcp get plexus`，在 `/hooks` 或设置中的 Hooks 页面审核 SessionStart 和 PreToolUse。 |
 | ZCode | 本地市场插件与 `~/.zcode/cli/config.json` | 运行 `zcode plugins list`、`zcode skills list` 并检查 MCP 设置。安装器也支持从已配置的 ZCode 运行时读取 CLI 入口。 |
 | Kimi Code | 通过本机回环服务安装插件，使用 `mcp.json` 和 `config.toml` | 运行 `kimi doctor config`，在会话中检查 `/plugins` 和 `/mcp`。 |
-| DeepSeek Harness | 用户级 Cordis 补丁中的路由插件和 MCP 客户端 | 在本机检查 `dsh --profile acp --dump-config`，确认 `plexus-routing` 和 `plexus-mcp` 各出现一次。请勿公开完整配置。 |
+| DeepSeek Harness | 用户级 Cordis 补丁中的路由插件和 MCP 客户端（跨平台自动发现 DSH 桌面端 CLI） | 在本机检查 `dsh --profile acp --dump-config`，确认 `plexus-routing` 和 `plexus-mcp` 各出现一次。请勿公开完整配置。 |
+| Kettu | 官方 Kettu 插件包（`adapters/kettu-plugin`）与回环 `HostBridgeRegistry` 桥 | 运行 `node packages/cli/dist/index.js plugin install kettu` 并在 Kettu 中加载该插件，通过 `plugin status kettu` 验证在线状态。 |
 
 如客户端缓存了工具列表，请重启客户端。三个市场插件均提供 `plexus-status` 接入指南。dsh 插件通过 Cordis 工具调用机制处理委派。路由完全通过运行时 Hooks 生效，不修改 `AGENTS.md` 或 `CLAUDE.md`；安装保留原有路由模式和宿主权限。`plugin status` 检查本地文件，实际连通性可通过调用 `plexus_providers` 的 `{"action":"harnesses"}` 验证。
 

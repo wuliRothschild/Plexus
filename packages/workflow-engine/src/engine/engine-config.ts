@@ -43,6 +43,8 @@ export interface EngineConfig {
    * 沙箱侧的注入走 harness 的 spawn payload，不经引擎。见 {@link RunRecord.args}。
    */
   args?: Record<string, unknown>;
+  ownerHost?: string;
+  ownerLabel?: string;
   parentSessionId?: string;
   cwd?: string;
   /**

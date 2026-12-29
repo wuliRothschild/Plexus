@@ -913,14 +913,93 @@ export class BridgeService {
     };
   }
 
+  private resolveAuthorizedCallerIdentity(
+    rawBodyCaller: string | undefined,
+    requestCtx?: {
+      callerHost?: string;
+      authenticatedTaskId?: string;
+      authenticatedSessionId?: string;
+      callerConflict?: string;
+      isScopedToken?: boolean;
+    },
+  ): ReturnType<typeof parseCallerIdentity> {
+    if (requestCtx?.callerConflict) {
+      throw new BridgeError(403, requestCtx.callerConflict);
+    }
+    const hasExplicitBodyCaller =
+      typeof rawBodyCaller === "string" && rawBodyCaller.trim().length > 0;
+    const rawParsedCaller = parseCallerIdentity(rawBodyCaller ?? "user");
+    const authTaskId = requestCtx?.authenticatedTaskId?.trim();
+    if (authTaskId) {
+      if (hasExplicitBodyCaller) {
+        if (rawParsedCaller.isUser) {
+          throw new BridgeError(
+            403,
+            `Authenticated bridge task "${authTaskId}" cannot impersonate "user" caller`,
+          );
+        }
+        if (rawParsedCaller.taskId && rawParsedCaller.taskId !== authTaskId) {
+          throw new BridgeError(
+            403,
+            `Authenticated bridge task "${authTaskId}" cannot spoof task "${rawParsedCaller.taskId}"`,
+          );
+        }
+        if (!rawParsedCaller.taskId) {
+          throw new BridgeError(
+            403,
+            `Authenticated bridge task "${authTaskId}" cannot spoof root caller "${rawParsedCaller.raw}"`,
+          );
+        }
+      }
+      return {
+        raw: `task:${authTaskId}`,
+        isUser: false,
+        taskId: authTaskId,
+        ...(rawParsedCaller.host ? { host: rawParsedCaller.host } : {}),
+        ...(rawParsedCaller.hostSessionId ? { hostSessionId: rawParsedCaller.hostSessionId } : {}),
+      };
+    }
+    if (requestCtx?.isScopedToken) {
+      // INV-2: A scoped child session without a bound bridge task (e.g. a workflow child)
+      // MUST NEVER default to root `"user"` or impersonate any `task:*` / root caller.
+      const sessionId = requestCtx.authenticatedSessionId?.trim() || "scoped";
+      if (hasExplicitBodyCaller) {
+        throw new BridgeError(
+          403,
+          `Scoped child session "${sessionId}" cannot impersonate caller "${rawParsedCaller.raw}"`,
+        );
+      }
+      return {
+        raw: `session:${sessionId}`,
+        isUser: false,
+      };
+    }
+    return rawParsedCaller;
+  }
+
   /**
    * Spawns a new bridged subagent task under strict caller identity, monotonic tier,
    * depth, concurrency, and alias invariants, mirroring 1:1 into `plexus_sessions`.
    */
-  async spawn(rawInput: unknown): Promise<BridgeTaskRecord> {
+  async spawn(
+    rawInput: unknown,
+    requestCtx?: {
+      callerHost?: string;
+      authenticatedTaskId?: string;
+      authenticatedSessionId?: string;
+      callerConflict?: string;
+      isScopedToken?: boolean;
+    },
+  ): Promise<BridgeTaskRecord> {
     const input = BridgeSpawnRequestSchema.parse(rawInput);
-    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+
+    // INV-2: Enforce authenticated child task identity from scoped session token / header
+    // so nested subagents can NEVER spoof `caller: "user"` or another task to bypass tier caps.
+    const parsedCaller = this.resolveAuthorizedCallerIdentity(input.caller, requestCtx);
+
     const caller = parsedCaller.raw;
+    const effectiveCallerHost = parsedCaller.host ?? requestCtx?.callerHost?.trim() ?? undefined;
+    const effectiveCallerSessionId = parsedCaller.hostSessionId;
     const routing = this.daemon.settings.get().subagentRouting;
 
     let resolvedHarnessId = input.harnessId?.trim() || "";
@@ -979,7 +1058,10 @@ export class BridgeService {
     const rawCwd =
       input.cwd?.trim() ||
       parentTask?.cwd?.trim() ||
-      this.daemon.getLatestHostWorkspaceCwd(parsedCaller.host);
+      this.daemon.resolveHostWorkspaceCwd({
+        ...(effectiveCallerHost ? { host: effectiveCallerHost } : {}),
+        ...(effectiveCallerSessionId ? { sessionId: effectiveCallerSessionId } : {}),
+      });
     if (!rawCwd) {
       throw new BridgeError(
         400,
@@ -988,7 +1070,10 @@ export class BridgeService {
     }
     const resolvedCwd = resolve(rawCwd);
 
-    const inheritedPolicy = this.daemon.getInheritedHostPermissionPolicy(parsedCaller.host);
+    const inheritedPolicy = this.daemon.getInheritedHostPermissionPolicy({
+      ...(effectiveCallerHost ? { host: effectiveCallerHost } : {}),
+      ...(effectiveCallerSessionId ? { sessionId: effectiveCallerSessionId } : {}),
+    });
     const effectiveTier: BridgePermissionTier =
       input.tier ??
       parentTask?.tier ??
@@ -1031,7 +1116,7 @@ export class BridgeService {
       }
     }
 
-    const adapter = this.daemon.getAdapter(resolvedHarnessId);
+    const adapter = await this.daemon.getAdapterWithHotReload(resolvedHarnessId);
     if (!adapter || !(await adapter.runtime.isAvailable())) {
       throw new BridgeError(400, `Harness "${resolvedHarnessId}" is not registered or unavailable`);
     }
@@ -1236,9 +1321,16 @@ export class BridgeService {
   async send(
     taskRef: string,
     rawInput: unknown,
+    requestCtx?: {
+      callerHost?: string;
+      authenticatedTaskId?: string;
+      authenticatedSessionId?: string;
+      callerConflict?: string;
+      isScopedToken?: boolean;
+    },
   ): Promise<{ task: BridgeTaskRecord; delivery: "steered" | "queued" | "resumed" | "tier_updated" }> {
     const input = BridgeSendRequestSchema.parse(rawInput);
-    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+    const parsedCaller = this.resolveAuthorizedCallerIdentity(input.caller, requestCtx);
     const task = this.resolveTask(taskRef, parsedCaller.raw);
     if (!task) {
       throw new BridgeError(404, `Bridge task "${taskRef}" not found`);
@@ -1256,6 +1348,27 @@ export class BridgeService {
         }
         if (queued.length > 0) {
           throw new BridgeError(409, `Cannot change tier while task "${fresh.taskId}" has queued input`);
+        }
+        if (requestCtx?.isScopedToken && !parsedCaller.taskId) {
+          throw new BridgeError(
+            403,
+            `Scoped child session "${requestCtx.authenticatedSessionId ?? "scoped"}" is not authorized to change bridge task tier`,
+          );
+        }
+        if (parsedCaller.taskId) {
+          const callerTaskRow = this.getTaskRow(parsedCaller.taskId);
+          if (!callerTaskRow) {
+            throw new BridgeError(
+              403,
+              `Unknown authenticated caller task "${parsedCaller.taskId}" cannot change tier`,
+            );
+          }
+          if (!canDelegateBridgeTier(callerTaskRow.tier, input.tier)) {
+            throw new BridgeError(
+              403,
+              `Caller task "${callerTaskRow.task_id}" (tier="${callerTaskRow.tier}") cannot raise tier to "${input.tier}"`,
+            );
+          }
         }
         if (fresh.parentTaskId) {
           const parentRow = this.getTaskRow(fresh.parentTaskId);
@@ -1290,7 +1403,7 @@ export class BridgeService {
       }
 
       const prompt = input.prompt.trim();
-      const adapter = this.daemon.getAdapter(fresh.harnessId);
+      const adapter = this.daemon.getAdapterForSession(fresh.sessionId, fresh.harnessId);
       if (!adapter || !(await adapter.runtime.isAvailable())) {
         throw new BridgeError(400, `Harness "${fresh.harnessId}" is unavailable`);
       }
@@ -1444,16 +1557,39 @@ export class BridgeService {
    * ZCode `session/fork`) whenever on the same harness without mid-turn truncation, and seamlessly
    * falls back to transcript copy + `ContextHandoff` for cross-harness, cross-model, or mid-turn forks.
    */
-  async fork(taskRef: string, rawInput: unknown = {}): Promise<BridgeForkResult> {
+  async fork(
+    taskRef: string,
+    rawInput: unknown = {},
+    requestCtx?: {
+      callerHost?: string;
+      authenticatedTaskId?: string;
+      authenticatedSessionId?: string;
+      callerConflict?: string;
+      isScopedToken?: boolean;
+    },
+  ): Promise<BridgeForkResult> {
     const input = BridgeForkRequestSchema.parse(rawInput ?? {});
-    const parsedCaller = parseCallerIdentity(input.caller ?? "user");
+    const parsedCaller = this.resolveAuthorizedCallerIdentity(input.caller, requestCtx);
     const source = this.resolveTask(taskRef, parsedCaller.raw);
     if (!source) {
       throw new BridgeError(404, `Bridge task "${taskRef}" not found`);
     }
-    const caller = source.caller;
+    const caller = parsedCaller.taskId ? parsedCaller.raw : source.caller;
     const effectiveTier: BridgePermissionTier = input.tier ?? source.tier;
 
+    // INV-2: Enforce monotonic tier ceiling against BOTH authenticated calling task AND source parent task.
+    if (parsedCaller.taskId) {
+      const authTaskRow = this.getTaskRow(parsedCaller.taskId);
+      if (!authTaskRow) {
+        throw new BridgeError(404, `Authenticated bridge task "${parsedCaller.taskId}" not found`);
+      }
+      if (!canDelegateBridgeTier(authTaskRow.tier, effectiveTier)) {
+        throw new BridgeError(
+          403,
+          `Permission escalation denied: "${authTaskRow.tier}" task "${authTaskRow.task_id}" cannot fork "${effectiveTier}" task`,
+        );
+      }
+    }
     if (source.parentTaskId) {
       const parentRow = this.getTaskRow(source.parentTaskId);
       if (parentRow && !canDelegateBridgeTier(parentRow.tier, effectiveTier)) {
@@ -1981,7 +2117,7 @@ export class BridgeService {
       const row = this.getTaskRow(taskId);
       if (!row) return;
       const task = decodeTaskRow(row);
-      const adapter = this.daemon.getAdapter(task.harnessId);
+      const adapter = this.daemon.getAdapterForSession(task.sessionId, task.harnessId);
       if (!adapter) return;
 
       const turnNumber = task.turnsCompleted + 1;
@@ -2871,10 +3007,18 @@ export class BridgeService {
    * One-shot convenience delegation: spawns a subagent task, waits until it settles, consumes its
    * unread inbox events, and returns the settled text, status, and optional worktree diff directly.
    */
-  async run(rawInput: unknown): Promise<BridgeRunResult> {
+  async run(
+    rawInput: unknown,
+    requestCtx?: {
+      callerHost?: string;
+      authenticatedTaskId?: string;
+      authenticatedSessionId?: string;
+      isScopedToken?: boolean;
+    },
+  ): Promise<BridgeRunResult> {
     const input = BridgeRunRequestSchema.parse(rawInput);
     const { waitTimeoutMs, ...spawnInput } = input;
-    const spawned = await this.spawn(spawnInput);
+    const spawned = await this.spawn(spawnInput, requestCtx);
     const waitRes = await this.wait({
       caller: spawned.caller,
       taskIds: [spawned.taskId],
@@ -3672,7 +3816,7 @@ export class BridgeService {
         active.abortController.abort();
       }
       this.cancelPendingApprovalsForTask(node.taskId, node.sessionId, "task_cancelled");
-      const adapter = this.daemon.getAdapter(node.harnessId);
+      const adapter = this.daemon.getAdapterForSession(node.sessionId, node.harnessId);
       if (adapter) {
         await adapter.runtime.cancelSession(node.sessionId).catch(() => {});
       }

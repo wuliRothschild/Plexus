@@ -13,6 +13,7 @@ import {
   InteractionDecisionSchema,
   formatModelRef,
   formatUserInputQuestionsPrompt,
+  normalizeOwnerHostKind,
   normalizeUserInputAnswers,
   type BridgeRuntimeSettings,
   type DatabaseRetentionSettings,
@@ -20,6 +21,7 @@ import {
   type HandoffPolicy,
   type InteractionOption,
   type InteractionStatus,
+  type OwnerHostKind,
   type PermissionPolicy,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
@@ -33,6 +35,10 @@ import {
 } from "@plexus/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 import { EventBus } from "../bus/event-bus.js";
+import {
+  HostWakeupDispatcher,
+  TOPIC_HOST_WAKEUP,
+} from "../bus/host-wakeup-dispatcher.js";
 import {
   InteractionAlreadyResolvedError,
   InteractionReactor,
@@ -48,7 +54,7 @@ import {
   syncHostIntegrations,
 } from "../config/host-integrations.js";
 import { scanHostMcpConfigs } from "../config/mcp-importer.js";
-import { resolvePlexusPaths, type PlexusPaths } from "../config/paths.js";
+import { normalizeWorkspacePathKey, resolvePlexusPaths, type PlexusPaths } from "../config/paths.js";
 import { ProviderRegistryStore } from "../config/providers.js";
 import { AppSettingsStore } from "../config/settings.js";
 import { ModelGateway } from "../gateway/model-gateway.js";
@@ -69,7 +75,16 @@ import { captureHiddenGitCheckpoint, TOPIC_GIT_CHECKPOINT } from "../workspace/g
 import { TurnRollbackManager } from "../workspace/turn-rollback.js";
 import { computeDaemonBuildHash } from "./build-fingerprint.js";
 import { DaemonDiagnosticLogger } from "./diagnostic-log.js";
-import { acquireDaemonLock, ensureDaemonToken } from "./lock.js";
+import {
+  acquireExclusiveDaemonLock,
+  ensureDaemonToken,
+  type ExclusiveDaemonLockHandle,
+} from "./lock.js";
+import { HostBridgeRegistry } from "./host-bridge-registry.js";
+import {
+  backfillLegacyInteractionOwnership,
+  resolveEffectiveOwnerHost,
+} from "./owner-target.js";
 import { registerSessionRoutes } from "./session-routes.js";
 import { SessionRegistryStore } from "./session-store.js";
 import { SessionTranscriptStore } from "./session-transcript-store.js";
@@ -88,10 +103,14 @@ export interface DaemonRouteContext {
 
 export type DaemonRouteHandler = (ctx: DaemonRouteContext) => Promise<boolean> | boolean;
 
+export const DEFAULT_DAEMON_PORT = 41777;
+
 export interface PlexusDaemonOptions {
   paths?: PlexusPaths;
   host?: string;
   port?: number;
+  /** When true and `port > 0` hits EADDRINUSE, gracefully fall back to an ephemeral port `0`. */
+  fallbackToEphemeralPort?: boolean;
   version?: string;
   staticUiDir?: string;
   enableLock?: boolean;
@@ -231,20 +250,29 @@ export class PlexusDaemon {
   readonly lanes: SessionLaneRegistry;
   readonly pools: ResourcePoolRegistry;
   readonly transports: TransportRegistry;
+  readonly bridges: HostBridgeRegistry;
+  readonly wakeupDispatcher: HostWakeupDispatcher;
   readonly bridge: BridgeService;
 
   private readonly requestedPort: number;
+  private readonly fallbackToEphemeralPort: boolean;
   private readonly enableLock: boolean;
   private readonly inheritHostPermissions: boolean;
   private readonly staticUiDir?: string;
   private readonly adapters = new Map<HarnessId, HarnessAdapter>();
   private readonly builtinAdapters = new Map<HarnessId, HarnessAdapter>();
   private readonly syncedHarnessIds = new Set<string>();
+  private readonly sessionAdapterPins = new Map<string, HarnessAdapter>();
+  private readonly inFlightAdapterOps = new Map<HarnessAdapter, number>();
+  private readonly retiredAdapters = new Set<HarnessAdapter>();
+  private readonly adapterGenerations = new WeakMap<HarnessAdapter, number>();
+  private adapterGenerationSeq = 0;
   private readonly sessionTokens = new Map<string, ScopedSessionToken>();
   private readonly routes: DaemonRouteHandler[] = [];
   private readonly hostContexts = new Map<string, HostContextEntry>();
   private antigravityRuntimeContext?: AntigravityRuntimeContext;
   private readonly activeWorkCounters: Array<() => number> = [];
+  private readonly beforeListenHooks: Array<() => Promise<void> | void> = [];
   private readonly beforeStopHooks: Array<() => Promise<void> | void> = [];
   private workflowActorModelSwitcher?: (
     runId: string,
@@ -259,7 +287,9 @@ export class PlexusDaemon {
 
   private httpServer?: Server;
   private wss?: WebSocketServer;
-  private releaseLock?: () => void;
+  private lockHandle?: ExclusiveDaemonLockHandle;
+  private retentionTimer?: ReturnType<typeof setTimeout>;
+  private retentionInterval?: ReturnType<typeof setInterval>;
   private shutdownHandler?: () => Promise<void> | void;
   private shutdownScheduled = false;
   private tokenValue = "";
@@ -276,13 +306,30 @@ export class PlexusDaemon {
     this.paths = options.paths ?? resolvePlexusPaths();
     this.logger = new DaemonDiagnosticLogger({ logsDir: this.paths.logsDir });
     this.requestedPort = options.port ?? 0;
+    this.fallbackToEphemeralPort = options.fallbackToEphemeralPort === true;
     this.version = options.version ?? PLEXUS_CORE_VERSION;
     this.buildHash = options.buildHash ?? computeDaemonBuildHash();
     this.enableLock = options.enableLock ?? true;
     this.inheritHostPermissions = options.inheritHostPermissions === true;
     this.staticUiDir = options.staticUiDir;
 
-    this.db = new PlexusDatabase({ dbPath: this.paths.dbPath });
+    // Acquire OS-kernel exclusive lock on daemon.lock.db BEFORE opening business plexus.db.
+    if (this.enableLock && this.paths.dbPath !== ":memory:") {
+      this.lockHandle = acquireExclusiveDaemonLock(this.paths.lockDbPath, this.paths.lockPath, {
+        host: this.host,
+        port: this.requestedPort,
+        version: this.version,
+        buildHash: this.buildHash,
+      });
+    }
+
+    try {
+      this.db = new PlexusDatabase({ dbPath: this.paths.dbPath });
+    } catch (err) {
+      this.lockHandle?.release();
+      this.lockHandle = undefined;
+      throw err;
+    }
     this.providers = new ProviderRegistryStore(this.paths.providersConfigPath);
     this.harnesses = new HarnessRegistryStore(this.paths.harnessesConfigPath);
     this.settings = new AppSettingsStore(this.paths.settingsConfigPath);
@@ -291,6 +338,7 @@ export class PlexusDaemon {
     this.lanes = new SessionLaneRegistry();
     this.pools = new ResourcePoolRegistry();
     this.outbox = new OutboxStore(this.db);
+    this.bridges = new HostBridgeRegistry();
     this.interactions = new InteractionStore(this.db, this.bus, this.outbox);
     this.broker = new MessageBroker(this.db, this.bus, this.interactions);
     this.gateway = new ModelGateway({
@@ -311,6 +359,7 @@ export class PlexusDaemon {
     this.turnRollback = new TurnRollbackManager(this.paths.homeDir);
     this.modelSwitch = new ModelSwitchService({
       listAdapters: () => [...this.adapters.values()],
+      getAdapterForSession: (sid, hid) => this.getAdapterForSession(sid, hid),
       providers: this.providers,
       sessions: this.sessions,
       transcripts: this.transcripts,
@@ -332,8 +381,38 @@ export class PlexusDaemon {
       outbox: this.outbox,
       lanes: this.lanes,
       bus: this.bus,
-      deliverWake: (parentSessionId, prompt) => this.wakeSession(parentSessionId, prompt),
+      deliverWake: (parentSessionId, prompt) =>
+        this.wakeSession(parentSessionId, prompt, { redactBusPayload: true }),
+      onOutboxError: (err, context) => {
+        this.logger.warn("outbox.worker.error", {
+          context,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      },
     });
+    this.wakeupDispatcher = new HostWakeupDispatcher({
+      db: this.db,
+      bus: this.bus,
+      outbox: this.outbox,
+      bridges: this.bridges,
+      journal: this.journal,
+      sessions: this.sessions,
+      interactions: this.interactions,
+      wakeLocalSession: (sessionId, prompt) =>
+        this.wakeSession(sessionId, prompt, { redactBusPayload: true }),
+      scheduleDrain: () => {
+        if (this.started) {
+          void this.drainOutbox().catch(() => {});
+        }
+      },
+      onLog: (level, event, data) => {
+        if (level === "warn") this.logger.warn(event, data);
+        else this.logger.info(event, data);
+      },
+    });
+    this.interactionReactor.registerHandler(TOPIC_HOST_WAKEUP, (entry) =>
+      this.wakeupDispatcher.handleOutboxEntry(entry),
+    );
     this.interactionReactor.registerHandler(TOPIC_GIT_CHECKPOINT, async (entry) => {
       const cwd = typeof entry.payload.cwd === "string" ? entry.payload.cwd : "";
       const sessionId = typeof entry.payload.sessionId === "string" ? entry.payload.sessionId : "";
@@ -389,15 +468,33 @@ export class PlexusDaemon {
     return tokensMatch(entry.token, token) ? entry : undefined;
   }
 
-  async wakeSession(sessionId: string, prompt: string): Promise<boolean> {
-    const rec = this.sessions.get(sessionId);
+  async wakeSession(
+    sessionId: string,
+    prompt: string,
+    opts?: { redactBusPayload?: boolean },
+  ): Promise<boolean> {
+    const meta = this.sessions.getWithMetadata(sessionId);
+    const rec = meta?.session ?? this.sessions.get(sessionId);
     if (!rec) return false;
-    const adapter = this.getAdapter(rec.harnessId);
+    const adapter = this.getAdapterForSession(sessionId, rec.harnessId);
     if (!adapter) return false;
     const status = await adapter.runtime.getSessionStatus(sessionId);
     if (!status || status.status === "failed" || status.status === "cancelled") {
       return false;
     }
+    this.transcripts.append(
+      {
+        sessionId,
+        turnIndex: this.transcripts.nextTurnIndex(sessionId),
+        timestamp: Date.now(),
+        kind: "user_message",
+        text: prompt,
+      },
+      {
+        scopeId: meta?.scopeId ?? `session:${sessionId}`,
+        redactBusPayload: opts?.redactBusPayload !== false,
+      },
+    );
     if (adapter.runtime.steerTurn) {
       await adapter.runtime.steerTurn(sessionId, prompt);
       return true;
@@ -406,15 +503,192 @@ export class PlexusDaemon {
     return outcome.status === "completed";
   }
 
-  /** Synchronizes user-configured native harnesses into the adapter map after disposing prior instances. */
+  private beginAdapterOp(adapter: HarnessAdapter): void {
+    this.inFlightAdapterOps.set(adapter, (this.inFlightAdapterOps.get(adapter) ?? 0) + 1);
+  }
+
+  private endAdapterOp(adapter: HarnessAdapter): void {
+    const next = (this.inFlightAdapterOps.get(adapter) ?? 1) - 1;
+    if (next <= 0) {
+      this.inFlightAdapterOps.delete(adapter);
+    } else {
+      this.inFlightAdapterOps.set(adapter, next);
+    }
+    this.maybeDisposeRetiredAdapter(adapter);
+  }
+
+  private maybeDisposeRetiredAdapter(adapter: HarnessAdapter): void {
+    if (!this.retiredAdapters.has(adapter)) return;
+    if ((this.inFlightAdapterOps.get(adapter) ?? 0) > 0) return;
+    for (const candidate of this.sessionAdapterPins.values()) {
+      if (candidate === adapter) return;
+    }
+    this.retiredAdapters.delete(adapter);
+    if (adapter.dispose) {
+      void Promise.resolve(adapter.dispose()).catch(() => {});
+    }
+  }
+
+  private wrapAdapterWithSessionPinning(adapter: HarnessAdapter): HarnessAdapter {
+    const self = this;
+    const origRuntime = adapter.runtime;
+    const wrapped: HarnessAdapter = {
+      capabilities: () => adapter.capabilities(),
+      ...(adapter.staticDescriptor ? { staticDescriptor: () => adapter.staticDescriptor!() } : {}),
+      ...(adapter.uiSurface ? { uiSurface: adapter.uiSurface } : {}),
+      ...(adapter.dispose ? { dispose: () => adapter.dispose!() } : {}),
+      ...(adapter[Symbol.asyncDispose]
+        ? { [Symbol.asyncDispose]: () => adapter[Symbol.asyncDispose]!() }
+        : {}),
+      runtime: new Proxy(origRuntime, {
+        get(target, prop, receiver) {
+          if (prop === "spawnSession") {
+            return async (input: Parameters<typeof target.spawnSession>[0]) => {
+              self.beginAdapterOp(wrapped);
+              try {
+                const rec = await target.spawnSession(input);
+                self.pinSessionAdapter(rec.sessionId, wrapped);
+                return rec;
+              } finally {
+                self.endAdapterOp(wrapped);
+              }
+            };
+          }
+          if (prop === "resumeSession" && target.resumeSession) {
+            return async (input: Parameters<NonNullable<typeof target.resumeSession>>[0]) => {
+              self.beginAdapterOp(wrapped);
+              try {
+                const rec = await target.resumeSession!(input);
+                self.pinSessionAdapter(rec.sessionId, wrapped);
+                return rec;
+              } finally {
+                self.endAdapterOp(wrapped);
+              }
+            };
+          }
+          if (prop === "forkSession" && target.forkSession) {
+            return async (input: Parameters<NonNullable<typeof target.forkSession>>[0]) => {
+              self.beginAdapterOp(wrapped);
+              try {
+                const rec = await target.forkSession!(input);
+                self.pinSessionAdapter(rec.sessionId, wrapped);
+                return rec;
+              } finally {
+                self.endAdapterOp(wrapped);
+              }
+            };
+          }
+          if (prop === "terminateSession" && target.terminateSession) {
+            return async (sessionId: string) => {
+              try {
+                await target.terminateSession!(sessionId);
+              } finally {
+                self.unpinSessionAdapter(sessionId, wrapped);
+              }
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    };
+    this.adapterGenerations.set(wrapped, ++this.adapterGenerationSeq);
+    return wrapped;
+  }
+
+  /**
+   * Pins an active session to the exact adapter generation that spawned it (two-generation parallel safety).
+   * Refuses to let a late-completing spawn from an older/retired generation overwrite a newer pin (P0-10).
+   */
+  pinSessionAdapter(sessionId: string, adapter: HarnessAdapter): void {
+    const existing = this.sessionAdapterPins.get(sessionId);
+    if (existing && existing !== adapter) {
+      const existingGen = this.adapterGenerations.get(existing) ?? 0;
+      const nextGen = this.adapterGenerations.get(adapter) ?? 0;
+      if (
+        (this.retiredAdapters.has(adapter) && !this.retiredAdapters.has(existing)) ||
+        (existingGen > 0 && nextGen > 0 && nextGen < existingGen)
+      ) {
+        return;
+      }
+    }
+    this.sessionAdapterPins.set(sessionId, adapter);
+  }
+
+  /**
+   * Releases a session's adapter pin (strictly matching `expectedAdapter` when supplied so another
+   * generation can never evict an active pin) and disposes any retired adapter once unreferenced.
+   */
+  unpinSessionAdapter(sessionId: string, expectedAdapter?: HarnessAdapter): void {
+    const pinned = this.sessionAdapterPins.get(sessionId);
+    if (!pinned) return;
+    if (expectedAdapter && pinned !== expectedAdapter) return;
+    this.sessionAdapterPins.delete(sessionId);
+    this.maybeDisposeRetiredAdapter(pinned);
+  }
+
+  /** Returns the pinned adapter for an existing session or the latest registered adapter for `harnessId`. */
+  getAdapterForSession(sessionId: string, harnessId: HarnessId): HarnessAdapter | undefined {
+    return this.sessionAdapterPins.get(sessionId) ?? this.adapters.get(harnessId);
+  }
+
+  /**
+   * Acquires the session's adapter and holds an `inFlightAdapterOps` reference across the entire
+   * async operation (`isAvailable` / `getSessionStatus` / `spawnSession` / `resumeSession`), so a
+   * concurrent hot reload retires the generation safely instead of disposing it mid-use (P0-10).
+   */
+  async withSessionAdapter<T>(
+    sessionId: string,
+    harnessId: HarnessId,
+    fn: (adapter: HarnessAdapter | undefined) => Promise<T>,
+  ): Promise<T> {
+    const adapter = this.getAdapterForSession(sessionId, harnessId);
+    if (!adapter) {
+      return fn(undefined);
+    }
+    this.beginAdapterOp(adapter);
+    try {
+      return await fn(adapter);
+    } finally {
+      this.endAdapterOp(adapter);
+    }
+  }
+
+  /** Hot-reloads `harnesses.json` when changed on disk (preserving Last-Known-Good on parse error) and returns adapter. */
+  async getAdapterWithHotReload(harnessId: HarnessId): Promise<HarnessAdapter | undefined> {
+    await this.maybeHotReloadHarnesses();
+    return this.adapters.get(harnessId);
+  }
+
+  /** Checks `harnesses.json` mtime and resyncs adapters cleanly while keeping active sessions pinned to prior generation. */
+  async maybeHotReloadHarnesses(): Promise<boolean> {
+    const res = this.harnesses.reloadIfChanged();
+    if (res.error) {
+      this.logger.warn("harnesses.hot_reload.error", { error: res.error });
+      return false;
+    }
+    if (res.changed) {
+      await this.syncConfiguredHarnesses();
+      return true;
+    }
+    return false;
+  }
+
+  /** Synchronizes user-configured native harnesses into the adapter map without killing pinned in-flight sessions. */
   async syncConfiguredHarnesses(): Promise<void> {
     this.modelCatalog.invalidate();
     const disposals: Array<Promise<void>> = [];
+    const pinnedSet = new Set(this.sessionAdapterPins.values());
     for (const id of this.syncedHarnessIds) {
       const existing = this.adapters.get(id);
       this.adapters.delete(id);
-      if (existing?.dispose) {
-        disposals.push(Promise.resolve(existing.dispose()).catch(() => {}));
+      if (existing) {
+        const hasInFlight = (this.inFlightAdapterOps.get(existing) ?? 0) > 0;
+        if (pinnedSet.has(existing) || hasInFlight) {
+          this.retiredAdapters.add(existing);
+        } else if (existing.dispose) {
+          disposals.push(Promise.resolve(existing.dispose()).catch(() => {}));
+        }
       }
     }
     this.syncedHarnessIds.clear();
@@ -428,6 +702,7 @@ export class PlexusDaemon {
     }
     for (const profile of this.harnesses.list()) {
       if (!profile.enabled) continue;
+      let wrappedAdapter: HarnessAdapter | undefined;
       const adapter = this.transports.create(profile, {
         providers: this.providers,
         gateway: this.gateway,
@@ -443,13 +718,16 @@ export class PlexusDaemon {
           if (!mcpEntry || this.boundPort <= 0) {
             return { servers: [] };
           }
-          const rec = this.sessions.get(sessionId);
-          const resolvedParent = parentSessionId ?? rec?.parentSessionId;
-          const scope = resolvedParent ? `session:${resolvedParent}` : `session:${sessionId}`;
+          const meta = this.sessions.getWithMetadata(sessionId);
+          const ownership = this.resolveWorkflowInteractionOwnership(
+            sessionId,
+            meta,
+            parentSessionId,
+          );
           const scopedToken = this.issueSessionToken({
             sessionId,
-            scope,
-            ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+            scope: ownership.scope,
+            ...(ownership.parentSessionId ? { parentSessionId: ownership.parentSessionId } : {}),
           });
           return {
             servers: [
@@ -457,7 +735,10 @@ export class PlexusDaemon {
                 daemonUrl: this.url,
                 sessionToken: scopedToken,
                 sessionId,
-                scope,
+                scope: ownership.scope,
+                ...(ownership.parentSessionId
+                  ? { parentSessionId: ownership.parentSessionId }
+                  : {}),
                 mcpEntry,
               }),
             ],
@@ -469,14 +750,121 @@ export class PlexusDaemon {
         onPermissionRequest: (req, signal) => this.routeRuntimePermissionRequest(req, signal),
         onUserInputRequest: (req, signal) => this.routeRuntimeUserInputRequest(req, signal),
         onSessionClosed: (sessionId) => {
+          const currentPin = this.sessionAdapterPins.get(sessionId);
+          if (currentPin && wrappedAdapter && currentPin !== wrappedAdapter) {
+            return;
+          }
+          this.unpinSessionAdapter(sessionId, wrappedAdapter);
           if (this.db.isOpen) {
             this.interactions.cancelBySession(sessionId);
           }
         },
       });
-      this.adapters.set(profile.id, adapter);
+      wrappedAdapter = this.wrapAdapterWithSessionPinning(adapter);
+      this.adapters.set(profile.id, wrappedAdapter);
       this.syncedHarnessIds.add(profile.id);
     }
+  }
+
+  private resolveWorkflowInteractionOwnership(
+    sessionId: string,
+    meta: ReturnType<SessionRegistryStore["getWithMetadata"]>,
+    reqParentSessionId?: string,
+    reqScope?: string,
+  ): {
+    scope: string;
+    runId?: string;
+    ownerHost?: OwnerHostKind;
+    parentSessionId?: string;
+  } {
+    const rec = meta?.session ?? this.sessions.get(sessionId);
+    // An explicitly registered non-workflow standalone session (`mode !== "workflow"` and no `run:*`
+    // scope) MUST NEVER be heuristically linked to a workflow run just because its ID happens to
+    // match a runId (Item 4).
+    const isExplicitNonWorkflowSession =
+      meta !== undefined &&
+      meta.mode !== "workflow" &&
+      !meta.scopeId?.startsWith("run:") &&
+      !reqScope?.startsWith("run:");
+    if (isExplicitNonWorkflowSession) {
+      const resolvedParent = reqParentSessionId ?? rec?.parentSessionId;
+      const scope =
+        reqScope?.trim() ||
+        meta.scopeId?.trim() ||
+        (resolvedParent ? `session:${resolvedParent}` : `session:${sessionId}`);
+      return {
+        scope,
+        ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+      };
+    }
+
+    const metaScopeRunId = meta?.scopeId?.startsWith("run:")
+      ? meta.scopeId.slice("run:".length).trim()
+      : undefined;
+    const reqScopeRunId = reqScope?.startsWith("run:")
+      ? reqScope.slice("run:".length).trim()
+      : undefined;
+    const reqScopeSessionCandidate = reqScope?.startsWith("session:")
+      ? reqScope.slice("session:".length).trim()
+      : undefined;
+    const lookupRun = (candidate?: string) =>
+      candidate && this.db.isOpen ? this.journal.getRun(candidate) : undefined;
+
+    const runFromParentArg = lookupRun(reqParentSessionId?.trim());
+    const runFromRecParent = lookupRun(rec?.parentSessionId?.trim());
+    const runFromScopeSession = lookupRun(reqScopeSessionCandidate);
+
+    const runId =
+      metaScopeRunId ||
+      reqScopeRunId ||
+      runFromParentArg?.runId ||
+      runFromRecParent?.runId ||
+      runFromScopeSession?.runId ||
+      (reqParentSessionId?.startsWith("dwfrun_") ? reqParentSessionId : undefined);
+    const isWorkflowSession =
+      meta?.mode === "workflow" ||
+      Boolean(metaScopeRunId) ||
+      Boolean(reqScopeRunId) ||
+      Boolean(runFromParentArg) ||
+      Boolean(runFromRecParent) ||
+      Boolean(runFromScopeSession);
+
+    if (isWorkflowSession && runId) {
+      const run =
+        runFromParentArg?.runId === runId
+          ? runFromParentArg
+          : runFromRecParent?.runId === runId
+            ? runFromRecParent
+            : runFromScopeSession?.runId === runId
+              ? runFromScopeSession
+              : lookupRun(runId);
+      const resolvedOwnerHost = resolveEffectiveOwnerHost({
+        explicitHost: run?.ownerHost,
+        parentSessionId: run?.parentSessionId,
+        isPlexusSession: (sid) => this.db.isOpen && Boolean(this.sessions.get(sid)),
+        lookupBridgeHost: (sid) => this.bridges.lookupHostForSession(sid),
+        fallbackLegacy: true,
+      });
+      const resolvedParent =
+        run?.parentSessionId?.trim() ||
+        (reqParentSessionId && reqParentSessionId !== runId ? reqParentSessionId : undefined);
+      return {
+        scope: `run:${runId}`,
+        runId,
+        ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
+        ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+      };
+    }
+
+    const resolvedParent = reqParentSessionId ?? rec?.parentSessionId;
+    const scope =
+      reqScope?.trim() ||
+      meta?.scopeId?.trim() ||
+      (resolvedParent ? `session:${resolvedParent}` : `session:${sessionId}`);
+    return {
+      scope,
+      ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+    };
   }
 
   /**
@@ -492,13 +880,18 @@ export class PlexusDaemon {
       return this.bridge.routePermissionRequest(meta.metadata.bridgeTaskId, req, signal);
     }
     const rec = meta?.session ?? this.sessions.get(req.sessionId);
-    const resolvedParent = req.parentSessionId ?? rec?.parentSessionId;
-    const scope = resolvedParent ? `session:${resolvedParent}` : `session:${req.sessionId}`;
+    const ownership = this.resolveWorkflowInteractionOwnership(
+      req.sessionId,
+      meta,
+      req.parentSessionId,
+    );
     const raised = this.interactions.raise({
-      scope,
+      scope: ownership.scope,
       sourceKind: "acp_permission",
       sessionId: req.sessionId,
-      ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+      ...(ownership.runId ? { runId: ownership.runId } : {}),
+      ...(ownership.ownerHost ? { ownerHost: ownership.ownerHost } : {}),
+      ...(ownership.parentSessionId ? { parentSessionId: ownership.parentSessionId } : {}),
       ...(rec?.role ? { actorName: rec.role } : {}),
       title: req.title,
       prompt: `Permission requested for tool action: ${req.title}`,
@@ -535,10 +928,11 @@ export class PlexusDaemon {
       return this.bridge.routeUserInputRequest(meta.metadata.bridgeTaskId, req, signal);
     }
     const rec = meta?.session ?? this.sessions.get(req.sessionId);
-    const resolvedParent = req.parentSessionId ?? rec?.parentSessionId;
-    const scope =
-      meta?.scopeId?.trim() ||
-      (resolvedParent ? `session:${resolvedParent}` : `session:${req.sessionId}`);
+    const ownership = this.resolveWorkflowInteractionOwnership(
+      req.sessionId,
+      meta,
+      req.parentSessionId,
+    );
     const singleQuestion = req.questions.length === 1 ? req.questions[0] : undefined;
     const synthesizedOptions: InteractionOption[] | undefined =
       singleQuestion?.options && singleQuestion.options.length > 0 && !singleQuestion.multiSelect
@@ -549,10 +943,12 @@ export class PlexusDaemon {
           }))
         : undefined;
     const raised = this.interactions.raise({
-      scope,
+      scope: ownership.scope,
       sourceKind: "user_input",
       sessionId: req.sessionId,
-      ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
+      ...(ownership.runId ? { runId: ownership.runId } : {}),
+      ...(ownership.ownerHost ? { ownerHost: ownership.ownerHost } : {}),
+      ...(ownership.parentSessionId ? { parentSessionId: ownership.parentSessionId } : {}),
       ...(rec?.role ? { actorName: rec.role } : {}),
       title: req.title,
       prompt: formatUserInputQuestionsPrompt(req.questions, req.prompt),
@@ -569,7 +965,14 @@ export class PlexusDaemon {
 
   /** Registers an external/native HarnessAdapter without modifying the adapter driver contract. */
   registerAdapter(adapter: HarnessAdapter, harnessId: HarnessId): void {
-    this.adapters.set(harnessId, adapter);
+    this.adapters.set(harnessId, this.wrapAdapterWithSessionPinning(adapter));
+  }
+
+  /** Unregisters a runtime HarnessAdapter cleanly by harnessId. */
+  unregisterAdapter(harnessId: HarnessId): boolean {
+    this.builtinAdapters.delete(harnessId);
+    this.syncedHarnessIds.delete(harnessId);
+    return this.adapters.delete(harnessId);
   }
 
   /**
@@ -577,9 +980,10 @@ export class PlexusDaemon {
    * in `harnesses.json` overrides `harnessId`, and is restored automatically after harness resyncs.
    */
   registerBuiltinAdapter(adapter: HarnessAdapter, harnessId: HarnessId): void {
-    this.builtinAdapters.set(harnessId, adapter);
+    const wrapped = this.wrapAdapterWithSessionPinning(adapter);
+    this.builtinAdapters.set(harnessId, wrapped);
     if (!this.syncedHarnessIds.has(harnessId)) {
-      this.adapters.set(harnessId, adapter);
+      this.adapters.set(harnessId, wrapped);
     }
   }
 
@@ -615,9 +1019,10 @@ export class PlexusDaemon {
     return next;
   }
 
-  /** True when an Antigravity Sidecar (or non-Web-UI SSE bridge) is actively connected. */
+  /** True when an Antigravity Sidecar or Host Bridge is actively connected. */
   isAntigravitySidecarConnected(): boolean {
     return (
+      this.bridges.hasOnlineBridge("antigravity") ||
       this.antigravitySidecarSseCount > 0 ||
       this.nonUiSseCount > 0 ||
       Boolean(this.antigravityRuntimeContext?.sidecarUrl)
@@ -667,30 +1072,103 @@ export class PlexusDaemon {
     return entries[0]?.conversationId;
   }
 
-  getLatestHostWorkspaceCwd(hostHint?: string): string | undefined {
-    const entries = this.listHostContexts().filter((e) => Boolean(e.cwd?.trim()));
-    if (entries.length === 0) return undefined;
-    const normalizedHint = hostHint?.trim().toLowerCase();
-    if (normalizedHint) {
-      const alias = normalizedHint === "agy" ? "antigravity" : normalizedHint === "kimi" ? "kimi-code" : normalizedHint;
-      const matched = entries.find((e) => {
-        const h = e.harnessId.trim().toLowerCase();
-        return h === normalizedHint || h === alias;
+  /**
+   * Resolves the exact workspace directory (`cwd`) for a calling lead agent:
+   * 1. Exact `(hostKind, sessionId)` match in `HostBridgeRegistry` or `hostContexts` (never collides across concurrent sessions on the same host).
+   * 2. When `host` is explicitly known, looks ONLY within that host (NEVER falls back from `kettu` to `antigravity`!).
+   * 3. When neither `host` nor `sessionId` is known, falls back to the latest active context.
+   */
+  resolveHostWorkspaceCwd(opts: { host?: string; sessionId?: string } = {}): string | undefined {
+    const normalizedHost = normalizeOwnerHostKind(opts.host);
+    const sid = opts.sessionId?.trim();
+
+    if (sid) {
+      const exactBridgeDesc = this.bridges.findSessionDescriptor(sid, normalizedHost);
+      if (exactBridgeDesc?.cwd?.trim()) {
+        return exactBridgeDesc.cwd.trim();
+      }
+      const exactCtx = this.listHostContexts().find((e) => {
+        if (e.conversationId !== sid || !e.cwd?.trim()) return false;
+        if (!normalizedHost) return true;
+        return normalizeOwnerHostKind(e.harnessId) === normalizedHost;
       });
-      if (matched?.cwd?.trim()) return matched.cwd.trim();
+      if (exactCtx?.cwd?.trim()) {
+        return exactCtx.cwd.trim();
+      }
+      // Only consult local Plexus sessions when host is unset or explicitly `"plexus"`.
+      if (!normalizedHost || normalizedHost === "plexus") {
+        const localSess = this.sessions.get(sid);
+        if (localSess?.cwd?.trim()) {
+          return localSess.cwd.trim();
+        }
+      }
+      // Strict INV-1 isolation: once a concrete `sessionId` is specified, NEVER substitute
+      // another session's workspace from the same or different host!
+      return undefined;
     }
+
+    if (normalizedHost) {
+      const candidates: string[] = [];
+      for (const s of this.bridges.listHostSessionsByKind(normalizedHost)) {
+        if (s.cwd?.trim()) candidates.push(s.cwd.trim());
+      }
+      for (const e of this.listHostContexts()) {
+        if (e.cwd?.trim() && normalizeOwnerHostKind(e.harnessId) === normalizedHost) {
+          candidates.push(e.cwd.trim());
+        }
+      }
+      if (candidates.length > 0) {
+        const distinct = new Set(candidates.map((c) => normalizeWorkspacePathKey(c)));
+        // Strict INV-1 isolation: if the same host has multiple distinct workspaces and no sessionId
+        // was supplied, refuse to guess by timestamp — return undefined so the caller specifies explicitly.
+        if (distinct.size === 1) {
+          return candidates[0];
+        }
+        return undefined;
+      }
+      // Strictly do NOT fall back to another host (e.g. Kettu must never silently inherit Antigravity's cwd).
+      return undefined;
+    }
+
+    const entries = this.listHostContexts().filter((e) => Boolean(e.cwd?.trim()));
     return entries[0]?.cwd?.trim();
   }
 
-  getInheritedHostPermissionPolicy(hostHint?: string): PermissionPolicy | undefined {
+  getLatestHostWorkspaceCwd(hostHint?: string): string | undefined {
+    return this.resolveHostWorkspaceCwd(hostHint ? { host: hostHint } : {});
+  }
+
+  getInheritedHostPermissionPolicy(
+    hostOrOpts?: string | { host?: string; sessionId?: string },
+  ): PermissionPolicy | undefined {
     if (!this.inheritHostPermissions) return undefined;
-    const effectiveHost = hostHint?.trim() || this.listHostContexts()[0]?.harnessId;
-    return detectHostPermissionPolicy({ ...(effectiveHost ? { host: effectiveHost } : {}) });
+    const opts =
+      typeof hostOrOpts === "string"
+        ? { host: hostOrOpts }
+        : (hostOrOpts ?? {});
+    const normalizedHost = normalizeOwnerHostKind(opts.host);
+    const sid = opts.sessionId?.trim();
+    const exactDesc = sid ? this.bridges.findSessionDescriptor(sid, normalizedHost) : undefined;
+    const effectiveHost =
+      normalizedHost ??
+      exactDesc?.hostKind ??
+      normalizeOwnerHostKind(this.listHostContexts()[0]?.harnessId);
+    return detectHostPermissionPolicy({
+      ...(effectiveHost ? { host: effectiveHost } : {}),
+      ...(exactDesc?.permissionPolicy
+        ? { sessionPermissionPolicy: exactDesc.permissionPolicy }
+        : {}),
+    });
   }
 
   /** Allows mode services (workflow/kanban/teamwork/workspace) to attach HTTP endpoints. */
   addRoute(handler: DaemonRouteHandler): void {
     this.routes.push(handler);
+  }
+
+  /** Registers boot recovery hooks that MUST run before `server.listen()` and `outboxWorker.start()`. */
+  registerBeforeListen(hook: () => Promise<void> | void): void {
+    this.beforeListenHooks.push(hook);
   }
 
   registerActiveWorkCounter(counter: () => number): void {
@@ -827,13 +1305,68 @@ export class PlexusDaemon {
     return recovered.length;
   }
 
+  /** Runs bounded retention pruning and incremental page reclamation safely in the background. */
+  runRetentionMaintenance(): {
+    busDeleted: number;
+    transcriptsDeleted: number;
+    outboxDeleted: number;
+    legacyVacuumUpgraded: boolean;
+  } {
+    if (!this.db.isOpen) {
+      return { busDeleted: 0, transcriptsDeleted: 0, outboxDeleted: 0, legacyVacuumUpgraded: false };
+    }
+    const busDeleted = this.bus.pruneExpired();
+    const transcriptsDeleted = this.transcripts.pruneExpired();
+    const outboxDeleted = this.outbox.pruneExpired();
+    this.db.checkpointAndReclaim();
+    let legacyVacuumUpgraded = false;
+    if (this.getActiveWorkCount() === 0) {
+      const legacy = this.db.reclaimLegacyAutoVacuumIfEligible();
+      legacyVacuumUpgraded = legacy.upgraded;
+    }
+    return { busDeleted, transcriptsDeleted, outboxDeleted, legacyVacuumUpgraded };
+  }
+
+  private scheduleRetentionMaintenance(): void {
+    if (this.paths.dbPath === ":memory:") return;
+    const runSafe = () => {
+      try {
+        const res = this.runRetentionMaintenance();
+        if (
+          res.busDeleted > 0 ||
+          res.transcriptsDeleted > 0 ||
+          res.outboxDeleted > 0 ||
+          res.legacyVacuumUpgraded
+        ) {
+          this.logger.info("daemon.retention.pruned", res);
+        }
+      } catch (err) {
+        this.logger.warn("daemon.retention.error", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+    this.retentionTimer = setTimeout(runSafe, 30_000);
+    this.retentionTimer.unref?.();
+    this.retentionInterval = setInterval(runSafe, 60 * 60 * 1_000);
+    this.retentionInterval.unref?.();
+  }
+
   async start(): Promise<{ url: string; wsUrl: string; port: number; token: string }> {
     if (this.started) {
       return { url: this.url, wsUrl: this.wsUrl, port: this.boundPort, token: this.tokenValue };
     }
 
+    // Boot recovery strictly BEFORE exposing HTTP/WS port or starting outbox workers (P1-5).
+    // Establish first-boot wakeup cursor baseline BEFORE boot recovery emits fresh notifications (P0-5).
+    this.wakeupDispatcher.initCursorBaseline();
     this.turnRollback.cleanupOrphanedBackups();
+    const legacyBackfilled = backfillLegacyInteractionOwnership(this.db);
+    const staleOutboxRecovered = this.outbox.recoverStaleRunningOnBoot();
     const orphanSessionsRecovered = this.recoverOrphanSessionsOnBoot();
+    for (const hook of this.beforeListenHooks) {
+      await Promise.resolve(hook());
+    }
     this.tokenValue = ensureDaemonToken(this.paths.tokenPath);
 
     const server = createServer((req, res) => {
@@ -860,13 +1393,25 @@ export class PlexusDaemon {
       });
     });
 
-    await new Promise<void>((resolveListen, rejectListen) => {
-      server.once("error", rejectListen);
-      server.listen(this.requestedPort, this.host, () => {
-        server.off("error", rejectListen);
-        resolveListen();
+    const listenOnPort = (portToTry: number) =>
+      new Promise<void>((resolveListen, rejectListen) => {
+        server.once("error", rejectListen);
+        server.listen(portToTry, this.host, () => {
+          server.off("error", rejectListen);
+          resolveListen();
+        });
       });
-    });
+
+    try {
+      await listenOnPort(this.requestedPort);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (this.fallbackToEphemeralPort && this.requestedPort > 0 && code === "EADDRINUSE") {
+        await listenOnPort(0);
+      } else {
+        throw err;
+      }
+    }
 
     const address = server.address() as AddressInfo | null;
     if (!address) {
@@ -879,7 +1424,19 @@ export class PlexusDaemon {
 
     if (this.enableLock) {
       try {
-        this.releaseLock = acquireDaemonLock(this.paths.lockPath, {
+        if (!this.lockHandle) {
+          this.lockHandle = acquireExclusiveDaemonLock(
+            this.paths.lockDbPath,
+            this.paths.lockPath,
+            {
+              host: this.host,
+              port: this.boundPort,
+              version: this.version,
+              buildHash: this.buildHash,
+            },
+          );
+        }
+        this.lockHandle.updateMetadata({
           host: this.host,
           port: this.boundPort,
           version: this.version,
@@ -893,12 +1450,16 @@ export class PlexusDaemon {
     }
 
     this.started = true;
+    this.wakeupDispatcher.start();
     this.interactionReactor.start();
+    this.scheduleRetentionMaintenance();
     this.logger.info("daemon.started", {
       host: this.host,
       port: this.boundPort,
       version: this.version,
       buildHash: this.buildHash,
+      legacyBackfilled,
+      staleOutboxRecovered,
       orphanSessionsRecovered,
     });
     return { url: this.url, wsUrl: this.wsUrl, port: this.boundPort, token: this.tokenValue };
@@ -909,8 +1470,21 @@ export class PlexusDaemon {
   }
 
   async stop(): Promise<void> {
-    if (!this.started) return;
+    if (!this.started) {
+      if (this.db.isOpen) this.db.close();
+      this.lockHandle?.release();
+      this.lockHandle = undefined;
+      return;
+    }
     this.started = false;
+    if (this.retentionTimer) {
+      clearTimeout(this.retentionTimer);
+      this.retentionTimer = undefined;
+    }
+    if (this.retentionInterval) {
+      clearInterval(this.retentionInterval);
+      this.retentionInterval = undefined;
+    }
     this.logger.info("daemon.stop.begin", {
       activeWorkCount: this.getActiveWorkCount(),
       sseClients: this.sseCleanups.size,
@@ -927,6 +1501,7 @@ export class PlexusDaemon {
       await new Promise<void>((resolveFlush) => setTimeout(resolveFlush, 250));
     }
 
+    this.wakeupDispatcher.stop();
     await this.interactionReactor.dispose().catch(() => {});
     this.sessionTokens.clear();
 
@@ -951,7 +1526,13 @@ export class PlexusDaemon {
       if (!this.httpServer) resolveHttp();
     });
 
-    for (const adapter of this.adapters.values()) {
+    const allAdapters = new Set<HarnessAdapter>([
+      ...this.adapters.values(),
+      ...this.retiredAdapters.values(),
+    ]);
+    this.sessionAdapterPins.clear();
+    this.retiredAdapters.clear();
+    for (const adapter of allAdapters) {
       if (adapter.dispose) {
         await Promise.resolve(adapter.dispose()).catch(() => {});
       }
@@ -959,10 +1540,11 @@ export class PlexusDaemon {
     await this.lanes.dispose().catch(() => {});
     await this.pools.dispose().catch(() => {});
 
-    this.releaseLock?.();
-    this.releaseLock = undefined;
     this.turnRollback.cleanupOrphanedBackups();
     this.db.close();
+    // Release OS exclusive lock STRICTLY AFTER closing business plexus.db.
+    this.lockHandle?.release();
+    this.lockHandle = undefined;
     this.logger.info("daemon.stop.complete");
   }
 
@@ -1075,9 +1657,92 @@ export class PlexusDaemon {
     }
     res.setHeader(
       "Access-Control-Allow-Headers",
-      "Authorization, Content-Type, Last-Event-ID, X-Plexus-Caller",
+      "Authorization, Content-Type, Last-Event-ID, X-Plexus-Caller, X-Plexus-Caller-Host, X-Plexus-Source",
     );
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  }
+
+  /**
+   * Resolves authoritative caller identity from request headers and scoped bearer tokens
+   * so child subagents can never bypass monotonic tier limits by spoofing JSON body `caller`.
+   */
+  resolveAuthenticatedCaller(
+    req: IncomingMessage,
+    url: URL,
+  ): {
+    callerHost?: string;
+    authenticatedTaskId?: string;
+    authenticatedSessionId?: string;
+    callerConflict?: string;
+    isScopedToken: boolean;
+  } {
+    const rawHost = req.headers["x-plexus-caller-host"];
+    const callerHost =
+      typeof rawHost === "string" && rawHost.trim() ? rawHost.trim() : undefined;
+    const rawCaller = req.headers["x-plexus-caller"];
+    const callerHeader =
+      typeof rawCaller === "string" && rawCaller.trim() ? rawCaller.trim() : undefined;
+
+    let headerTaskId: string | undefined;
+    if (callerHeader?.startsWith("task:")) {
+      const rest = callerHeader.slice("task:".length);
+      const slashIdx = rest.indexOf("/");
+      const parsedTaskId = (slashIdx === -1 ? rest : rest.slice(0, slashIdx)).trim();
+      if (parsedTaskId) headerTaskId = parsedTaskId;
+    }
+
+    const candidateToken = parseBearerFromRequest(req, url);
+    const scopedTok = candidateToken ? this.resolveSessionToken(candidateToken) : undefined;
+    const isScopedToken = Boolean(
+      candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)),
+    );
+
+    let authenticatedTaskId: string | undefined;
+    let authenticatedSessionId: string | undefined;
+    let callerConflict: string | undefined;
+
+    if (scopedTok) {
+      // INV-2: Scoped session token identity ALWAYS takes precedence over untrusted headers.
+      authenticatedSessionId = scopedTok.sessionId;
+      let tokenTaskId: string | undefined;
+      if (this.db.isOpen) {
+        const meta = this.sessions.getWithMetadata(scopedTok.sessionId);
+        if (typeof meta?.metadata.bridgeTaskId === "string" && meta.metadata.bridgeTaskId.trim()) {
+          tokenTaskId = meta.metadata.bridgeTaskId.trim();
+        }
+      }
+      if (tokenTaskId) {
+        authenticatedTaskId = tokenTaskId;
+        if (headerTaskId && headerTaskId !== tokenTaskId) {
+          callerConflict = `Scoped session token belongs to task "${tokenTaskId}" and cannot be overridden by X-Plexus-Caller "task:${headerTaskId}"`;
+        } else if (callerHeader && !callerHeader.startsWith("task:")) {
+          callerConflict = `Scoped session token for task "${tokenTaskId}" cannot spoof root X-Plexus-Caller "${callerHeader}"`;
+        }
+      } else if (callerHeader) {
+        callerConflict = `Scoped child session "${scopedTok.sessionId}" cannot override caller identity via X-Plexus-Caller "${callerHeader}"`;
+      }
+    } else if (isScopedToken) {
+      callerConflict = "Unrecognized scoped bearer token";
+    } else if (headerTaskId) {
+      authenticatedTaskId = headerTaskId;
+    }
+
+    return {
+      ...(callerHost ? { callerHost } : {}),
+      ...(authenticatedTaskId ? { authenticatedTaskId } : {}),
+      ...(authenticatedSessionId ? { authenticatedSessionId } : {}),
+      ...(callerConflict ? { callerConflict } : {}),
+      isScopedToken,
+    };
+  }
+
+  private isChildOrScopedCaller(req: IncomingMessage, url: URL): boolean {
+    const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+    const candidateToken = parseBearerFromRequest(req, url);
+    return (
+      callerHeader.startsWith("task:") ||
+      Boolean(candidateToken && (!this.tokenValue || !tokensMatch(this.tokenValue, candidateToken)))
+    );
   }
 
   private isAuthenticated(req: IncomingMessage, url: URL): boolean {
@@ -1187,14 +1852,17 @@ export class PlexusDaemon {
           ifIdle,
           activeRuns,
         });
+        const shouldScheduleStop = !this.shutdownScheduled;
+        // Flip shutdown gate synchronously BEFORE returning HTTP 200 so no new work can be admitted
+        // between accepting idle shutdown and executing `stop()` (P1-22).
+        this.shutdownScheduled = true;
         sendJson(res, 200, {
           ok: true,
           stopping: true,
           pid: process.pid,
           activeRuns,
         });
-        if (!this.shutdownScheduled) {
-          this.shutdownScheduled = true;
+        if (shouldScheduleStop) {
           let executed = false;
           const runStop = () => {
             if (executed) return;
@@ -1205,6 +1873,30 @@ export class PlexusDaemon {
           res.once("finish", () => setTimeout(runStop, 10));
           setTimeout(runStop, 120);
         }
+        return;
+      }
+
+      // Reject new work-creating mutations once idle shutdown has been accepted (P1-22).
+      if (
+        this.shutdownScheduled &&
+        method === "POST" &&
+        (pathname === "/api/workflows/launch" ||
+          pathname === "/api/bridge/spawn" ||
+          pathname === "/api/bridge/run" ||
+          pathname === "/api/sessions" ||
+          pathname === "/api/sessions/create" ||
+          /^\/api\/workflows\/[^/]+\/(?:resume|amend)$/.test(pathname) ||
+          /^\/api\/workflows\/pending-approvals\/[^/]+\/approve$/.test(pathname) ||
+          /^\/api\/bridge\/tasks\/[^/]+\/(?:fork|wake|send)$/.test(pathname) ||
+          /^\/api\/sessions\/[^/]+\/(?:turn|turns|wake|branch|duplicate|switch-model)$/.test(
+            pathname,
+          ))
+      ) {
+        sendJson(res, 503, {
+          ok: false,
+          code: "daemon_shutting_down",
+          error: "Plexus daemon is shutting down and not accepting new work",
+        });
         return;
       }
 
@@ -1364,11 +2056,24 @@ export class PlexusDaemon {
     }
 
     if (pathname === "/api/interactions/decision" && method === "POST") {
+      // Prevent workflow child / bridged subagent sessions from impersonating the lead agent to raise Needs You decisions.
+      const callerHeader = String(req.headers["x-plexus-caller"] ?? "").trim();
+      const candidateToken = parseBearerFromRequest(req, url);
+      const scopedTok = candidateToken ? this.resolveSessionToken(candidateToken) : undefined;
+      if (callerHeader.startsWith("task:") || scopedTok !== undefined) {
+        sendJson(res, 403, {
+          ok: false,
+          error: "Child subagent sessions are not permitted to call request_decision directly",
+        });
+        return true;
+      }
+
       const body = (await readJsonBody(req)) as {
         runId?: string;
         holeSiteId?: string;
         scope?: string;
         sessionId?: string;
+        ownerHost?: string;
         parentSessionId?: string;
         actorName?: string;
         title?: string;
@@ -1401,6 +2106,14 @@ export class PlexusDaemon {
         body.parentSessionId?.trim() ||
         run?.parentSessionId ||
         this.getLatestHostConversationId(run?.cwd);
+      const callerHostHeader = String(req.headers["x-plexus-caller-host"] ?? "").trim();
+      const resolvedOwnerHost: OwnerHostKind | undefined = resolveEffectiveOwnerHost({
+        explicitHost: body.ownerHost?.trim() || run?.ownerHost || callerHostHeader || undefined,
+        parentSessionId: resolvedParent,
+        isPlexusSession: (sid) => Boolean(this.sessions.get(sid)),
+        lookupBridgeHost: (sid) => this.bridges.lookupHostForSession(sid),
+        fallbackLegacy: true,
+      });
       const interaction = this.interactions.publishDecisionBrief({
         ...(runId ? { runId } : {}),
         ...(holeSiteId ? { holeSiteId } : {}),
@@ -1410,6 +2123,7 @@ export class PlexusDaemon {
             ? { scope: `run:${runId}` }
             : {}),
         ...(body.sessionId?.trim() ? { sessionId: body.sessionId.trim() } : {}),
+        ...(resolvedOwnerHost ? { ownerHost: resolvedOwnerHost } : {}),
         ...(resolvedParent ? { parentSessionId: resolvedParent } : {}),
         ...(body.actorName?.trim() ? { actorName: body.actorName.trim() } : {}),
         title,
@@ -1480,13 +2194,38 @@ export class PlexusDaemon {
 
     if (pathname === "/api/escalations" && method === "POST") {
       const body = (await readJsonBody(req)) as {
-        scope: string;
+        scope?: string;
         actorId: string;
         actorName?: string;
+        parentSessionId?: string;
+        ownerHost?: OwnerHostKind;
+        runId?: string;
+        summaryLabel?: string;
         question: string;
         context?: string;
       };
-      const raised = this.broker.raiseEscalation(body);
+      const sessionMeta = body.actorId ? this.sessions.getWithMetadata(body.actorId) : undefined;
+      const ownership = this.resolveWorkflowInteractionOwnership(
+        body.actorId,
+        sessionMeta,
+        body.parentSessionId,
+        body.scope,
+      );
+      const effectiveOwnerHost = ownership.ownerHost ?? normalizeOwnerHostKind(body.ownerHost);
+      const effectiveRunId = ownership.runId ?? body.runId;
+      const effectiveParent = ownership.parentSessionId ?? body.parentSessionId;
+      const raised = this.broker.raiseEscalation({
+        ...body,
+        scope: ownership.scope,
+        ...(effectiveRunId ? { runId: effectiveRunId } : {}),
+        ...(effectiveOwnerHost ? { ownerHost: effectiveOwnerHost } : {}),
+        ...(effectiveParent ? { parentSessionId: effectiveParent } : {}),
+        ...(body.actorName
+          ? { actorName: body.actorName }
+          : sessionMeta?.session.role
+            ? { actorName: sessionMeta.session.role }
+            : {}),
+      });
       sendJson(res, 201, { qid: raised.qid, askedAt: raised.askedAt });
       return true;
     }
@@ -1582,12 +2321,98 @@ export class PlexusDaemon {
       return true;
     }
 
+    if (pathname === "/api/host/bridges" && method === "GET") {
+      sendJson(res, 200, { bridges: this.bridges.listBridges() });
+      return true;
+    }
+
+    if (pathname === "/api/host/bridges/register" && method === "POST") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { error: "Bridged subagent callers cannot register host bridges" });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const registered = await this.bridges.register(body);
+      // Immediately clear offline retry backoff for this host BEFORE draining outbox (P0-3).
+      this.outbox.resetBackoffForHost(registered.bridge.hostKind);
+      void this.drainOutbox().catch(() => {});
+      sendJson(res, 200, { ok: true, ...registered });
+      return true;
+    }
+
+    const bridgeHeartbeatMatch = /^\/api\/host\/bridges\/([^/]+)\/heartbeat$/.exec(pathname);
+    if (bridgeHeartbeatMatch && method === "POST") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { error: "Bridged subagent callers cannot mutate host bridges" });
+        return true;
+      }
+      const bridgeId = decodeURIComponent(bridgeHeartbeatMatch[1]!);
+      const body = await readJsonBody(req);
+      const updated = this.bridges.heartbeat(bridgeId, body);
+      if (!updated) {
+        sendJson(res, 404, { error: `Host bridge "${bridgeId}" not registered` });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, bridge: updated });
+      return true;
+    }
+
+    const bridgeSessionsMatch = /^\/api\/host\/bridges\/([^/]+)\/sessions$/.exec(pathname);
+    if (bridgeSessionsMatch && method === "POST") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { error: "Bridged subagent callers cannot mutate host bridge sessions" });
+        return true;
+      }
+      const bridgeId = decodeURIComponent(bridgeSessionsMatch[1]!);
+      const body = await readJsonBody(req);
+      const updated = this.bridges.updateSessions(bridgeId, body);
+      if (!updated) {
+        sendJson(res, 404, { error: `Host bridge "${bridgeId}" not registered` });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, bridge: updated });
+      return true;
+    }
+
+    const bridgeDeleteMatch = /^\/api\/host\/bridges\/([^/]+)$/.exec(pathname);
+    if (bridgeDeleteMatch && method === "DELETE") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { error: "Bridged subagent callers cannot unregister host bridges" });
+        return true;
+      }
+      const bridgeId = decodeURIComponent(bridgeDeleteMatch[1]!);
+      const epochRaw = url.searchParams.get("epoch");
+      const epoch = epochRaw !== null && Number.isFinite(Number(epochRaw)) ? Number(epochRaw) : undefined;
+      const removed = this.bridges.unregister(bridgeId, epoch);
+      sendJson(res, 200, { ok: true, removed });
+      return true;
+    }
+
+    if (pathname === "/api/host/sessions" && method === "GET") {
+      const host = url.searchParams.get("host")?.trim() || undefined;
+      const cwd = url.searchParams.get("cwd")?.trim() || undefined;
+      const sessions = this.bridges.listAggregatedSessions({
+        ...(host ? { host } : {}),
+        ...(cwd ? { cwd } : {}),
+        plexusSessions: this.sessions.list(),
+      });
+      sendJson(res, 200, {
+        sessions,
+        bridges: this.bridges.listBridges(),
+      });
+      return true;
+    }
+
     if (pathname === "/api/host/context" && method === "GET") {
       sendJson(res, 200, { hosts: this.listHostContexts() });
       return true;
     }
 
     if (pathname === "/api/host/context" && method === "POST") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { error: "Bridged subagent callers cannot update host context" });
+        return true;
+      }
       const body = (await readJsonBody(req)) as Partial<HostContextEntry> & {
         sidecarUrl?: unknown;
         sidecarToken?: unknown;
@@ -1655,6 +2480,10 @@ export class PlexusDaemon {
 
     const providerMatch = /^\/api\/providers\/([^/]+)$/.exec(pathname);
     if (providerMatch && method === "PUT") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { ok: false, error: "Bridged subagent callers cannot modify providers" });
+        return true;
+      }
       const id = decodeURIComponent(providerMatch[1]!);
       const body = (await readJsonBody(req)) as Record<string, unknown>;
       const existing = this.providers.get(id);
@@ -1682,6 +2511,10 @@ export class PlexusDaemon {
       return true;
     }
     if (providerMatch && method === "DELETE") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { ok: false, error: "Bridged subagent callers cannot delete providers" });
+        return true;
+      }
       const id = decodeURIComponent(providerMatch[1]!);
       const removed = this.providers.remove(id);
       this.modelCatalog.invalidate();
@@ -1694,6 +2527,10 @@ export class PlexusDaemon {
       return true;
     }
     if (pathname === "/api/settings/handoff" && method === "PUT") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { ok: false, error: "Bridged subagent callers cannot modify handoff settings" });
+        return true;
+      }
       const body = (await readJsonBody(req)) as HandoffPolicy;
       try {
         const handoff = this.settings.updateHandoff(body);
@@ -1906,6 +2743,10 @@ export class PlexusDaemon {
 
     const harnessMatch = /^\/api\/harnesses\/([^/]+)$/.exec(pathname);
     if (harnessMatch && method === "PUT") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { ok: false, error: "Bridged subagent callers cannot modify harnesses" });
+        return true;
+      }
       const id = decodeURIComponent(harnessMatch[1]!);
       const body = (await readJsonBody(req)) as Record<string, unknown>;
       const existing = this.harnesses.get(id);
@@ -1921,6 +2762,10 @@ export class PlexusDaemon {
       return true;
     }
     if (harnessMatch && method === "DELETE") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, { ok: false, error: "Bridged subagent callers cannot delete harnesses" });
+        return true;
+      }
       const id = decodeURIComponent(harnessMatch[1]!);
       const removed = this.harnesses.remove(id);
       await this.syncConfiguredHarnesses();

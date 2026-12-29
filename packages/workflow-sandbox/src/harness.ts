@@ -150,6 +150,8 @@ export interface RunWorkflowOptions {
    * 比对对象。脚本原文走上面的 `scriptText`。
    */
   scriptHash?: string;
+  ownerHost?: string;
+  ownerLabel?: string;
   parentSessionId?: string;
   /** run 的展示名（宿主枚举面的标签来源）。与 `scriptText` 同路，harness 只转交。 */
   name?: string;
@@ -200,6 +202,12 @@ export interface RunWorkflowOptions {
   inheritedTokens?: number;
   /** Optional host resource-pool semaphore acquirer backing `within(pool, { limit })`. */
   acquirePool?: (pool: string, limit: number, signal?: AbortSignal) => Promise<() => void>;
+  /**
+   * Optional synchronous transaction wrapper enclosing `new WorkflowEngine(...)` (createRun +
+   * initial `run-started` / `run-launched` / `usage-updated` events) and `control.bind(engine)`,
+   * ensuring atomic all-or-nothing startup and amend predecessor supersession (P0-8).
+   */
+  runStartupTransaction?: (fn: () => void) => void;
 }
 
 function createLocalPoolAcquirer(): (pool: string, limit: number, signal?: AbortSignal) => Promise<() => void> {
@@ -299,30 +307,39 @@ export async function runWorkflowScript(options: RunWorkflowOptions): Promise<Ru
     runStalled: (info) => engine.runStalled(info),
   };
   const driver = options.makeDriver(sink);
-  engine = new WorkflowEngine({
-    runId,
-    driver,
-    caps: options.caps,
-    askSpecs: options.askSpecs,
-    validate: options.validate,
-    ...(options.sitePhases === undefined ? {} : { sitePhases: options.sitePhases }),
-    // 元数据 verbatim 转交，缺省保持缺席（不落成 undefined 键）。cwd 与子进程实际使用的
-    // 是同一个值，所以这里也记 process.cwd() 的兜底——落库的 cwd 就是 run 真正跑的目录。
-    ...(options.scriptText === undefined ? {} : { scriptText: options.scriptText }),
-    ...(options.name === undefined ? {} : { name: options.name }),
-    ...(options.args === undefined ? {} : { args: options.args }),
-    ...(options.scriptHash === undefined ? {} : { scriptHash: options.scriptHash }),
-    ...(options.parentSessionId === undefined ? {} : { parentSessionId: options.parentSessionId }),
-    ...(options.toolCallId === undefined ? {} : { toolCallId: options.toolCallId }),
-    ...(options.resumedFrom === undefined ? {} : { resumedFrom: options.resumedFrom }),
-    ...(options.launch === undefined ? {} : { launch: options.launch }),
-    ...(options.importedCache === undefined ? {} : { importedCache: options.importedCache }),
-    ...(options.inheritedTokens === undefined ? {} : { inheritedTokens: options.inheritedTokens }),
-    cwd: options.cwd ?? process.cwd(),
-  });
-  // 控制面一构造好就绑：run 从第一条事件起就可被改设置，而**不必**等子进程起来——下面那条
-  // spawn 失败路径也经引擎结算，句柄在那之后照样安全（命令自己的 settled 判定负责收口）。
-  options.control?.bind(engine);
+  const constructAndBindEngine = () => {
+    engine = new WorkflowEngine({
+      runId,
+      driver,
+      caps: options.caps,
+      askSpecs: options.askSpecs,
+      validate: options.validate,
+      ...(options.sitePhases === undefined ? {} : { sitePhases: options.sitePhases }),
+      // 元数据 verbatim 转交，缺省保持缺席（不落成 undefined 键）。cwd 与子进程实际使用的
+      // 是同一个值，所以这里也记 process.cwd() 的兜底——落库的 cwd 就是 run 真正跑的目录。
+      ...(options.scriptText === undefined ? {} : { scriptText: options.scriptText }),
+      ...(options.name === undefined ? {} : { name: options.name }),
+      ...(options.args === undefined ? {} : { args: options.args }),
+      ...(options.scriptHash === undefined ? {} : { scriptHash: options.scriptHash }),
+      ...(options.ownerHost === undefined ? {} : { ownerHost: options.ownerHost }),
+      ...(options.ownerLabel === undefined ? {} : { ownerLabel: options.ownerLabel }),
+      ...(options.parentSessionId === undefined ? {} : { parentSessionId: options.parentSessionId }),
+      ...(options.toolCallId === undefined ? {} : { toolCallId: options.toolCallId }),
+      ...(options.resumedFrom === undefined ? {} : { resumedFrom: options.resumedFrom }),
+      ...(options.launch === undefined ? {} : { launch: options.launch }),
+      ...(options.importedCache === undefined ? {} : { importedCache: options.importedCache }),
+      ...(options.inheritedTokens === undefined ? {} : { inheritedTokens: options.inheritedTokens }),
+      cwd: options.cwd ?? process.cwd(),
+    });
+    // 控制面一构造好就绑：run 从第一条事件起就可被改设置，而**不必**等子进程起来——下面那条
+    // spawn 失败路径也经引擎结算，句柄在那之后照样安全（命令自己的 settled 判定负责收口）。
+    options.control?.bind(engine);
+  };
+  if (options.runStartupTransaction) {
+    options.runStartupTransaction(constructAndBindEngine);
+  } else {
+    constructAndBindEngine();
+  }
 
   const maxOldSpaceSizeMb = options.maxOldSpaceSizeMb ?? DEFAULT_MAX_OLD_SPACE_MB;
   const cwd = options.cwd ?? process.cwd();

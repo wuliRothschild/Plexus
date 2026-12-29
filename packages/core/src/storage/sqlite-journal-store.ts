@@ -51,8 +51,39 @@ export interface DriverSessionRow {
   updatedAt: number;
 }
 
+export interface ReopenedNodeSnapshot {
+  siteId: string;
+  ordinal: number;
+  prevStatus: string;
+  prevErrorJson: string | null;
+  prevCreatedAt: number | null;
+  prevUpdatedAt: number | null;
+}
+
+export interface ResumeClaimSnapshot {
+  prevStatus: RunStatus;
+  prevStopReason?: RunStopReason;
+  prevStopSource?: string;
+  prevFailure?: WorkflowErrorJson;
+  reopenedNodes: ReopenedNodeSnapshot[];
+}
+
+export interface RunOwnerUpdateResult {
+  runId: string;
+  ownerHost: string;
+  ownerSessionId: string;
+  ownerLabel?: string;
+  ownerVersion: number;
+  controlEpoch: number;
+  previousOwnerHost?: string;
+  previousOwnerSessionId?: string;
+}
+
 interface RawRunRow {
   run_id: string;
+  owner_host?: string | null;
+  owner_label?: string | null;
+  owner_version?: number | null;
   parent_session_id: string | null;
   cwd: string | null;
   name: string | null;
@@ -118,6 +149,11 @@ function decodeRunRow(row: RawRunRow): RunRecord {
     spentTokens: row.spent_tokens,
     status: row.status as RunStatus,
   };
+  if (row.owner_host !== undefined && row.owner_host !== null) out.ownerHost = row.owner_host;
+  if (row.owner_label !== undefined && row.owner_label !== null) out.ownerLabel = row.owner_label;
+  if (row.owner_version !== undefined && row.owner_version !== null) {
+    out.ownerVersion = Number(row.owner_version);
+  }
   if (row.parent_session_id !== null) out.parentSessionId = row.parent_session_id;
   if (row.cwd !== null) out.cwd = row.cwd;
   if (row.name !== null) out.name = row.name;
@@ -183,11 +219,14 @@ export class SqliteJournalStore implements JournalStorePort {
     const now = Date.now();
     this.db.run(
       `INSERT INTO dwf_run (
-        run_id, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
+        run_id, owner_host, owner_label, owner_version, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
         args_json, resumed_from, caps_max_concurrency, spent_tokens, status,
         stop_reason, stop_source, superseded_by, failure_json, result_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       record.runId,
+      record.ownerHost ?? null,
+      record.ownerLabel ?? null,
+      record.ownerVersion ?? 1,
       record.parentSessionId ?? null,
       record.cwd ?? null,
       record.name ?? null,
@@ -212,7 +251,7 @@ export class SqliteJournalStore implements JournalStorePort {
   getRun(runId: string): RunRecord | undefined {
     const row = this.db
       .prepare(
-        `SELECT run_id, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
+        `SELECT run_id, owner_host, owner_label, owner_version, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
                 args_json, resumed_from, caps_max_concurrency, spent_tokens, status,
                 stop_reason, stop_source, superseded_by, failure_json, result_json
          FROM dwf_run WHERE run_id = ?`,
@@ -267,6 +306,32 @@ export class SqliteJournalStore implements JournalStorePort {
   }
 
   /**
+   * Pure node-level reopen helper (updates `dwf_node` only without mutating `dwf_run.status`).
+   * Must be called inside an enclosing DB transaction.
+   */
+  reopenFailedNodesInTx(
+    runId: string,
+    nodeCoords: ReadonlyArray<{ siteId: string; ordinal: number }>,
+    now = Date.now(),
+  ): number {
+    let reopened = 0;
+    for (const coord of nodeCoords) {
+      const { changes } = this.db.run(
+        `UPDATE dwf_node
+         SET status = 'running', error_json = NULL, created_at = ?, updated_at = ?
+         WHERE run_id = ? AND site_id = ? AND ordinal = ? AND status = 'failed'`,
+        now,
+        now,
+        runId,
+        coord.siteId,
+        coord.ordinal,
+      );
+      reopened += Number(changes ?? 0);
+    }
+    return reopened;
+  }
+
+  /**
    * Atomically reopens recoverable failed nodes (`status = 'running'`, clearing `error_json`)
    * on an `errored` or non-`superseded` `stopped` run and clears `failure_json` (transitioning
    * `errored` to `stopped(interrupted)`) so it can resume in-place under the exact same `runId`.
@@ -288,18 +353,7 @@ export class SqliteJournalStore implements JournalStorePort {
         return false;
       }
 
-      for (const coord of nodeCoords) {
-        this.db.run(
-          `UPDATE dwf_node
-           SET status = 'running', error_json = NULL, created_at = ?, updated_at = ?
-           WHERE run_id = ? AND site_id = ? AND ordinal = ? AND status = 'failed'`,
-          now,
-          now,
-          runId,
-          coord.siteId,
-          coord.ordinal,
-        );
-      }
+      this.reopenFailedNodesInTx(runId, nodeCoords, now);
 
       const expectedStatus = isErrored ? "errored" : "stopped";
       const nextStopReason = isErrored ? "interrupted" : (current.stop_reason ?? "interrupted");
@@ -313,6 +367,234 @@ export class SqliteJournalStore implements JournalStorePort {
         expectedStatus,
       );
       return Number(changes) === 1;
+    });
+  }
+
+  /**
+   * Single-transaction NULL-safe CAS that atomically claims a resumable `stopped` or `errored`
+   * run into `running` and reopens any specified recoverable failed nodes.
+   */
+  claimRunForResumeCas(
+    runId: string,
+    nodeCoords: ReadonlyArray<{ siteId: string; ordinal: number }> = [],
+  ): ResumeClaimSnapshot | undefined {
+    const now = Date.now();
+    return this.db.transaction(() => {
+      const current = this.db
+        .prepare(
+          `SELECT status, stop_reason, stop_source, superseded_by, failure_json
+           FROM dwf_run WHERE run_id = ?`,
+        )
+        .get(runId) as
+        | {
+            status: RunStatus;
+            stop_reason: string | null;
+            stop_source: string | null;
+            superseded_by: string | null;
+            failure_json: string | null;
+          }
+        | undefined;
+      if (!current) return undefined;
+      if (current.status !== "stopped" && current.status !== "errored") return undefined;
+      if (current.superseded_by !== null || current.stop_reason === "superseded") return undefined;
+
+      const { changes } = this.db.run(
+        `UPDATE dwf_run
+         SET status = 'running', stop_reason = NULL, stop_source = NULL, failure_json = NULL, updated_at = ?
+         WHERE run_id = ?
+           AND status IN ('stopped', 'errored')
+           AND superseded_by IS NULL
+           AND (stop_reason IS NULL OR stop_reason != 'superseded')`,
+        now,
+        runId,
+      );
+      if (Number(changes) !== 1) return undefined;
+
+      const reopenedNodes: ReopenedNodeSnapshot[] = [];
+      if (nodeCoords.length > 0) {
+        for (const coord of nodeCoords) {
+          const prevNode = this.db
+            .prepare(
+              `SELECT status, error_json, created_at, updated_at
+               FROM dwf_node
+               WHERE run_id = ? AND site_id = ? AND ordinal = ? AND status = 'failed'`,
+            )
+            .get(runId, coord.siteId, coord.ordinal) as
+            | {
+                status: string;
+                error_json: string | null;
+                created_at: number | null;
+                updated_at: number | null;
+              }
+            | undefined;
+          if (prevNode) {
+            reopenedNodes.push({
+              siteId: coord.siteId,
+              ordinal: coord.ordinal,
+              prevStatus: prevNode.status,
+              prevErrorJson: prevNode.error_json,
+              prevCreatedAt: prevNode.created_at,
+              prevUpdatedAt: prevNode.updated_at,
+            });
+          }
+        }
+        this.reopenFailedNodesInTx(runId, nodeCoords, now);
+      }
+      return {
+        prevStatus: current.status,
+        ...(current.stop_reason !== null
+          ? { prevStopReason: current.stop_reason as RunStopReason }
+          : {}),
+        ...(current.stop_source !== null ? { prevStopSource: current.stop_source } : {}),
+        ...(current.failure_json !== null
+          ? { prevFailure: JSON.parse(current.failure_json) as WorkflowErrorJson }
+          : {}),
+        reopenedNodes,
+      };
+    });
+  }
+
+  /** Restores both `dwf_run` and any reopened `dwf_node` rows atomically if resume startup fails. */
+  restoreRunSnapshot(runId: string, snapshot: ResumeClaimSnapshot): void {
+    const now = Date.now();
+    this.db.transaction(() => {
+      this.db.run(
+        `UPDATE dwf_run
+         SET status = ?, stop_reason = ?, stop_source = ?, failure_json = ?, updated_at = ?
+         WHERE run_id = ? AND status = 'running'`,
+        snapshot.prevStatus,
+        snapshot.prevStopReason ?? null,
+        snapshot.prevStopSource ?? null,
+        serializeOptionalJson(snapshot.prevFailure),
+        now,
+        runId,
+      );
+      for (const node of snapshot.reopenedNodes) {
+        this.db.run(
+          `UPDATE dwf_node
+           SET status = ?, error_json = ?, created_at = ?, updated_at = ?
+           WHERE run_id = ? AND site_id = ? AND ordinal = ? AND status = 'running'`,
+          node.prevStatus,
+          node.prevErrorJson,
+          node.prevCreatedAt,
+          node.prevUpdatedAt ?? now,
+          runId,
+          node.siteId,
+          node.ordinal,
+        );
+      }
+    });
+  }
+
+  /**
+   * Atomically links a predecessor run to a single amending successor (`WHERE superseded_by IS NULL`)
+   * while preserving terminal `completed` and `errored` states/artifacts/failures untouched (P0-4, P0-8).
+   */
+  markRunSupersededPreservingTerminal(predRunId: string, newRunId: string): boolean {
+    const now = Date.now();
+    return this.db.transaction(() => {
+      const row = this.db
+        .prepare(`SELECT status, superseded_by FROM dwf_run WHERE run_id = ?`)
+        .get(predRunId) as { status?: RunStatus; superseded_by?: string | null } | undefined;
+      if (!row?.status || row.superseded_by !== null) return false;
+      if (row.status === "completed" || row.status === "errored") {
+        const { changes } = this.db.run(
+          `UPDATE dwf_run
+           SET superseded_by = ?, updated_at = ?
+           WHERE run_id = ? AND superseded_by IS NULL`,
+          newRunId,
+          now,
+          predRunId,
+        );
+        return Number(changes) === 1;
+      }
+      const { changes } = this.db.run(
+        `UPDATE dwf_run
+         SET status = 'stopped', stop_reason = 'superseded', superseded_by = ?, updated_at = ?
+         WHERE run_id = ? AND superseded_by IS NULL`,
+        newRunId,
+        now,
+        predRunId,
+      );
+      return Number(changes) === 1;
+    });
+  }
+
+  /**
+   * Atomically updates a run's owning host/session/label with optimistic `owner_version` CAS
+   * and increments `control_epoch` to invalidate stale in-flight wakeups.
+   */
+  updateRunOwner(
+    runId: string,
+    opts: {
+      ownerHost: string;
+      ownerSessionId: string;
+      ownerLabel?: string;
+      expectedOwnerVersion?: number;
+    },
+  ): { ok: true; result: RunOwnerUpdateResult } | { ok: false; code: "not_found" | "owner_version_conflict" | "run_terminal_owner_immutable"; status?: RunStatus; currentVersion?: number } {
+    const now = Date.now();
+    return this.db.transaction(() => {
+      const row = this.db
+        .prepare(
+          `SELECT status, stop_reason, superseded_by, owner_host, parent_session_id, owner_version, control_epoch
+           FROM dwf_run WHERE run_id = ?`,
+        )
+        .get(runId) as
+        | {
+            status: RunStatus;
+            stop_reason: string | null;
+            superseded_by: string | null;
+            owner_host: string | null;
+            parent_session_id: string | null;
+            owner_version: number | null;
+            control_epoch: number | null;
+          }
+        | undefined;
+      if (!row) return { ok: false, code: "not_found" };
+      const isTerminal =
+        row.status === "completed" ||
+        row.superseded_by !== null ||
+        (row.status === "stopped" && row.stop_reason === "superseded");
+      if (isTerminal) {
+        return { ok: false, code: "run_terminal_owner_immutable", status: row.status };
+      }
+      const currentVersion = Number(row.owner_version ?? 1);
+      if (
+        opts.expectedOwnerVersion !== undefined &&
+        opts.expectedOwnerVersion !== currentVersion
+      ) {
+        return { ok: false, code: "owner_version_conflict", currentVersion };
+      }
+      const nextVersion = currentVersion + 1;
+      const nextEpoch = Number(row.control_epoch ?? 0) + 1;
+      const nextLabel = opts.ownerLabel?.trim() || null;
+      this.db.run(
+        `UPDATE dwf_run
+         SET owner_host = ?, parent_session_id = ?, owner_label = ?,
+             owner_version = ?, control_epoch = ?, updated_at = ?
+         WHERE run_id = ?`,
+        opts.ownerHost,
+        opts.ownerSessionId,
+        nextLabel,
+        nextVersion,
+        nextEpoch,
+        now,
+        runId,
+      );
+      return {
+        ok: true,
+        result: {
+          runId,
+          ownerHost: opts.ownerHost,
+          ownerSessionId: opts.ownerSessionId,
+          ...(nextLabel ? { ownerLabel: nextLabel } : {}),
+          ownerVersion: nextVersion,
+          controlEpoch: nextEpoch,
+          ...(row.owner_host ? { previousOwnerHost: row.owner_host } : {}),
+          ...(row.parent_session_id ? { previousOwnerSessionId: row.parent_session_id } : {}),
+        },
+      };
     });
   }
 
@@ -634,10 +916,6 @@ export class SqliteJournalStore implements JournalStorePort {
         ${whereSql}
         ORDER BY sequence ASC${limitSql}
       `;
-      const rankedParams: SQLInputValue[] = [runId, ...params.slice(1, opts.limit !== undefined ? -1 : undefined)];
-      // Carefully construct exact placeholder parameter order: CTE(runId), WHERE(...), LIMIT(limit), SELECT CASE(reportLimit) is BEFORE WHERE!
-      // Wait: reportLimit placeholder sits inside the SELECT list AFTER the CTE and BEFORE WHERE!
-      // Rewrite cleanly using a literal or ordered params:
       const orderedParams: SQLInputValue[] = [
         runId,
         reportLimit,
@@ -645,7 +923,6 @@ export class SqliteJournalStore implements JournalStorePort {
         ...(opts.afterSequence !== undefined ? [opts.afterSequence] : []),
         ...(opts.limit !== undefined ? [opts.limit] : []),
       ];
-      void rankedParams;
       rows = this.db.prepare(sql).all(...orderedParams) as unknown as RawEventRow[];
     }
 
@@ -660,7 +937,7 @@ export class SqliteJournalStore implements JournalStorePort {
   listRuns(limit = 50): RunRecord[] {
     const rows = this.db
       .prepare(
-        `SELECT run_id, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
+        `SELECT run_id, owner_host, owner_label, owner_version, parent_session_id, cwd, name, tool_call_id, script_text, script_hash,
                 args_json, resumed_from, caps_max_concurrency, spent_tokens, status,
                 stop_reason, stop_source, superseded_by, failure_json, result_json
          FROM dwf_run
@@ -924,6 +1201,15 @@ export class SqliteJournalStore implements JournalStorePort {
 
       const { changes } = this.db.run(`DELETE FROM dwf_run WHERE run_id = ?`, runId);
       if (Number(changes) === 0) return false;
+
+      // Cancel any pending/running host wakeups belonging to the deleted run atomically (P1-16).
+      this.db.run(
+        `UPDATE plexus_outbox
+         SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?
+         WHERE run_id = ? AND status IN ('pending', 'running')`,
+        Date.now(),
+        runId,
+      );
 
       const scopedTables = [
         "plexus_sessions",

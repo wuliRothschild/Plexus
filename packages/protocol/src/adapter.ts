@@ -375,8 +375,18 @@ export interface UiSurfacePlugin {
   describeManifest(): Record<string, unknown>;
 }
 
+export interface StaticAdapterDescriptor {
+  readonly harnessId: HarnessId;
+  readonly displayName?: string;
+  readonly enabled: boolean;
+  readonly ownedModelPrefixes: readonly string[];
+  ownsModel(target: ModelTarget): boolean;
+}
+
 export interface HarnessAdapter {
   capabilities(): Promise<AdapterCapabilities>;
+  /** Pure synchronous, zero-I/O static descriptor used by resume/amend preflight without probing. */
+  staticDescriptor?(): StaticAdapterDescriptor;
   runtime: RuntimeDriver;
   uiSurface?: UiSurfacePlugin;
   dispose?(): Promise<void> | void;
