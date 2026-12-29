@@ -151,6 +151,25 @@ describe("v0.1.6 Cross-Platform DSH Discovery, Windows PE/BatBadBut Hardening, S
     expect(direct?.args).toEqual([resolve(fakeEntry), "acp", "--stdio"]);
     expect(direct?.envPatch).toEqual({ ELECTRON_RUN_AS_NODE: "1" });
 
+    // Real Electron app.asar + intermediate flag (`--expose-internals`) DSH Desktop layout
+    const fakeAsar = join(appRoot, "resources", "app.asar");
+    writeFileSync(fakeAsar, "ASAR", "utf8");
+    writeFileSync(
+      fakeCmd,
+      `@echo off\r\nsetlocal DisableDelayedExpansion\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe" --expose-internals "%~dp0..\\..\\..\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js" %*\r\n`,
+      "utf8",
+    );
+    const directAsar = resolveWindowsDirectPeForCmd(fakeCmd, ["--profile", "acp"]);
+    expect(directAsar).toBeDefined();
+    expect(directAsar?.command).toBe(resolve(fakeElectron));
+    expect(directAsar?.args).toEqual([
+      "--expose-internals",
+      resolve(appRoot, "resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js"),
+      "--profile",
+      "acp",
+    ]);
+    expect(directAsar?.envPatch).toEqual({ ELECTRON_RUN_AS_NODE: "1" });
+
     // BatBadBut quoting neutralization + verbatim argv round-trip through real cmd.exe on Windows (P1-21)
     const hostile = 'foo & calc.exe | echo %PATH% > out\nline2 "quoted"';
     const escaped = escapeWindowsCmdArg(hostile);

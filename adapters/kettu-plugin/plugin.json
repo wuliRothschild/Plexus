@@ -31,6 +31,7 @@
       "events": [
         "session.started",
         "session.created",
+        "session.turnEnded",
         "session.renamed",
         "session.archived",
         "session.unarchived",

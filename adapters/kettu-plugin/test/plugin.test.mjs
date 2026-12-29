@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { loadPlugin } from "@kettuai/plugin-api/testing";
@@ -765,4 +766,44 @@ test("closes Codex Round-3 P0-1/P0-7/P1-17/P1-20: never evicts unpersisted wakeI
   });
   assert.equal(resolveTransient.status, 503);
   assert.equal(JSON.parse(resolveTransient.body).code, "session_lookup_failed");
+});
+
+test("bundles Open Agent Plugins content layer (mcp.json + 5 Plexus skills) and syncs sessions on session.turnEnded", async () => {
+  // Verify Open Agent Plugins content layer: mcp.json + all 5 canonical skills
+  const mcpPath = path.join(PLUGIN_DIR, "mcp.json");
+  assert.equal(existsSync(mcpPath), true);
+  const mcpJson = JSON.parse(readFileSync(mcpPath, "utf8"));
+  assert.equal(mcpJson.mcpServers?.plexus?.type, "stdio");
+  assert.equal(mcpJson.mcpServers?.plexus?.env?.KETTU_MCP_SESSION, "1");
+  for (const skill of [
+    "plexus-bridge",
+    "plexus-dynamic-workflow",
+    "plexus-group",
+    "plexus-kanban-swarm",
+    "plexus-teamwork",
+  ]) {
+    assert.equal(existsSync(path.join(PLUGIN_DIR, "skills", skill, "SKILL.md")), true);
+  }
+
+  let syncCalls = 0;
+  const plugin = loadPlugin(PLUGIN_DIR, {
+    settings: { daemonUrl: "http://127.0.0.1:41777", notifyOnFailure: false },
+    secrets: { daemonToken: "daemon-secret-tok" },
+    sessions: [makeSession({ id: "kettu-turn-end" })],
+    fetch: async (req) => {
+      if (
+        req.url.includes("/heartbeat") ||
+        req.url.includes("/sessions") ||
+        req.url.endsWith("/register")
+      ) {
+        syncCalls += 1;
+      }
+      return { status: 200, body: { ok: true, bridge: { epoch: 1 } } };
+    },
+  });
+  await plugin.advance(10);
+  const before = syncCalls;
+  await plugin.emit("session.turnEnded", { id: "kettu-turn-end" });
+  await plugin.advance(500);
+  assert.ok(syncCalls > before, "session.turnEnded must schedule a session catalog sync");
 });

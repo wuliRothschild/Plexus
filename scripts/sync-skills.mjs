@@ -13,7 +13,10 @@ import { fileURLToPath } from "node:url";
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, "..");
 const canonicalRoot = join(repoRoot, "packages", "skills", "skills");
-const mirrorRoots = [join(repoRoot, "adapters", "antigravity", "plugin", "skills")];
+const mirrorRoots = [
+  join(repoRoot, "adapters", "antigravity", "plugin", "skills"),
+  join(repoRoot, "adapters", "kettu-plugin", "skills"),
+];
 const checkOnly = process.argv.includes("--check");
 
 function listFilesRecursive(dir) {

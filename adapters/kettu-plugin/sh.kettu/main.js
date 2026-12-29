@@ -1196,6 +1196,7 @@ kettu.on("settings.changed", async (evt) => {
 for (const sessionEvent of /** @type {const} */ ([
   "session.started",
   "session.created",
+  "session.turnEnded",
   "session.renamed",
   "session.archived",
   "session.unarchived",

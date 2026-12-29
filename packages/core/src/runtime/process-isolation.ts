@@ -82,9 +82,23 @@ function isFileSafe(filePath: string): boolean {
 }
 
 /**
+ * Validates either a plain script file on disk or a virtual Electron script entry inside an
+ * existing `.asar` archive (e.g. `...\resources\app.asar\dsh\...\cli.js`).
+ */
+function isScriptEntrySafe(scriptPath: string): boolean {
+  if (isFileSafe(scriptPath)) return true;
+  const asarMatch = /^(.+\.asar)[\\/].+$/i.exec(scriptPath);
+  if (asarMatch?.[1]) {
+    return isFileSafe(asarMatch[1]);
+  }
+  return false;
+}
+
+/**
  * Resolves a Windows DSH Desktop App `.cmd` shim (e.g. `<install>/resources/runtime/cli/bin/dsh.cmd`)
- * directly onto its underlying native PE executable (`node.exe` / `DeepSeek Harness.exe` + JS entry)
- * so we launch cleanly with `shell: false` and completely avoid `cmd.exe` BatBadBut / quoting hazards.
+ * directly onto its underlying native PE executable (`node.exe` / `DeepSeek Harness.exe` + optional
+ * Electron flags such as `--expose-internals` + JS or `app.asar/.../cli.js` entry) so we launch
+ * cleanly with `shell: false` and completely avoid `cmd.exe` BatBadBut / quoting hazards.
  */
 export function resolveWindowsDirectPeForCmd(
   resolvedCmdPath: string,
@@ -103,7 +117,7 @@ export function resolveWindowsDirectPeForCmd(
     const lines = content.split(/\r?\n/);
 
     // Pattern 1: Managed DSH Desktop App wrapper invoking Electron binary with ELECTRON_RUN_AS_NODE=1
-    // or bundled node.exe + cli JS script via `%~dp0`.
+    // or bundled node.exe + optional flags + cli JS / app.asar JS script via `%~dp0`.
     const runAsNode = /ELECTRON_RUN_AS_NODE\s*=\s*1/i.test(content);
     const expandedVars = new Map<string, string>();
     for (const rawLine of lines) {
@@ -121,19 +135,27 @@ export function resolveWindowsDirectPeForCmd(
         .replace(/%~dp0/gi, `${cmdDir}\\`)
         .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (_, k: string) => expandedVars.get(k.toUpperCase()) ?? "");
 
-    // Look for an explicit quoted executable + js entry line (`"...\something.exe" "...\cli.js" %*`)
+    // Look for an explicit quoted executable + optional runtime flags + quoted js entry line
+    // e.g. `"...\DeepSeek Harness.exe" --expose-internals "...\app.asar\...\cli.js" %*`
     for (const rawLine of lines) {
       const line = rawLine.trim();
       if (!line || line.startsWith("::") || /^@?rem\b/i.test(line)) continue;
       const expanded = expandTokens(line);
-      const peJsMatch = /"([^"]+\.exe)"\s+"([^"]+\.(?:m?js|cjs))"/i.exec(expanded);
-      if (peJsMatch?.[1] && peJsMatch[2]) {
+      const peJsMatch =
+        /"([^"]+\.exe)"((?:\s+--?[A-Za-z0-9._=-]+)*)\s+"([^"]+\.(?:m?js|cjs))"/i.exec(expanded);
+      if (peJsMatch?.[1] && peJsMatch[3]) {
         const pePath = resolve(peJsMatch[1]);
-        const jsPath = resolve(peJsMatch[2]);
-        if (isFileSafe(pePath) && isFileSafe(jsPath)) {
+        const intermediateFlags = peJsMatch[2]
+          ? peJsMatch[2]
+              .trim()
+              .split(/\s+/)
+              .filter(Boolean)
+          : [];
+        const jsPath = resolve(peJsMatch[3]);
+        if (isFileSafe(pePath) && isScriptEntrySafe(jsPath)) {
           return {
             command: pePath,
-            args: [jsPath, ...args],
+            args: [...intermediateFlags, jsPath, ...args],
             ...(runAsNode ? { envPatch: { ELECTRON_RUN_AS_NODE: "1" } } : {}),
           };
         }
