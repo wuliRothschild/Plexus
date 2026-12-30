@@ -127,45 +127,444 @@ function stageHermesExternalSkillsDir(opts: RegistrationOptions, files: HostFile
   files.set(mcp, doc.toString());
 }
 
-function findTomlInlineEnvCloseIndex(sectionBody: string): {
-  openIdx: number;
-  closeIdx: number;
-} | undefined {
-  const envAssign = /(?:^|\r?\n)[ \t]*env[ \t]*=[ \t]*\{/m.exec(sectionBody);
-  if (!envAssign) return undefined;
-  const openIdx = envAssign.index + envAssign[0].length - 1;
-  let depth = 0;
-  let inQuote: '"' | "'" | null = null;
-  let escaped = false;
-  for (let i = openIdx; i < sectionBody.length; i += 1) {
-    const ch = sectionBody[i]!;
-    if (inQuote) {
-      if (inQuote === '"' && escaped) {
-        escaped = false;
-        continue;
-      }
-      if (inQuote === '"' && ch === "\\") {
-        escaped = true;
-        continue;
-      }
-      if (ch === inQuote) inQuote = null;
+const CODEX_MCP_ROOT_PATH = ["mcp_servers"] as const;
+const CODEX_PLEXUS_PATH = ["mcp_servers", "plexus"] as const;
+const CODEX_PLEXUS_ENV_PATH = ["mcp_servers", "plexus", "env"] as const;
+
+function tomlPathEquals(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((seg, idx) => seg === b[idx]);
+}
+
+function tomlPathStartsWith(path: readonly string[], prefix: readonly string[]): boolean {
+  return path.length >= prefix.length && prefix.every((seg, idx) => path[idx] === seg);
+}
+
+function formatTomlKeySegment(segment: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(segment) ? segment : JSON.stringify(segment);
+}
+
+function skipTomlHorizontalWs(text: string, pos: number): number {
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos += 1;
+  return pos;
+}
+
+function skipTomlWsAndComments(text: string, pos: number): number {
+  while (pos < text.length) {
+    const ch = text[pos]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      pos += 1;
       continue;
     }
     if (ch === "#") {
-      while (i < sectionBody.length && sectionBody[i] !== "\n") i += 1;
+      while (pos < text.length && text[pos] !== "\n") pos += 1;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      inQuote = ch;
+    break;
+  }
+  return pos;
+}
+
+function findLineEndOffset(text: string, pos: number): number {
+  while (pos < text.length && text[pos] !== "\r" && text[pos] !== "\n") pos += 1;
+  return pos;
+}
+
+function readTomlBasicString(text: string, start: number): { value: string; end: number } | undefined {
+  if (text[start] !== '"') return undefined;
+  let value = "";
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === '"') return { value, end: i + 1 };
+    if (ch === "\r" || ch === "\n") return undefined;
+    if (ch === "\\") {
+      i += 1;
+      if (i >= text.length) return undefined;
+      const esc = text[i]!;
+      switch (esc) {
+        case '"':
+          value += '"';
+          break;
+        case "\\":
+          value += "\\";
+          break;
+        case "b":
+          value += "\b";
+          break;
+        case "f":
+          value += "\f";
+          break;
+        case "n":
+          value += "\n";
+          break;
+        case "r":
+          value += "\r";
+          break;
+        case "t":
+          value += "\t";
+          break;
+        case "e":
+          value += "\x1b";
+          break;
+        case "x": {
+          const hex = text.slice(i + 1, i + 3);
+          if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return undefined;
+          value += String.fromCodePoint(parseInt(hex, 16));
+          i += 2;
+          break;
+        }
+        case "u": {
+          const hex = text.slice(i + 1, i + 5);
+          if (!/^[0-9A-Fa-f]{4}$/.test(hex)) return undefined;
+          const cp = parseInt(hex, 16);
+          if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
+          value += String.fromCodePoint(cp);
+          i += 4;
+          break;
+        }
+        case "U": {
+          const hex = text.slice(i + 1, i + 9);
+          if (!/^[0-9A-Fa-f]{8}$/.test(hex)) return undefined;
+          const cp = parseInt(hex, 16);
+          if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return undefined;
+          value += String.fromCodePoint(cp);
+          i += 8;
+          break;
+        }
+        default:
+          return undefined;
+      }
       continue;
     }
-    if (ch === "{") depth += 1;
-    else if (ch === "}") {
-      depth -= 1;
-      if (depth === 0) return { openIdx, closeIdx: i };
-    }
+    value += ch;
   }
   return undefined;
+}
+
+function readTomlLiteralString(text: string, start: number): { value: string; end: number } | undefined {
+  if (text[start] !== "'") return undefined;
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === "'") return { value: text.slice(start + 1, i), end: i + 1 };
+    if (ch === "\r" || ch === "\n") return undefined;
+  }
+  return undefined;
+}
+
+function readTomlKeyPath(text: string, start: number): { path: string[]; end: number } | undefined {
+  const path: string[] = [];
+  let pos = skipTomlHorizontalWs(text, start);
+  while (pos < text.length) {
+    let seg: string;
+    const ch = text[pos]!;
+    if (ch === '"') {
+      const parsed = readTomlBasicString(text, pos);
+      if (!parsed) return undefined;
+      seg = parsed.value;
+      pos = parsed.end;
+    } else if (ch === "'") {
+      const parsed = readTomlLiteralString(text, pos);
+      if (!parsed) return undefined;
+      seg = parsed.value;
+      pos = parsed.end;
+    } else {
+      const bareStart = pos;
+      while (pos < text.length && /[A-Za-z0-9_-]/.test(text[pos]!)) pos += 1;
+      if (pos === bareStart) return undefined;
+      seg = text.slice(bareStart, pos);
+    }
+    path.push(seg);
+    const afterSeg = skipTomlHorizontalWs(text, pos);
+    if (text[afterSeg] === ".") {
+      pos = skipTomlHorizontalWs(text, afterSeg + 1);
+      continue;
+    }
+    return { path, end: pos };
+  }
+  return undefined;
+}
+
+function scanTomlMultilineBasicString(text: string, start: number): number | undefined {
+  let i = start + 3;
+  // states match smol-toml: 0=normal, 1=after backslash, 2=ws-escape pre-newline, 3=ws-escape post-newline
+  let state = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\n" || (ch === "\r" && text[i + 1] === "\n")) {
+      if (state) state = 3;
+      i += ch === "\r" ? 2 : 1;
+      continue;
+    }
+    if ((!state || state === 3) && ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+      i += 3;
+      let extra = 0;
+      while (extra < 2 && text[i] === '"') {
+        i += 1;
+        extra += 1;
+      }
+      return i;
+    }
+    if (!state) {
+      if (ch === "\\") state = 1;
+      i += 1;
+      continue;
+    }
+    if (state === 1) {
+      if (ch === "x" || ch === "u" || ch === "U") {
+        const len = ch === "x" ? 2 : ch === "u" ? 4 : 8;
+        const hex = text.slice(i + 1, i + 1 + len);
+        if (hex.length !== len || !/^[0-9A-Fa-f]+$/.test(hex)) return undefined;
+        const cp = parseInt(hex, 16);
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return undefined;
+        i += 1 + len;
+        state = 0;
+      } else if (ch === " " || ch === "\t") {
+        state = 2;
+        i += 1;
+      } else if (ch === "b" || ch === "t" || ch === "n" || ch === "f" || ch === "r" || ch === "e" || ch === '"' || ch === "\\") {
+        i += 1;
+        state = 0;
+      } else {
+        return undefined;
+      }
+      continue;
+    }
+    if (ch !== " " && ch !== "\t") {
+      if (state === 2) return undefined;
+      state = ch === "\\" ? 1 : 0;
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
+function scanTomlMultilineLiteralString(text: string, start: number): number | undefined {
+  let i = start + 3;
+  while (i < text.length) {
+    if (text[i] === "'" && text[i + 1] === "'" && text[i + 2] === "'") {
+      i += 3;
+      let extra = 0;
+      while (extra < 2 && text[i] === "'") {
+        i += 1;
+        extra += 1;
+      }
+      return i;
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
+interface TomlValueSpan {
+  start: number;
+  end: number;
+  kind: "inline_table" | "other";
+}
+
+function scanTomlValueSpan(text: string, start: number): TomlValueSpan | undefined {
+  const pos = skipTomlHorizontalWs(text, start);
+  if (pos >= text.length) return undefined;
+  const ch = text[pos]!;
+  if (ch === '"' && text[pos + 1] === '"' && text[pos + 2] === '"') {
+    const end = scanTomlMultilineBasicString(text, pos);
+    return end === undefined ? undefined : { start: pos, end, kind: "other" };
+  }
+  if (ch === "'" && text[pos + 1] === "'" && text[pos + 2] === "'") {
+    const end = scanTomlMultilineLiteralString(text, pos);
+    return end === undefined ? undefined : { start: pos, end, kind: "other" };
+  }
+  if (ch === '"') {
+    const parsed = readTomlBasicString(text, pos);
+    return parsed ? { start: pos, end: parsed.end, kind: "other" } : undefined;
+  }
+  if (ch === "'") {
+    const parsed = readTomlLiteralString(text, pos);
+    return parsed ? { start: pos, end: parsed.end, kind: "other" } : undefined;
+  }
+  if (ch === "[" || ch === "{") {
+    const closeCh = ch === "[" ? "]" : "}";
+    let depth = 0;
+    let i = pos;
+    while (i < text.length) {
+      const c = text[i]!;
+      if (c === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+        const end = scanTomlMultilineBasicString(text, i);
+        if (end === undefined) return undefined;
+        i = end;
+        continue;
+      }
+      if (c === "'" && text[i + 1] === "'" && text[i + 2] === "'") {
+        const end = scanTomlMultilineLiteralString(text, i);
+        if (end === undefined) return undefined;
+        i = end;
+        continue;
+      }
+      if (c === '"') {
+        const parsed = readTomlBasicString(text, i);
+        if (!parsed) return undefined;
+        i = parsed.end;
+        continue;
+      }
+      if (c === "'") {
+        const parsed = readTomlLiteralString(text, i);
+        if (!parsed) return undefined;
+        i = parsed.end;
+        continue;
+      }
+      if (c === "#") {
+        while (i < text.length && text[i] !== "\n") i += 1;
+        continue;
+      }
+      if (c === ch) depth += 1;
+      else if (c === closeCh) {
+        depth -= 1;
+        if (depth === 0) {
+          return { start: pos, end: i + 1, kind: ch === "{" ? "inline_table" : "other" };
+        }
+      }
+      i += 1;
+    }
+    return undefined;
+  }
+  let end = pos;
+  while (
+    end < text.length &&
+    text[end] !== "\r" &&
+    text[end] !== "\n" &&
+    text[end] !== "#" &&
+    text[end] !== "," &&
+    text[end] !== "}" &&
+    text[end] !== "]"
+  ) {
+    end += 1;
+  }
+  while (end > pos && (text[end - 1] === " " || text[end - 1] === "\t")) end -= 1;
+  return end > pos ? { start: pos, end, kind: "other" } : undefined;
+}
+
+interface TomlInlineEntry {
+  keyPath: string[];
+  value: TomlValueSpan;
+}
+
+function scanTomlInlineTableEntries(
+  text: string,
+  openBrace: number,
+  closeBrace: number,
+): { entries: TomlInlineEntry[]; ok: boolean } {
+  const entries: TomlInlineEntry[] = [];
+  let pos = skipTomlWsAndComments(text, openBrace + 1);
+  while (pos < closeBrace) {
+    const key = readTomlKeyPath(text, pos);
+    if (!key) return { entries, ok: false };
+    pos = skipTomlWsAndComments(text, key.end);
+    if (text[pos] !== "=") return { entries, ok: false };
+    pos = skipTomlWsAndComments(text, pos + 1);
+    const value = scanTomlValueSpan(text, pos);
+    if (!value || value.end > closeBrace) return { entries, ok: false };
+    entries.push({ keyPath: key.path, value });
+    pos = skipTomlWsAndComments(text, value.end);
+    if (pos < closeBrace) {
+      if (text[pos] !== ",") return { entries, ok: false };
+      pos = skipTomlWsAndComments(text, pos + 1);
+    }
+  }
+  return { entries, ok: pos === closeBrace };
+}
+
+function spliceInlineTablePairs(
+  text: string,
+  openBrace: number,
+  closeBrace: number,
+  pairTexts: readonly string[],
+): string {
+  const addition = pairTexts.join(", ");
+  const scanned = scanTomlInlineTableEntries(text, openBrace, closeBrace);
+  if (!scanned.ok) {
+    throw new Error("Cannot safely merge canonical env into Codex config.toml inline table");
+  }
+  const { entries } = scanned;
+  if (entries.length === 0) {
+    return text.slice(0, openBrace) + `{ ${addition} }` + text.slice(closeBrace + 1);
+  }
+  const lastEnd = entries[entries.length - 1]!.value.end;
+  const tailAfterLast = skipTomlWsAndComments(text, lastEnd);
+  if (tailAfterLast < closeBrace && text[tailAfterLast] === ",") {
+    const insertAt = tailAfterLast + 1;
+    return text.slice(0, insertAt) + ` ${addition}` + text.slice(insertAt);
+  }
+  return text.slice(0, lastEnd) + `, ${addition}` + text.slice(lastEnd);
+}
+
+function mergeEnvIntoTomlInlineTable(
+  text: string,
+  openBrace: number,
+  closeBrace: number,
+  targetRelPath: readonly string[],
+  missingPairs: ReadonlyArray<[string, string]>,
+): string {
+  if (targetRelPath.length === 0) {
+    const pairTexts = missingPairs.map(([k, v]) => `${formatTomlKeySegment(k)} = ${JSON.stringify(v)}`);
+    return spliceInlineTablePairs(text, openBrace, closeBrace, pairTexts);
+  }
+  const scanned = scanTomlInlineTableEntries(text, openBrace, closeBrace);
+  if (!scanned.ok) {
+    throw new Error("Cannot safely merge canonical env into Codex config.toml inline table");
+  }
+  const { entries } = scanned;
+  for (const entry of entries) {
+    if (
+      entry.value.kind === "inline_table" &&
+      tomlPathStartsWith(targetRelPath, entry.keyPath)
+    ) {
+      return mergeEnvIntoTomlInlineTable(
+        text,
+        entry.value.start,
+        entry.value.end - 1,
+        targetRelPath.slice(entry.keyPath.length),
+        missingPairs,
+      );
+    }
+  }
+  const prefixText = targetRelPath.map(formatTomlKeySegment).join(".");
+  if (entries.some((e) => tomlPathStartsWith(e.keyPath, targetRelPath))) {
+    const dottedPairs = missingPairs.map(
+      ([k, v]) => `${prefixText}.${formatTomlKeySegment(k)} = ${JSON.stringify(v)}`,
+    );
+    return spliceInlineTablePairs(text, openBrace, closeBrace, dottedPairs);
+  }
+  const envInline = missingPairs.map(([k, v]) => `${formatTomlKeySegment(k)} = ${JSON.stringify(v)}`).join(", ");
+  return spliceInlineTablePairs(text, openBrace, closeBrace, [`${prefixText} = { ${envInline} }`]);
+}
+
+function tomlValueEquals(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a instanceof Date && b instanceof Date) {
+    return a.toISOString() === b.toISOString();
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, idx) => tomlValueEquals(item, b[idx]));
+  }
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const aKeys = Object.keys(a as Record<string, unknown>);
+    const bKeys = Object.keys(b as Record<string, unknown>);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const k of aKeys) {
+      if (!Object.hasOwn(b as object, k)) return false;
+      if (!tomlValueEquals((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function findStandaloneCommentLineStart(text: string, marker: string): number {
+  const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`(?:^|\\r?\\n)(${escaped})(?=\\r?\\n|$)`).exec(text);
+  if (!match) return -1;
+  return match.index + match[0].length - match[1]!.length;
 }
 
 function mergeEnvIntoCodexToml(
@@ -180,58 +579,203 @@ function mergeEnvIntoCodexToml(
   const missingPairs = Object.entries(canonicalEnv).filter(([k]) => existingEnv[k] === undefined);
   if (missingPairs.length === 0) return text;
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text.split(/\r?\n/);
 
-  // 1. Existing `[mcp_servers.plexus.env]` table (managed OR unmanaged) -> insert ONLY missing keys
-  //    right below its header so arrays (`disabled_tools`), nested tables, and comments stay untouched.
-  const envHeaderIdx = lines.findIndex((l) => /^\s*\[mcp_servers\.plexus\.env\]\s*(?:#.*)?$/.test(l));
-  if (envHeaderIdx !== -1) {
-    const insertLines = missingPairs.map(([k, v]) => `${k} = ${JSON.stringify(v)}`);
-    lines.splice(envHeaderIdx + 1, 0, ...insertLines);
-    return lines.join(eol);
+  // Scan top-level TOML structure using true TOML 1.1 key-path semantics (handles quoted keys,
+  // whitespace around dots, multiline strings/arrays, TOML 1.1 escapes, inline tables & dotted keys).
+  let currentPath: string[] = [];
+  let envTableHeaderLineEnd: number | undefined;
+  let plexusTableEndOffset: number | undefined;
+  let inlineTarget: { openBrace: number; closeBrace: number; relPath: readonly string[] } | undefined;
+  let lastDottedEnvAssign: { lineEnd: number; relPrefix: string[] } | undefined;
+  let scanOk = true;
+
+  let pos = skipTomlWsAndComments(text, text.startsWith("\uFEFF") ? 1 : 0);
+  while (pos < text.length) {
+    if (text[pos] === "[") {
+      const isArrayTable = text[pos + 1] === "[";
+      const keyStart = pos + (isArrayTable ? 2 : 1);
+      const parsedHeader = readTomlKeyPath(text, keyStart);
+      if (!parsedHeader) {
+        scanOk = false;
+        break;
+      }
+      let after = skipTomlHorizontalWs(text, parsedHeader.end);
+      if (text[after] !== "]") {
+        scanOk = false;
+        break;
+      }
+      after += 1;
+      if (isArrayTable) {
+        if (text[after] !== "]") {
+          scanOk = false;
+          break;
+        }
+        after += 1;
+      }
+      const lineEnd = findLineEndOffset(text, after);
+      currentPath = parsedHeader.path;
+      if (!isArrayTable) {
+        if (tomlPathEquals(currentPath, CODEX_PLEXUS_ENV_PATH)) {
+          envTableHeaderLineEnd = lineEnd;
+        } else if (tomlPathEquals(currentPath, CODEX_PLEXUS_PATH)) {
+          plexusTableEndOffset = lineEnd;
+        }
+      }
+      pos = skipTomlWsAndComments(text, lineEnd);
+      continue;
+    }
+
+    const parsedKey = readTomlKeyPath(text, pos);
+    if (!parsedKey) {
+      scanOk = false;
+      break;
+    }
+    const eqPos = skipTomlHorizontalWs(text, parsedKey.end);
+    if (text[eqPos] !== "=") {
+      scanOk = false;
+      break;
+    }
+    const valSpan = scanTomlValueSpan(text, eqPos + 1);
+    if (!valSpan) {
+      scanOk = false;
+      break;
+    }
+    const lineEnd = findLineEndOffset(text, valSpan.end);
+    const fullPath = [...currentPath, ...parsedKey.path];
+    if (tomlPathEquals(currentPath, CODEX_PLEXUS_PATH)) {
+      plexusTableEndOffset = lineEnd;
+    }
+
+    let matchedInlineRoot = false;
+    if (valSpan.kind === "inline_table") {
+      if (tomlPathEquals(fullPath, CODEX_PLEXUS_ENV_PATH)) {
+        inlineTarget = { openBrace: valSpan.start, closeBrace: valSpan.end - 1, relPath: [] };
+        matchedInlineRoot = true;
+      } else if (tomlPathEquals(fullPath, CODEX_PLEXUS_PATH)) {
+        inlineTarget = { openBrace: valSpan.start, closeBrace: valSpan.end - 1, relPath: ["env"] };
+        matchedInlineRoot = true;
+      } else if (tomlPathEquals(fullPath, CODEX_MCP_ROOT_PATH)) {
+        inlineTarget = {
+          openBrace: valSpan.start,
+          closeBrace: valSpan.end - 1,
+          relPath: ["plexus", "env"],
+        };
+        matchedInlineRoot = true;
+      }
+    }
+    if (
+      !matchedInlineRoot &&
+      tomlPathStartsWith(fullPath, CODEX_PLEXUS_ENV_PATH) &&
+      fullPath.length > CODEX_PLEXUS_ENV_PATH.length
+    ) {
+      const relPrefixLen = CODEX_PLEXUS_ENV_PATH.length - currentPath.length;
+      if (relPrefixLen > 0) {
+        lastDottedEnvAssign = {
+          lineEnd,
+          relPrefix: parsedKey.path.slice(0, relPrefixLen),
+        };
+      }
+    }
+    pos = skipTomlWsAndComments(text, lineEnd);
   }
 
-  // 2. Existing inline `env = { ... }` inside `[mcp_servers.plexus]` -> splice ONLY missing keys before `}`.
-  const plexusHeaderMatch = /(?:^|\r?\n)[ \t]*\[mcp_servers\.plexus\][ \t]*(?:#[^\r\n]*)?(?=\r?\n|$)/.exec(text);
-  if (plexusHeaderMatch) {
-    const sectionStart = plexusHeaderMatch.index + plexusHeaderMatch[0].length;
-    const nextHeaderMatch = /\r?\n[ \t]*\[[^\]]+\]/.exec(text.slice(sectionStart));
-    const sectionEnd = nextHeaderMatch ? sectionStart + nextHeaderMatch.index : text.length;
-    const sectionBody = text.slice(sectionStart, sectionEnd);
-    const inlineSpan = findTomlInlineEnvCloseIndex(sectionBody);
-    if (inlineSpan) {
-      const inner = sectionBody.slice(inlineSpan.openIdx + 1, inlineSpan.closeIdx);
-      const trimmedInner = inner.trim();
-      const missingInline = missingPairs.map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ");
-      const replacement =
-        trimmedInner.length === 0
-          ? `{ ${missingInline} }`
-          : `{ ${trimmedInner.replace(/,\s*$/, "")}, ${missingInline} }`;
-      const absOpen = sectionStart + inlineSpan.openIdx;
-      const absClose = sectionStart + inlineSpan.closeIdx + 1;
-      return text.slice(0, absOpen) + replacement + text.slice(absClose);
+  if (!scanOk) {
+    throw new Error(
+      `Cannot safely merge canonical env into Codex config.toml: unsupported TOML syntax near offset ${pos}`,
+    );
+  }
+
+  let merged: string;
+  if (envTableHeaderLineEnd !== undefined) {
+    // 1. Existing `[mcp_servers.plexus.env]` table (any valid quoting/spacing) -> insert ONLY
+    //    missing keys right beneath its header, preserving arrays (`disabled_tools`), tables & comments.
+    const insertBlock = missingPairs.map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(eol);
+    merged =
+      text.slice(0, envTableHeaderLineEnd) +
+      eol +
+      insertBlock +
+      text.slice(envTableHeaderLineEnd);
+  } else if (inlineTarget !== undefined) {
+    // 2. Existing inline table defining `env`, `plexus`, or `mcp_servers` -> splice missing keys in place.
+    merged = mergeEnvIntoTomlInlineTable(
+      text,
+      inlineTarget.openBrace,
+      inlineTarget.closeBrace,
+      inlineTarget.relPath,
+      missingPairs,
+    );
+  } else if (lastDottedEnvAssign !== undefined) {
+    // 3. Existing dotted-key env entry (e.g. `env.EXAMPLE = "local"`) -> append sibling dotted keys
+    //    right after it (TOML forbids reopening a dotted-key table with `[mcp_servers.plexus.env]`).
+    const prefixText = lastDottedEnvAssign.relPrefix.map(formatTomlKeySegment).join(".");
+    const insertBlock = missingPairs
+      .map(([k, v]) => `${prefixText}.${k} = ${JSON.stringify(v)}`)
+      .join(eol);
+    merged =
+      text.slice(0, lastDottedEnvAssign.lineEnd) +
+      eol +
+      insertBlock +
+      text.slice(lastDottedEnvAssign.lineEnd);
+  } else {
+    // 4. Confirmed via complete scan that no `env` definition exists yet.
+    //    Never treat `# plexus:mcp:end` comment as a TOML table boundary: only place the new
+    //    `[mcp_servers.plexus.env]` inside the managed block if every statement of
+    //    `[mcp_servers.plexus]` ends strictly BEFORE `# plexus:mcp:end`. Otherwise append right
+    //    after the logical end of `[mcp_servers.plexus]` so trailing user keys (e.g.
+    //    `disabled_tools = [...]`) stay on `mcp_servers.plexus` instead of being swallowed by `env`.
+    const envLines = [
+      "[mcp_servers.plexus.env]",
+      ...missingPairs.map(([k, v]) => `${k} = ${JSON.stringify(v)}`),
+    ].join(eol);
+    const managedStartOffset = findStandaloneCommentLineStart(text, "# plexus:mcp:start");
+    const managedEndOffset = findStandaloneCommentLineStart(text, "# plexus:mcp:end");
+    if (
+      managedStartOffset !== -1 &&
+      managedEndOffset !== -1 &&
+      managedStartOffset < managedEndOffset &&
+      plexusTableEndOffset !== undefined &&
+      plexusTableEndOffset > managedStartOffset &&
+      plexusTableEndOffset < managedEndOffset
+    ) {
+      merged =
+        text.slice(0, managedEndOffset) +
+        eol +
+        envLines +
+        eol +
+        text.slice(managedEndOffset);
+    } else if (plexusTableEndOffset !== undefined) {
+      merged =
+        text.slice(0, plexusTableEndOffset) +
+        eol +
+        eol +
+        envLines +
+        text.slice(plexusTableEndOffset);
+    } else if (managedStartOffset === -1 && managedEndOffset === -1) {
+      merged = managedBlock(text, "mcp", envLines.replace(/\r\n/g, "\n"));
+    } else {
+      const sep = text.endsWith("\n") ? eol : eol + eol;
+      merged = text + sep + envLines + eol;
     }
   }
 
-  // 3. Managed block without `[mcp_servers.plexus.env]` -> append sub-table right before `# plexus:mcp:end`
-  //    preserving every existing line inside the managed block (including `disabled_tools` arrays & nested tables).
-  const managedEndIdx = lines.indexOf("# plexus:mcp:end");
-  if (lines.indexOf("# plexus:mcp:start") !== -1 && managedEndIdx !== -1) {
-    const subTableLines = [
-      "",
-      "[mcp_servers.plexus.env]",
-      ...missingPairs.map(([k, v]) => `${k} = ${JSON.stringify(v)}`),
-    ];
-    lines.splice(managedEndIdx, 0, ...subTableLines);
-    return lines.join(eol);
+  // Final semantic preservation oracle: re-parse full before/after TOML and prove that ONLY
+  // `mcp_servers.plexus.env` gained `canonicalEnv` while every other table/key stayed identical.
+  const expectedDoc = toml(text);
+  const expectedServers = expectedDoc.mcp_servers as Fields;
+  const expectedPlexus = expectedServers.plexus as Fields;
+  const expectedEnv = Object.assign(
+    Object.create(null) as Fields,
+    expectedPlexus.env && typeof expectedPlexus.env === "object" && !Array.isArray(expectedPlexus.env)
+      ? (expectedPlexus.env as Fields)
+      : {},
+    canonicalEnv,
+  );
+  expectedPlexus.env = expectedEnv;
+  const actualDoc = toml(merged);
+  if (!tomlValueEquals(actualDoc, expectedDoc)) {
+    throw new Error("Codex config.toml env merge altered unrelated configuration");
   }
-
-  // 4. Unmanaged `[mcp_servers.plexus]` without any env table -> append managed `[mcp_servers.plexus.env]` block.
-  const envBlock = [
-    "[mcp_servers.plexus.env]",
-    ...missingPairs.map(([k, v]) => `${k} = ${JSON.stringify(v)}`),
-  ].join("\n");
-  return managedBlock(text, "mcp", envBlock);
+  return merged;
 }
 
 function mergeEnvIntoDshCordisYaml(

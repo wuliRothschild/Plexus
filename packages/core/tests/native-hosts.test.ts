@@ -419,10 +419,99 @@ describe("host registration", () => {
         env: { EXAMPLE: "local", ...buildCanonicalMcpEnv("codex") },
       },
     });
-    // Conflicting inline env key is still rejected cleanly.
+
+    // Valid TOML quoted keys, spaced headers, multiline inline tables, dotted keys & nested inline tables all upgrade cleanly.
+    const tomlVariants: Array<{ name: string; content: string; expectExample: boolean }> = [
+      {
+        name: "quoted plexus header + bare inline env",
+        content: `[mcp_servers."plexus"]\ncommand = "plexus-mcp"\nenv = { EXAMPLE = "local" }\n`,
+        expectExample: true,
+      },
+      {
+        name: "quoted plexus header + quoted inline env key + multiline comment",
+        content: `[mcp_servers.'plexus']\ncommand = "plexus-mcp"\n"env" = {\n  EXAMPLE = "local" # keep me\n}\n`,
+        expectExample: true,
+      },
+      {
+        name: "spaced dotted env table header",
+        content: `[mcp_servers . "plexus"]\ncommand = "plexus-mcp"\n[mcp_servers . plexus . env]\nEXAMPLE = "local"\n`,
+        expectExample: true,
+      },
+      {
+        name: "dotted env key inside quoted plexus table",
+        content: `[mcp_servers."plexus"]\ncommand = "plexus-mcp"\nenv.EXAMPLE = "local"\n`,
+        expectExample: true,
+      },
+      {
+        name: "nested inline plexus table under [mcp_servers]",
+        content: `[mcp_servers]\nplexus = { command = "plexus-mcp", env = { EXAMPLE = "local" } }\n`,
+        expectExample: true,
+      },
+      {
+        name: "nested inline plexus table without env under [mcp_servers]",
+        content: `[mcp_servers]\nplexus = { command = "plexus-mcp" }\n`,
+        expectExample: false,
+      },
+      {
+        name: "dotted env nested inline table with leading UTF-8 BOM",
+        content: `\uFEFF[mcp_servers."plexus"]\ncommand = "plexus-mcp"\nenv.nested = { EXAMPLE = "local" }\n`,
+        expectExample: false,
+      },
+    ];
+    for (const variant of tomlVariants) {
+      writeFileSync(codexPath, variant.content);
+      expect(inspectRegistration({ ...opts, host: "codex" }).mcp, variant.name).toBe("outdated");
+      expect(registerHost({ ...opts, host: "codex" }).mcp, variant.name).toBe("configured");
+      expect(toml(readFileSync(codexPath, "utf8")).mcp_servers, variant.name).toMatchObject({
+        plexus: {
+          command: "plexus-mcp",
+          env: variant.expectExample
+            ? { EXAMPLE: "local", ...buildCanonicalMcpEnv("codex") }
+            : buildCanonicalMcpEnv("codex"),
+        },
+      });
+      // Re-running is an idempotent no-op.
+      expect(registerHost({ ...opts, host: "codex" }).changed, variant.name).toEqual([]);
+    }
+
+    // Managed block followed immediately by user-owned keys on `[mcp_servers.plexus]` (comments are
+    // NOT table boundaries in TOML): `disabled_tools` MUST remain on `plexus`, NEVER swallowed by `env`.
     writeFileSync(
       codexPath,
-      `[mcp_servers.plexus]\ncommand = "plexus-mcp"\nenv = { PLEXUS_HOST = "other" }\n`,
+      `# plexus:mcp:start\n[mcp_servers.plexus]\ncommand = "plexus-mcp"\n# plexus:mcp:end\ndisabled_tools = ["plexus_bridge"]\n\n[other_section]\nflag = true\n`,
+    );
+    expect(inspectRegistration({ ...opts, host: "codex" }).mcp).toBe("outdated");
+    expect(registerHost({ ...opts, host: "codex" }).mcp).toBe("configured");
+    const afterTrailingKey = toml(readFileSync(codexPath, "utf8"));
+    expect(afterTrailingKey).toEqual({
+      mcp_servers: {
+        plexus: {
+          command: "plexus-mcp",
+          disabled_tools: ["plexus_bridge"],
+          env: buildCanonicalMcpEnv("codex"),
+        },
+      },
+      other_section: { flag: true },
+    });
+
+    // TOML 1.1 escapes (`\e`, `\xHH`) in inline env tables and multiline strings upgrade cleanly.
+    writeFileSync(
+      codexPath,
+      `# plexus:mcp:start\n[mcp_servers.plexus]\ncommand = "plexus-mcp"\nenv = { COLOR = "\\e[32m", HEX = "\\x41" }\n# plexus:mcp:end\n`,
+    );
+    expect(inspectRegistration({ ...opts, host: "codex" }).mcp).toBe("outdated");
+    expect(registerHost({ ...opts, host: "codex" }).mcp).toBe("configured");
+    expect(toml(readFileSync(codexPath, "utf8")).mcp_servers).toEqual({
+      plexus: {
+        command: "plexus-mcp",
+        env: { COLOR: "\x1b[32m", HEX: "A", ...buildCanonicalMcpEnv("codex") },
+      },
+    });
+
+    // Conflicting inline env key (even under quoted table/key) is still rejected cleanly.
+    writeFileSync(
+      codexPath,
+      `[mcp_servers."plexus"]\ncommand = "plexus-mcp"\n"env" = { PLEXUS_HOST = "other" }\n`,
     );
     expect(inspectRegistration({ ...opts, host: "codex" }).mcp).toBe("conflict");
     expect(() => registerHost({ ...opts, host: "codex" })).toThrow(/conflict/);
