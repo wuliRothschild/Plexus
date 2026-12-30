@@ -30,9 +30,79 @@ export interface HostIntegrationSpec {
   readonly id: SupportedHostId;
   readonly displayName: string;
   readonly subagentToolMatcher: string;
-  readonly configRoot: (home: string) => string;
-  readonly hooksPath: (home: string) => string;
+  readonly configRoot: (home: string, env?: NodeJS.ProcessEnv) => string;
+  readonly hooksPath: (home: string, env?: NodeJS.ProcessEnv) => string;
   readonly hookStyle: "antigravity" | "claude-settings" | "native";
+}
+
+/**
+ * Expands `~` home prefix and `$VAR` / `${VAR}` / `%VAR%` environment references
+ * matching Hermes Agent's official `os.path.expanduser(os.path.expandvars(path))` semantics.
+ */
+export function expandHostHomePath(
+  rawPath: string,
+  home: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const envLookup = (name: string): string | undefined => {
+    if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+    if (platform === "win32") {
+      const lower = name.toLowerCase();
+      for (const [k, v] of Object.entries(env)) {
+        if (k.toLowerCase() === lower) return v;
+      }
+    }
+    return undefined;
+  };
+  let expanded = rawPath.trim();
+  if (platform === "win32") {
+    expanded = expanded.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (match, name: string) => {
+      const val = envLookup(name);
+      return val !== undefined ? val : match;
+    });
+  }
+  expanded = expanded.replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (match, braced: string | undefined, bare: string | undefined) => {
+      const val = envLookup((braced ?? bare)!);
+      return val !== undefined ? val : match;
+    },
+  );
+  if (expanded === "~") {
+    return resolve(home);
+  }
+  if (expanded.startsWith("~/") || expanded.startsWith("~\\")) {
+    return resolve(join(home, expanded.slice(2)));
+  }
+  return resolve(expanded);
+}
+
+/**
+ * Resolves Hermes Agent's real profile root across platforms (matching `hermes_constants.py`):
+ * explicit `HERMES_HOME` (expanded via `expandHostHomePath`) -> Windows `%LOCALAPPDATA%/hermes` (or `<home>/AppData/Local/hermes`) -> `~/.hermes`.
+ */
+export function resolveHermesConfigRoot(
+  home: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const explicit = env.HERMES_HOME?.trim();
+  if (explicit) return expandHostHomePath(explicit, home, env, platform);
+  if (platform === "win32") {
+    const useLocalAppData =
+      Boolean(env.LOCALAPPDATA?.trim()) &&
+      resolve(home).toLowerCase() === resolve(homedir()).toLowerCase();
+    const winRoot = useLocalAppData
+      ? join(env.LOCALAPPDATA!.trim(), "hermes")
+      : join(home, "AppData", "Local", "hermes");
+    const legacyRoot = join(home, ".hermes");
+    if (existsSync(join(winRoot, "config.yaml")) || existsSync(winRoot) || !existsSync(legacyRoot)) {
+      return winRoot;
+    }
+    return legacyRoot;
+  }
+  return join(home, ".hermes");
 }
 
 export const HOST_INTEGRATION_SPECS: readonly HostIntegrationSpec[] = [
@@ -79,10 +149,10 @@ export const HOST_INTEGRATION_SPECS: readonly HostIntegrationSpec[] = [
   {
     id: "hermes",
     displayName: "Hermes",
-    subagentToolMatcher: "invoke_subagent|agent|task|spawn_agent",
-    configRoot: (h) => join(h, ".hermes"),
-    hooksPath: (h) => join(h, ".hermes", "hooks.json"),
-    hookStyle: "antigravity",
+    subagentToolMatcher: "^(delegate_task|invoke_subagent|agent|task|spawn_agent|subagent)$",
+    configRoot: (h, env) => resolveHermesConfigRoot(h, env),
+    hooksPath: (h, env) => join(resolveHermesConfigRoot(h, env), "config.yaml"),
+    hookStyle: "native",
   },
   {
     id: "claude",
@@ -269,10 +339,11 @@ function isHooksSynced(spec: HostIntegrationSpec, hooksFilePath: string): boolea
 function resolveSpecsForTarget(
   target: string,
   home: string,
+  env?: NodeJS.ProcessEnv,
 ): readonly HostIntegrationSpec[] {
   const normalized = target.trim().toLowerCase();
   if (!normalized || normalized === "all") {
-    return HOST_INTEGRATION_SPECS.filter((s) => existsSync(s.configRoot(home)));
+    return HOST_INTEGRATION_SPECS.filter((s) => existsSync(s.configRoot(home, env)));
   }
   const aliases: Record<string, SupportedHostId> = {
     agy: "antigravity",
@@ -289,11 +360,14 @@ function resolveSpecsForTarget(
   return [found];
 }
 
-export function inspectHostIntegrations(opts: { homeDir?: string } = {}): HostIntegrationStatus[] {
+export function inspectHostIntegrations(
+  opts: { homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+): HostIntegrationStatus[] {
   const home = resolve(opts.homeDir ?? homedir());
+  const env = opts.env ?? process.env;
   return HOST_INTEGRATION_SPECS.map((spec) => {
-    const hooksPath = spec.hooksPath(home);
-    const detected = existsSync(spec.configRoot(home));
+    const hooksPath = spec.hooksPath(home, env);
+    const detected = existsSync(spec.configRoot(home, env));
     const hooksSynced =
       spec.hookStyle === "native" ? nativeHooksCurrent(spec, hooksPath) : isHooksSynced(spec, hooksPath);
     return {
@@ -307,7 +381,7 @@ export function inspectHostIntegrations(opts: { homeDir?: string } = {}): HostIn
 }
 
 /**
- * Installs runtime-only routing hooks (`SessionStart` + `PreToolUse` / DSH Cordis plugin)
+ * Installs runtime-only routing hooks (`SessionStart` + `PreToolUse` / DSH Cordis plugin / Hermes `config.yaml` hooks)
  * so host behavior follows `settings.json` (`subagentRouting`) live with zero static `AGENTS.md` / `CLAUDE.md` edits.
  */
 export function syncHostIntegrations(
@@ -319,13 +393,13 @@ export function syncHostIntegrations(
     throw new Error("Bridged subagents are not permitted to modify host routing integrations");
   }
   const home = resolve(opts.homeDir ?? homedir());
-  const specs = resolveSpecsForTarget(target, home);
+  const specs = resolveSpecsForTarget(target, home, env);
   const files = new HostFiles();
 
   for (const spec of specs) {
-    const hooksPath = spec.hooksPath(home);
+    const hooksPath = spec.hooksPath(home, env);
     if (spec.hookStyle === "native") {
-      stageNativeHooks(files, spec, home, true, opts.cliEntry ?? resolveDefaultCliEntry());
+      stageNativeHooks(files, spec, home, true, opts.cliEntry ?? resolveDefaultCliEntry(), env);
       continue;
     }
     const cmd = buildHookCommand(spec, spec.id === "antigravity" ? undefined : opts.cliEntry);
@@ -335,7 +409,7 @@ export function syncHostIntegrations(
   files.commit();
   return {
     action: "sync",
-    hosts: inspectHostIntegrations({ homeDir: home }),
+    hosts: inspectHostIntegrations({ homeDir: home, env }),
   };
 }
 
@@ -351,19 +425,19 @@ export function disableHostIntegrations(
     throw new Error("Bridged subagents are not permitted to modify host routing integrations");
   }
   const home = resolve(opts.homeDir ?? homedir());
-  const specs = resolveSpecsForTarget(target, home);
+  const specs = resolveSpecsForTarget(target, home, env);
   const files = new HostFiles();
 
   for (const spec of specs) {
-    const hooksPath = spec.hooksPath(home);
-    if (spec.hookStyle === "native") stageNativeHooks(files, spec, home, false);
+    const hooksPath = spec.hooksPath(home, env);
+    if (spec.hookStyle === "native") stageNativeHooks(files, spec, home, false, undefined, env);
     else removeHooksFileEntry(spec, hooksPath);
   }
   files.commit();
 
   return {
     action: "disable",
-    hosts: inspectHostIntegrations({ homeDir: home }),
+    hosts: inspectHostIntegrations({ homeDir: home, env }),
   };
 }
 

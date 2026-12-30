@@ -734,7 +734,21 @@ export class InteractionStore {
         `SELECT ${SELECT_INTERACTION_COLS}
          FROM plexus_interactions
          WHERE status IN ('pending', 'escalated')
-           AND (run_id = ? OR scope_id = ? OR scope_id = ?)
+           AND (
+             run_id = ?
+             OR scope_id = ?
+             OR (
+               scope_id = ?
+               AND run_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM plexus_sessions s
+                 WHERE s.session_id = plexus_interactions.session_id
+                   AND s.mode != 'workflow'
+                   AND (s.scope_id IS NULL OR s.scope_id NOT LIKE 'run:%')
+               )
+             )
+           )
          ORDER BY created_at ASC`,
       )
       .all(runId, `run:${runId}`, runId) as unknown as RawInteractionRow[];

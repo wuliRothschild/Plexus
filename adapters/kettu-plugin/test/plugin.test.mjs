@@ -286,7 +286,7 @@ test("heartbeat 404 after daemon restart self-heals by re-registering cleanly", 
   assert.ok(urls[1].includes("/heartbeat"));
   assert.ok(urls[2].endsWith("/register"));
 
-  const statusTool = await plugin.tool("plexus_kettu_status", {});
+  const statusTool = await plugin.tool("status", {});
   assert.equal(statusTool.registered, true);
   assert.equal(statusTool.sessionCount, 1);
 
@@ -532,7 +532,7 @@ test("closes Codex P1-17/P1-18/P1-19: transport errors return 503 (never 410), s
   await plugin.advance(10);
 
   // P1-18: Manual re-sync bumps serverEpoch to 2; subsequent heartbeat MUST send epoch=2 without 404 re-register loop
-  const syncRes = await plugin.tool("plexus_kettu_sync_sessions", {});
+  const syncRes = await plugin.tool("sync_sessions", {});
   assert.equal(syncRes.ok, true);
   assert.equal(serverEpoch, 2);
 
@@ -619,14 +619,14 @@ test("closes Codex Round-2 P1-17 & P1-19: non-missing send errors return 503 and
   await plugin.advance(10);
 
   // P1-19: Overflow chunk 503 MUST NOT report registered=true, sessionCount=200, lastError=null!
-  const statusAfterPartialFail = await plugin.tool("plexus_kettu_status", {});
+  const statusAfterPartialFail = await plugin.tool("status", {});
   assert.equal(statusAfterPartialFail.registered, false);
   assert.ok(statusAfterPartialFail.sessionCount < 200);
   assert.match(String(statusAfterPartialFail.lastError ?? ""), /503|chunk/i);
 
   // Self-healing debounced retry succeeds cleanly and restores registered=true + full 200 sessions
   await plugin.advance(500);
-  const statusAfterHeal = await plugin.tool("plexus_kettu_status", {});
+  const statusAfterHeal = await plugin.tool("status", {});
   assert.equal(statusAfterHeal.registered, true);
   assert.equal(statusAfterHeal.sessionCount, 200);
   assert.equal(statusAfterHeal.lastError, null);
@@ -768,13 +768,57 @@ test("closes Codex Round-3 P0-1/P0-7/P1-17/P1-20: never evicts unpersisted wakeI
   assert.equal(JSON.parse(resolveTransient.body).code, "session_lookup_failed");
 });
 
-test("bundles Open Agent Plugins content layer (mcp.json + 5 Plexus skills) and syncs sessions on session.turnEnded", async () => {
-  // Verify Open Agent Plugins content layer: mcp.json + all 5 canonical skills
+test("bundles Open Agent Plugins content layer (mcp.json + 5 Plexus skills) and enforces Kettu manifest invariants", async () => {
+  // Verify Kettu official manifest invariants (tool name <= 24 chars, matching 1.1.0 mcp $schema, declarable events only, 256x256 icon)
+  const manifest = JSON.parse(readFileSync(path.join(PLUGIN_DIR, "plugin.json"), "utf8"));
+  const kettuExt = manifest.extensions?.["sh.kettu"];
+  assert.equal(manifest.$schema, "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json");
+  assert.ok(Array.isArray(kettuExt?.tools) && kettuExt.tools.length === 2);
+  for (const tool of kettuExt.tools) {
+    assert.match(
+      tool.name,
+      /^[a-z][a-z0-9_]{0,23}$/,
+      `tool.name "${tool.name}" must be <=24 lowercase/digit/underscore chars`,
+    );
+    assert.equal(tool.inputSchema, undefined, "parameterless tools omit inputSchema per Kettu spec");
+  }
+  const allowedDeclarableEvents = new Set([
+    "session.created",
+    "session.started",
+    "session.renamed",
+    "session.archived",
+    "session.unarchived",
+    "session.activityChanged",
+    "session.toolFinished",
+    "session.turnEnded",
+    "session.needsUser",
+    "session.pullRequestChanged",
+    "task.stepStarted",
+    "task.stepEnded",
+    "autofix.changed",
+  ]);
+  for (const evt of kettuExt.events ?? []) {
+    assert.ok(allowedDeclarableEvents.has(evt), `manifest events[] must not declare implicit event "${evt}"`);
+  }
+  assert.ok(manifest.description.length <= 60, "top-level en description must fit on one line");
+  assert.ok(kettuExt.description.en.length <= 60, "sh.kettu en description must fit on one line");
+
+  const iconPath = path.join(PLUGIN_DIR, "assets", "icon.png");
+  assert.equal(existsSync(iconPath), true);
+  const iconBuf = readFileSync(iconPath);
+  assert.ok(iconBuf.length <= 512 * 1024);
+  assert.equal(iconBuf.readUInt32BE(16), 256);
+  assert.equal(iconBuf.readUInt32BE(20), 256);
+
+  // Verify Open Agent Plugins content layer: mcp.json ($schema matching plugin.json) + all 5 canonical skills
   const mcpPath = path.join(PLUGIN_DIR, "mcp.json");
   assert.equal(existsSync(mcpPath), true);
   const mcpJson = JSON.parse(readFileSync(mcpPath, "utf8"));
+  assert.equal(mcpJson.$schema, "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json");
   assert.equal(mcpJson.mcpServers?.plexus?.type, "stdio");
+  assert.equal(mcpJson.mcpServers?.plexus?.env?.PLEXUS_HOST, "kettu");
   assert.equal(mcpJson.mcpServers?.plexus?.env?.KETTU_MCP_SESSION, "1");
+  assert.equal(mcpJson.mcpServers?.plexus?.env?.NODE_USE_ENV_PROXY, "0");
   for (const skill of [
     "plexus-bridge",
     "plexus-dynamic-workflow",

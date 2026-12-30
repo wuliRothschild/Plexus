@@ -2226,5 +2226,160 @@ describe("v0.1.6 Multi-Host OwnerTarget, HostBridgeRegistry, Single Wakeup Autho
     releaseCancelSession!();
     await cancelP;
     expect(daemon.getActiveWorkCount()).toBe(0);
+
+    // 6. Codex A9 (DELETE): In-flight `DELETE /api/sessions/:id` MUST hold `getActiveWorkCount() > 0` -> `shutdown?ifIdle=1` returns 409!
+    releaseCancelSession = undefined;
+    holdCancelSession = true;
+    const deleteP = fetch(`${conn.url}/api/sessions/${steerSess.sessionId}`, {
+      method: "DELETE",
+      headers,
+    });
+    while (!releaseCancelSession) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(daemon.getActiveWorkCount()).toBeGreaterThan(0);
+    const shutdownDuringDelete = await fetch(`${conn.url}/api/shutdown?ifIdle=1`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    });
+    expect(shutdownDuringDelete.status).toBe(409);
+    holdCancelSession = false;
+    releaseCancelSession!();
+    const deleteRes = await deleteP;
+    expect(deleteRes.status).toBe(200);
+    expect(daemon.getActiveWorkCount()).toBe(0);
+
+    // 7. Codex A4 (listOpenForRun bare-scope collision): standalone session `sessionId="r-bare", mode="session", scopeId="r-bare"`
+    // coexisting with workflow `runId="r-bare"` MUST NOT be retargeted or cancelled by workflow rebind/cancel!
+    const bareId = "r-bare-collision";
+    daemon.journal.createRun({
+      runId: bareId,
+      cwd: home,
+      ownerHost: "kettu",
+      parentSessionId: "kettu-wf-owner-1",
+      scriptText: "return 1;",
+      scriptHash: "hash-r-bare",
+      caps: { maxConcurrency: 1 },
+      spentTokens: 0,
+      status: "running",
+    });
+    daemon.sessions.upsert(
+      {
+        sessionId: bareId,
+        harnessId: "mock-r4",
+        runtimeTier: "L1",
+        modelTarget: { harnessId: "mock-r4", providerId: "mock-r4", modelId: "m1" },
+        status: "idle",
+        cwd: home,
+        workspaceMode: "inherit",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      { mode: "session", scopeId: bareId },
+    );
+    const standaloneBare = daemon.interactions.upsert({
+      interactionId: `int_${bareId}`,
+      scope: bareId,
+      sourceKind: "acp_permission",
+      sessionId: bareId,
+      title: "Standalone Bare Approval",
+      prompt: "Allow standalone command?",
+    }).record;
+    expect(daemon.interactions.listOpenForRun(bareId).some((i) => i.interactionId === standaloneBare.interactionId)).toBe(false);
+    daemon.interactions.retargetOpenForRun(bareId, {
+      ownerHost: "kettu",
+      ownerSessionId: "kettu-wf-owner-2",
+    });
+    expect(daemon.interactions.get(standaloneBare.interactionId)?.ownerHost).toBeUndefined();
+    expect(daemon.interactions.get(standaloneBare.interactionId)?.parentSessionId).toBeUndefined();
+    daemon.interactions.cancelOpenForRun(bareId, "Workflow settled");
+    expect(daemon.interactions.get(standaloneBare.interactionId)?.status).toBe("pending");
+
+    // 8. Codex A6 (post-410 backup bridge re-registration race): Bridge A returns 410, probe on Bridge B suspends,
+    // Bridge B re-registers with new generation holding the session -> MUST rescan and deliver to new B instead of 410 dead-letter!
+    let releaseBackupProbe: (() => void) | undefined;
+    const post410Posts: string[] = [];
+    const dispPost410 = new HostWakeupDispatcher({
+      db: daemon.db,
+      bus: daemon.bus,
+      outbox: daemon.outbox,
+      bridges: daemon.bridges,
+      journal: daemon.journal,
+      sessions: daemon.sessions,
+      wakeLocalSession: async () => false,
+      scheduleDrain: () => {},
+      fetchImpl: (async (url: string | URL) => {
+        const s = String(url);
+        if (s === "http://127.0.0.1:44701/plexus/wakeup") {
+          return new Response(JSON.stringify({ code: "session_not_found" }), { status: 410 });
+        }
+        if (s.includes(":44702/plexus/resolve-sessions")) {
+          await new Promise<void>((r) => {
+            releaseBackupProbe = r;
+          });
+          return new Response(
+            JSON.stringify({ ok: true, sessions: [{ sessionId: "kettu-p410-sess", hostKind: "kettu" }] }),
+            { status: 200 },
+          );
+        }
+        if (s === "http://127.0.0.1:44799/plexus/wakeup") {
+          post410Posts.push(s);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, sessions: [] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    cleanups.push(() => dispPost410.stop());
+    // Clear prior kettu bridges so only A and B are active
+    for (const existing of daemon.bridges.listActiveBridgesForHost("kettu")) {
+      daemon.bridges.unregister(existing.bridgeId);
+    }
+    await daemon.bridges.register({
+      hostKind: "kettu",
+      bridgeId: "b-p410-a",
+      callbackUrl: "http://127.0.0.1:44701/plexus/wakeup",
+      callbackToken: "tok-p410-a-1234567890",
+      sessions: [{ sessionId: "kettu-p410-sess", hostKind: "kettu", updatedAt: Date.now() }],
+    });
+    await daemon.bridges.register({
+      hostKind: "kettu",
+      bridgeId: "b-p410-b",
+      callbackUrl: "http://127.0.0.1:44702/plexus/wakeup",
+      callbackToken: "tok-p410-b-old-1234567890",
+      epoch: 1,
+      sessions: [],
+    });
+    const enqP410 = daemon.outbox.enqueue({
+      topic: "host.wakeup",
+      laneKey: "owner:kettu:kettu-p410-sess",
+      ownerHost: "kettu",
+      ownerSessionId: "kettu-p410-sess",
+      wakeId: "wake:p410-regen:1",
+      payload: {
+        wakeId: "wake:p410-regen:1",
+        eventSeq: 502,
+        eventType: "workflow.notification",
+        ownerHost: "kettu",
+        sessionId: "kettu-p410-sess",
+        message: "hello post410 regen",
+      },
+    });
+    const claimedP410 = daemon.outbox.claimBatch(16).find((e) => e.id === enqP410.id)!;
+    const p410Delivery = dispPost410.handleOutboxEntry(claimedP410);
+    while (!releaseBackupProbe) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    await daemon.bridges.register({
+      hostKind: "kettu",
+      bridgeId: "b-p410-b",
+      callbackUrl: "http://127.0.0.1:44799/plexus/wakeup",
+      callbackToken: "tok-p410-b-new-1234567890",
+      epoch: 2,
+      sessions: [{ sessionId: "kettu-p410-sess", hostKind: "kettu", updatedAt: Date.now() }],
+    });
+    releaseBackupProbe!();
+    await p410Delivery;
+    expect(post410Posts).toEqual(["http://127.0.0.1:44799/plexus/wakeup"]);
   });
 });

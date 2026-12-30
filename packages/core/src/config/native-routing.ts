@@ -1,8 +1,11 @@
 import { join } from "node:path";
-import { HostFiles, cordisRows, jsonObject, managedBlock, readText, rows, section, toml, type Fields } from "./host-files.js";
+import { parseDocument } from "yaml";
+import { HostFiles, cordisRows, jsonObject, managedBlock, object, readText, rows, section, toml, type Fields } from "./host-files.js";
 import type { HostIntegrationSpec } from "./host-integrations.js";
 
 const events = ["SessionStart", "PreToolUse"] as const;
+const hermesEvents = ["pre_llm_call", "pre_tool_call"] as const;
+const hermesLegacyEvents = ["on_session_start"] as const;
 const legacyKey = "plexus-subagent-routing";
 const plugin = new URL("./dsh-plugin.js", import.meta.url).href;
 const dshId = "plexus-routing";
@@ -51,6 +54,19 @@ export function nativeHooksCurrent(spec: HostIntegrationSpec, path: string): boo
     if (spec.id === "dsh") {
       return cordisRows(text).some((r) => r.id === dshId && r.name === plugin && r.disabled !== true);
     }
+    if (spec.id === "hermes") {
+      const doc = parseDocument(text);
+      if (doc.errors.length) return false;
+      const root = doc.toJS({ maxAliasCount: 100 });
+      if (!root || typeof root !== "object" || Array.isArray(root)) return false;
+      const hooksVal = (root as Fields).hooks;
+      if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return false;
+      const hooksObj = hooksVal as Fields;
+      return hermesEvents.every((evt) =>
+        Array.isArray(hooksObj[evt]) &&
+        rows(hooksObj[evt], evt).some((h) => managedHook(h, spec.id)),
+      );
+    }
     if (spec.id === "kimi-code") {
       const hooks = rows(toml(text).hooks ?? [], "hooks");
       return events.every((e) => matchEvent(spec.id, e, hooks));
@@ -67,12 +83,22 @@ export function nativeHooksCurrent(spec: HostIntegrationSpec, path: string): boo
 }
 
 export function stageNativeHooks(
-  files: HostFiles, spec: HostIntegrationSpec, home: string, enable: boolean, cliEntry?: string,
+  files: HostFiles,
+  spec: HostIntegrationSpec,
+  home: string,
+  enable: boolean,
+  cliEntry?: string,
+  env?: NodeJS.ProcessEnv,
 ): void {
-  const path = spec.hooksPath(home);
+  const path = spec.hooksPath(home, env);
   const text = files.read(path);
   const host = spec.id;
-  if (host !== "codex") pruneLegacy(files, join(spec.configRoot(home), "hooks.json"));
+  if (host !== "codex") {
+    pruneLegacy(files, join(spec.configRoot(home, env), "hooks.json"));
+    if (host === "hermes") {
+      pruneLegacy(files, join(home, ".hermes", "hooks.json"));
+    }
+  }
   if (!enable && !text) return;
 
   if (host === "dsh") {
@@ -90,6 +116,66 @@ export function stageNativeHooks(
 
   const cmd = (cliEntry ? "node " + commandLine(cliEntry) : "plexus") +
     " routing hook --host " + host;
+  if (host === "hermes") {
+    const doc = parseDocument(text.trim() ? text : "{}\n");
+    if (doc.errors.length) {
+      throw new Error("Invalid Hermes config.yaml: " + doc.errors[0]!.message);
+    }
+    const existingRoot = text.trim() ? doc.toJS({ maxAliasCount: 100 }) : {};
+    const rootObj = existingRoot === null ? {} : object(existingRoot, "Hermes config.yaml");
+    const existingHooks =
+      rootObj.hooks !== undefined && rootObj.hooks !== null
+        ? object(rootObj.hooks, "hooks")
+        : undefined;
+    if (!enable && !existingHooks) return;
+    let changed = false;
+    for (const legacyEvt of hermesLegacyEvents) {
+      const currentList =
+        existingHooks && Object.hasOwn(existingHooks, legacyEvt) && existingHooks[legacyEvt] != null
+          ? rows(existingHooks[legacyEvt], legacyEvt)
+          : [];
+      const kept = currentList.filter((h) => !managedHook(h, host));
+      if (kept.length !== currentList.length) {
+        changed = true;
+        if (kept.length > 0) doc.setIn(["hooks", legacyEvt], kept);
+        else doc.deleteIn(["hooks", legacyEvt]);
+      }
+    }
+    for (const evt of hermesEvents) {
+      const currentList =
+        existingHooks && Object.hasOwn(existingHooks, evt) && existingHooks[evt] != null
+          ? rows(existingHooks[evt], evt)
+          : [];
+      const kept = currentList.filter((h) => !managedHook(h, host));
+      if (enable) {
+        const nextEntry: Record<string, unknown> = {
+          command: cmd,
+          ...(evt === "pre_tool_call" ? { matcher: spec.subagentToolMatcher } : {}),
+          timeout: 5,
+        };
+        const nextList = [...kept, nextEntry];
+        if (JSON.stringify(currentList) !== JSON.stringify(nextList)) {
+          doc.setIn(["hooks", evt], nextList);
+          changed = true;
+        }
+      } else if (kept.length !== currentList.length) {
+        changed = true;
+        if (kept.length > 0) doc.setIn(["hooks", evt], kept);
+        else doc.deleteIn(["hooks", evt]);
+      }
+    }
+    if (!enable && changed) {
+      const afterHooks = doc.getIn(["hooks"]) as { items?: unknown[] } | undefined;
+      if (afterHooks && Array.isArray(afterHooks.items) && afterHooks.items.length === 0) {
+        doc.deleteIn(["hooks"]);
+      }
+    }
+    if (changed) {
+      const serialized = doc.toString();
+      files.set(path, serialized.trim() ? serialized : undefined);
+    }
+    return;
+  }
   if (host === "kimi-code") {
     const rest = managedBlock(text, "routing");
     const others = rows(toml(rest).hooks ?? [], "hooks");

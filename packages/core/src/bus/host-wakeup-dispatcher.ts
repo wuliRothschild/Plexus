@@ -343,59 +343,95 @@ export class HostWakeupDispatcher {
     const selectNextBridge = async (
       pool: readonly ActiveHostBridgeRecord[],
       triedBridges: ReadonlySet<ActiveHostBridgeRecord>,
-    ): Promise<{ bridge?: ActiveHostBridgeRecord; transientError: boolean }> => {
+    ): Promise<{
+      bridge?: ActiveHostBridgeRecord;
+      transientError: boolean;
+      sawStaleDuringProbe: boolean;
+    }> => {
       const remaining = pool.filter(
         (b) => !triedBridges.has(b) && this.opts.bridges.isBridgeCurrent(b),
       );
-      if (remaining.length === 0) return { transientError: false };
+      if (remaining.length === 0) return { transientError: false, sawStaleDuringProbe: false };
       const cachedMatch = remaining.find((b) => b.sessions.has(sessionId));
-      if (cachedMatch) return { bridge: cachedMatch, transientError: false };
+      if (cachedMatch) {
+        return { bridge: cachedMatch, transientError: false, sawStaleDuringProbe: false };
+      }
       if (remaining.length === 1 && triedBridges.size === 0) {
-        return { bridge: remaining[0], transientError: false };
+        return { bridge: remaining[0], transientError: false, sawStaleDuringProbe: false };
       }
       let sawError = false;
+      let sawStaleDuringProbe = false;
       for (const cand of remaining) {
         const probe = await this.opts.bridges.resolveSessionOnBridge(
           cand,
           sessionId,
           this.fetchImpl,
         );
+        const stillCurrent = this.opts.bridges.isBridgeCurrent(cand);
+        if (!stillCurrent) {
+          sawStaleDuringProbe = true;
+        }
         if (probe === "found") {
           // Ignore stale probe results if the bridge was replaced or unregistered mid-probe (Item 6).
-          if (!this.opts.bridges.isBridgeCurrent(cand)) {
+          if (!stillCurrent) {
             continue;
           }
-          return { bridge: cand, transientError: false };
+          return { bridge: cand, transientError: false, sawStaleDuringProbe };
         }
         if (probe === "error") {
           sawError = true;
         }
       }
-      return { transientError: sawError };
+      return { transientError: sawError, sawStaleDuringProbe };
     };
 
     const triedBridges = new Set<ActiveHostBridgeRecord>();
     let liveCandidates = candidates;
-    let initialSelection = await selectNextBridge(liveCandidates, triedBridges);
+    const selectNextCurrentBridge = async (): Promise<{
+      bridge?: ActiveHostBridgeRecord;
+      transientError: boolean;
+      sawReplacement: boolean;
+    }> => {
+      let transientError = false;
+      let sawReplacement = false;
+      for (let pass = 0; pass < 3; pass += 1) {
+        liveCandidates = this.opts.bridges.listActiveBridgesForHost(ownerHost);
+        const res = await selectNextBridge(liveCandidates, triedBridges);
+        if (!isDeliveryStillFresh()) {
+          return { transientError: false, sawReplacement: false };
+        }
+        if (res.bridge) {
+          return { bridge: res.bridge, transientError: false, sawReplacement };
+        }
+        if (res.transientError) {
+          transientError = true;
+        }
+        const refreshed = this.opts.bridges.listActiveBridgesForHost(ownerHost);
+        const hasUntriedNewer = refreshed.some(
+          (b) => !triedBridges.has(b) && !liveCandidates.includes(b),
+        );
+        if (hasUntriedNewer) {
+          sawReplacement = true;
+          continue;
+        }
+        if (res.sawStaleDuringProbe) {
+          sawReplacement = true;
+        }
+        break;
+      }
+      return { transientError, sawReplacement };
+    };
+
+    const initialSelection = await selectNextCurrentBridge();
     // Re-check freshness AFTER async `/resolve-sessions` before emitting audits or posting (P0-4/P0-5).
     if (!isDeliveryStillFresh()) {
       return;
     }
-    // If all probed bridges were replaced/unregistered while resolving, re-scan live registry once (Item 6).
     if (!initialSelection.bridge) {
-      const refreshedCandidates = this.opts.bridges.listActiveBridgesForHost(ownerHost);
-      const hasNewerBridge = refreshedCandidates.some((b) => !liveCandidates.includes(b));
-      if (hasNewerBridge) {
-        liveCandidates = refreshedCandidates;
-        initialSelection = await selectNextBridge(liveCandidates, triedBridges);
-        if (!isDeliveryStillFresh()) {
-          return;
-        }
-      }
-    }
-    if (!initialSelection.bridge) {
-      if (initialSelection.transientError) {
-        const detail = `Transient failure resolving session "${sessionId}" across ${liveCandidates.length} "${ownerHost}" bridges`;
+      if (initialSelection.transientError || initialSelection.sawReplacement) {
+        const detail = initialSelection.transientError
+          ? `Transient failure resolving session "${sessionId}" across ${liveCandidates.length} "${ownerHost}" bridges`
+          : `Host "${ownerHost}" bridge generation changed while resolving "${sessionId}"; retrying`;
         this.publishAuditBestEffort({
           scope,
           type: "wakeup.retrying",
@@ -526,8 +562,7 @@ export class HostWakeupDispatcher {
         return;
       }
       if (!this.opts.bridges.isBridgeCurrent(bridge)) {
-        liveCandidates = this.opts.bridges.listActiveBridgesForHost(ownerHost);
-        const reselected = await selectNextBridge(liveCandidates, triedBridges);
+        const reselected = await selectNextCurrentBridge();
         if (!isDeliveryStillFresh()) {
           return;
         }
@@ -548,8 +583,7 @@ export class HostWakeupDispatcher {
         break;
       }
       bridge.sessions.delete(sessionId);
-      liveCandidates = this.opts.bridges.listActiveBridgesForHost(ownerHost);
-      const nextSelection = await selectNextBridge(liveCandidates, triedBridges);
+      const nextSelection = await selectNextCurrentBridge();
       if (!isDeliveryStillFresh()) {
         return;
       }
@@ -557,11 +591,17 @@ export class HostWakeupDispatcher {
         bridge = nextSelection.bridge;
         continue;
       }
-      if (nextSelection.transientError) {
+      if (
+        nextSelection.transientError ||
+        nextSelection.sawReplacement ||
+        this.opts.bridges.listActiveBridgesForHost(ownerHost).length === 0
+      ) {
         outcome = {
           ok: false,
           missing: false,
-          detail: `Transient failure verifying sibling "${ownerHost}" bridges for "${sessionId}"`,
+          detail: nextSelection.transientError
+            ? `Transient failure verifying sibling "${ownerHost}" bridges for "${sessionId}"`
+            : `Host "${ownerHost}" bridge changed generation while verifying "${sessionId}" after 410; retrying`,
         };
       }
       break;

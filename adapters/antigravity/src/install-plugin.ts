@@ -91,11 +91,20 @@ export function installAntigravityPlugin(
     }
   }
 
-  for (const dirName of ["assets", "hooks", "rules", "scripts", "sidecars"]) {
+  for (const dirName of ["assets", "hooks", "scripts", "sidecars"]) {
     const srcDir = join(pluginSourceDir, dirName);
     const dstDir = join(installedDir, dirName);
     if (existsSync(srcDir)) {
       syncDirectoryInPlace(srcDir, dstDir);
+    }
+  }
+  // Never ship or retain plugin-managed AGENTS.md rules across any host (unified zero-AGENTS.md policy).
+  const legacyRulesDir = join(installedDir, "rules");
+  if (existsSync(legacyRulesDir)) {
+    try {
+      rmSync(legacyRulesDir, { recursive: true, force: true });
+    } catch {
+      // Ignore locked handles held by an active IDE watcher.
     }
   }
 

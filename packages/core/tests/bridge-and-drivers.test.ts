@@ -988,7 +988,8 @@ describe("BridgeService unified L1 orchestration & PlexusDaemon integration", ()
     expect(existsSync(join(fakeUserHome, ".zcode", "cli", "config.json"))).toBe(true);
     expect(existsSync(join(fakeUserHome, ".dsh", "cordis.patch.yml"))).toBe(true);
     expect(existsSync(join(fakeUserHome, ".kimi-code", "config.toml"))).toBe(true);
-    expect(existsSync(join(fakeUserHome, ".hermes", "hooks.json"))).toBe(true);
+    expect(existsSync(join(fakeUserHome, ".hermes", "config.yaml"))).toBe(true);
+    expect(existsSync(join(fakeUserHome, ".hermes", "hooks.json"))).toBe(false);
     expect(existsSync(join(fakeUserHome, ".claude", "settings.json"))).toBe(true);
 
     const claudeSettings = JSON.parse(readFileSync(join(fakeUserHome, ".claude", "settings.json"), "utf8")) as {

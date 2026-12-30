@@ -514,13 +514,26 @@ export function registerWorkflowRoutes(
           });
           return true;
         }
-        const handle = await service.launch({
-          ...body,
-          cwd: effectiveCwd,
-          ...(binding.ownerHost ? { ownerHost: binding.ownerHost } : {}),
-          ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
-        });
-        ctx.sendJson(202, { runId: handle.runId, status: "running" });
+        try {
+          const handle = await service.launch({
+            ...body,
+            cwd: effectiveCwd,
+            ...(binding.ownerHost ? { ownerHost: binding.ownerHost } : {}),
+            ...(binding.parentSessionId ? { parentSessionId: binding.parentSessionId } : {}),
+          });
+          ctx.sendJson(202, { runId: handle.runId, status: "running" });
+        } catch (err) {
+          const status = (err as { statusCode?: number } | null)?.statusCode;
+          if (status === 409) {
+            ctx.sendJson(409, {
+              ok: false,
+              code: "run_already_running",
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return true;
+          }
+          throw err;
+        }
         return true;
       } finally {
         releasePendingWork();

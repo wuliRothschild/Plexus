@@ -166,7 +166,7 @@ node packages/cli/dist/index.js plugin install all
 node packages/cli/dist/index.js plugin status
 ```
 
-`all` 处理已有用户目录的 Codex、ZCode、Kimi Code 和 DeepSeek Harness。单独安装时，将 `all` 换成 `codex`、`zcode`、`kimi-code` 或 `dsh`。Antigravity 继续使用独立安装器。四端共用 `~/.agents/skills` 下的编排技能，每端只注册一份 MCP。安装器会保留已有服务参数。遇到同名冲突或已停用的服务时，先在宿主中核对设置。
+`all` 处理已有用户目录的 Codex、ZCode、Kimi Code、DeepSeek Harness 和 Hermes Agent。单独安装时，将 `all` 换成 `codex`、`zcode`、`kimi-code`、`dsh` 或 `hermes`。Antigravity 与 Kettu 使用对应独立安装器（`plugin install antigravity` / `plugin install kettu`）。所有宿主共用同一份 MCP 服务端（注入 `PLEXUS_HOST` 与 `NODE_USE_ENV_PROXY=0`）、同一套 CLI 以及源自 `packages/skills/skills/` 的 5 个标准编排技能（`~/.agents/skills` 与各插件镜像严格一致）。安装器会保留已有服务参数；遇到同名冲突或已停用的服务时，先在宿主中核对设置。
 
 | 宿主 | 接入位置 | 安装后检查 |
 | --- | --- | --- |
@@ -174,9 +174,10 @@ node packages/cli/dist/index.js plugin status
 | ZCode | 本地市场插件与 `~/.zcode/cli/config.json` | 运行 `zcode plugins list`、`zcode skills list` 并检查 MCP 设置。安装器也支持从已配置的 ZCode 运行时读取 CLI 入口。 |
 | Kimi Code | 通过本机回环服务安装插件，使用 `mcp.json` 和 `config.toml` | 运行 `kimi doctor config`，在会话中检查 `/plugins` 和 `/mcp`。 |
 | DeepSeek Harness | 用户级 Cordis 补丁中的路由插件和 MCP 客户端（跨平台自动发现 DSH 桌面端 CLI） | 在本机检查 `dsh --profile acp --dump-config`，确认 `plexus-routing` 和 `plexus-mcp` 各出现一次。请勿公开完整配置。 |
+| Hermes Agent | `config.yaml`（`mcp_servers.plexus`、`hooks.pre_llm_call` / `pre_tool_call`、`skills.external_dirs`） | 运行 `hermes mcp list` 与 `hermes hooks list`，确认统一 Plexus MCP 服务与运行时 Hooks 已就绪。 |
 | Kettu | 官方 Kettu 插件包（`adapters/kettu-plugin`）与回环 `HostBridgeRegistry` 桥 | 运行 `node packages/cli/dist/index.js plugin install kettu` 并在 Kettu 中加载该插件，通过 `plugin status kettu` 验证在线状态。 |
 
-如客户端缓存了工具列表，请重启客户端。三个市场插件均提供 `plexus-status` 接入指南。dsh 插件通过 Cordis 工具调用机制处理委派。路由完全通过运行时 Hooks 生效，不修改 `AGENTS.md` 或 `CLAUDE.md`；安装保留原有路由模式和宿主权限。`plugin status` 检查本地文件，实际连通性可通过调用 `plexus_providers` 的 `{"action":"harnesses"}` 验证。
+如客户端缓存了工具列表，请重启客户端。全部插件均镜像同一份 `packages/skills/skills/` 五大标准技能。路由完全通过运行时 Hooks 生效，在任何宿主中均不创建或修改 `AGENTS.md` / `CLAUDE.md`；安装保留原有路由模式和宿主权限。`plugin status` 检查本地文件，实际连通性可通过调用 `plexus_providers` 的 `{"action":"harnesses"}` 验证。
 
 运行 `node packages/cli/dist/index.js routing disable <宿主>` 可停用路由，用 `routing sync <宿主>` 恢复。完全移除时，在宿主插件管理器中卸载插件，并单独移除 Plexus MCP 服务。dsh 可从 `cordis.patch.yml` 移除 `plexus-mcp` 插入项。其他宿主仍在使用时请保留共享技能。
 

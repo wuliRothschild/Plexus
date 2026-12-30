@@ -338,6 +338,7 @@ function createSequenceCapturingJournal(
 export class WorkflowRunService {
   readonly hub: SavedWorkflowHub;
   private readonly activeRuns = new Map<string, ActiveRunControl>();
+  private readonly startingRunIds = new Set<string>();
   private readonly amendingPredecessors = new Set<string>();
   private readonly runGraphs = new Map<string, CreateWorkflowCausalityGraph>();
   private liveProjectionState: WorkflowRunsState = { revision: 0, runs: [] };
@@ -2462,6 +2463,21 @@ export class WorkflowRunService {
     onCommitSuccession?: (runId: string) => void;
     onStartupConfirmed?: () => void;
   }): Promise<LaunchedWorkflowHandle> {
+    if (this.activeRuns.has(params.runId) || this.startingRunIds.has(params.runId)) {
+      const err = new Error(`Workflow run "${params.runId}" is already running`) as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 409;
+      throw err;
+    }
+    this.startingRunIds.add(params.runId);
+    let releasedStarting = false;
+    const releaseStarting = () => {
+      if (releasedStarting) return;
+      releasedStarting = true;
+      this.startingRunIds.delete(params.runId);
+    };
+
     const abortController = new AbortController();
     const { journal: wrappedJournal, lookupStored } = createSequenceCapturingJournal(
       this.daemon.journal,
@@ -2469,48 +2485,51 @@ export class WorkflowRunService {
     let insideStartupTx = false;
     const bufferedStartupCallbacks: Array<() => void> = [];
 
-    this.liveProjectionState = seedLiveProjectionFromJournal(
-      this.liveProjectionState,
-      params.runId,
-      this.daemon.journal,
-      DEFAULT_WORKFLOW_CONCURRENCY,
-      {
-        hasSession: (sid) => !this.daemon.db.isOpen || Boolean(this.daemon.sessions.get(sid)),
-      },
-    );
-
-    const controlRecord: ActiveRunControl = {
-      runId: params.runId,
-      abortController,
-      settled: Promise.resolve({ status: "completed", artifact: undefined }),
-      currentScriptText: params.scriptText,
-      subagentModel: params.subagentModel,
-      ownerHost: params.ownerHost,
-      parentSessionId: params.parentSessionId,
-      ownerLabel: params.ownerLabel,
-    };
-
-    // Reliable launch confirmation barrier (Codex P1-6):
-    // Resolves strictly AFTER `new WorkflowEngine(...)` commits `dwf_run` and binds control.
-    // Rejects BEFORE registering `activeRuns` or publishing `started` if driver/engine init fails.
-    let resolveRunReady!: () => void;
-    let rejectRunReady!: (err: unknown) => void;
-    let runReadySettled = false;
-    const runReadyPromise = new Promise<void>((res, rej) => {
-      resolveRunReady = () => {
-        if (runReadySettled) return;
-        runReadySettled = true;
-        res();
-      };
-      rejectRunReady = (err) => {
-        if (runReadySettled) return;
-        runReadySettled = true;
-        rej(err);
-      };
-    });
-
+    let settled!: Promise<RunSettlement>;
     let runSettled = false;
-    const settled = runWorkflowScript({
+    let controlRecord!: ActiveRunControl;
+    try {
+      this.liveProjectionState = seedLiveProjectionFromJournal(
+        this.liveProjectionState,
+        params.runId,
+        this.daemon.journal,
+        DEFAULT_WORKFLOW_CONCURRENCY,
+        {
+          hasSession: (sid) => !this.daemon.db.isOpen || Boolean(this.daemon.sessions.get(sid)),
+        },
+      );
+
+      controlRecord = {
+        runId: params.runId,
+        abortController,
+        settled: Promise.resolve({ status: "completed", artifact: undefined }),
+        currentScriptText: params.scriptText,
+        subagentModel: params.subagentModel,
+        ownerHost: params.ownerHost,
+        parentSessionId: params.parentSessionId,
+        ownerLabel: params.ownerLabel,
+      };
+
+      // Reliable launch confirmation barrier (Codex P1-6):
+      // Resolves strictly AFTER `new WorkflowEngine(...)` commits `dwf_run` and binds control.
+      // Rejects BEFORE registering `activeRuns` or publishing `started` if driver/engine init fails.
+      let resolveRunReady!: () => void;
+      let rejectRunReady!: (err: unknown) => void;
+      let runReadySettled = false;
+      const runReadyPromise = new Promise<void>((res, rej) => {
+        resolveRunReady = () => {
+          if (runReadySettled) return;
+          runReadySettled = true;
+          res();
+        };
+        rejectRunReady = (err) => {
+          if (runReadySettled) return;
+          runReadySettled = true;
+          rej(err);
+        };
+      });
+
+      settled = runWorkflowScript({
       runId: params.runId,
       scriptText: params.scriptText,
       lowered: params.compiled.loweredJs,
@@ -2679,7 +2698,9 @@ export class WorkflowRunService {
       (settlement) => {
         runSettled = true;
         resolveRunReady();
-        this.activeRuns.delete(params.runId);
+        if (this.activeRuns.get(params.runId) === controlRecord) {
+          this.activeRuns.delete(params.runId);
+        }
         if (this.daemon.db.isOpen) {
           const finalState = this.getLiveRunState(params.runId);
           const stillWaitingHole = finalState?.holes?.some((h) => h.state === "waiting") ?? false;
@@ -2731,21 +2752,25 @@ export class WorkflowRunService {
       },
       (err) => {
         runSettled = true;
-        this.activeRuns.delete(params.runId);
+        if (this.activeRuns.get(params.runId) === controlRecord) {
+          this.activeRuns.delete(params.runId);
+        }
         rejectRunReady(err);
         throw err;
       },
     );
 
-    // Prevent unhandled rejection while awaiting runReadyPromise.
-    settled.catch(() => {});
+      // Prevent unhandled rejection while awaiting runReadyPromise.
+      settled.catch(() => {});
 
-    // Wait for atomic startup transaction & control binding BEFORE registering activeRuns or emitting `started`.
-    await runReadyPromise;
-
-    controlRecord.settled = settled;
-    if (!runSettled) {
-      this.activeRuns.set(params.runId, controlRecord);
+      // Wait for atomic startup transaction & control binding BEFORE registering activeRuns or emitting `started`.
+      await runReadyPromise;
+      controlRecord.settled = settled;
+      if (!runSettled) {
+        this.activeRuns.set(params.runId, controlRecord);
+      }
+    } finally {
+      releaseStarting();
     }
     params.onStartupConfirmed?.();
 

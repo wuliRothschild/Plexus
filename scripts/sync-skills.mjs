@@ -16,6 +16,7 @@ const canonicalRoot = join(repoRoot, "packages", "skills", "skills");
 const mirrorRoots = [
   join(repoRoot, "adapters", "antigravity", "plugin", "skills"),
   join(repoRoot, "adapters", "kettu-plugin", "skills"),
+  join(repoRoot, "adapters", "hosts", "plugins", "plexus", "skills"),
 ];
 const checkOnly = process.argv.includes("--check");
 

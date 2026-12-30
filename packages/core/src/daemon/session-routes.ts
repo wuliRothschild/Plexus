@@ -1446,65 +1446,70 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         return true;
       }
 
-      const active = activeTurns.get(sessionId);
-      if (active) {
-        active.abortController.abort();
-        activeTurns.delete(sessionId);
-      }
-
-      const adapter = daemon.getAdapterForSession(sessionId, metaRow.session.harnessId);
-      if (adapter) {
-        await adapter.runtime.cancelSession(sessionId).catch(() => {});
-        if (adapter.runtime.terminateSession) {
-          await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
+      cancellingTurnCount += 1;
+      try {
+        const active = activeTurns.get(sessionId);
+        if (active) {
+          active.abortController.abort();
+          activeTurns.delete(sessionId);
         }
-      }
-      daemon.unpinSessionAdapter(sessionId);
 
-      daemon.interactions.cancelBySession(sessionId);
-      daemon.gateway.revokeSessionById(sessionId);
-
-      // Cancel and remove bridge task rows if this session belongs to a bridged subagent.
-      await daemon.bridge.deleteTaskBySession(sessionId).catch(() => {});
-
-      // Strictly only delete isolated native session artifacts & runtime patches owned by Plexus;
-      // NEVER touch user native sessions.
-      if (metaRow.metadata.plexusOwnedNativeSession === true) {
-        cleanupPlexusOwnedNativeSessionArtifacts({
-          harnessId: metaRow.session.harnessId,
-          nativeSessionId: metaRow.session.nativeSessionId,
-          sessionId,
-          plexusOwnedNativeSession: true,
-          harnessStateDir: daemon.paths.harnessStateDir,
-        });
-      }
-
-      // Remove staged session attachment files strictly confined inside sessionAttachmentsDir.
-      const attachBase = resolve(daemon.paths.sessionAttachmentsDir);
-      const safeScopeSegment = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
-      if (safeScopeSegment) {
-        const scopeDir = resolve(join(attachBase, safeScopeSegment));
-        const rel = relative(attachBase, scopeDir);
-        if (rel && !rel.startsWith("..") && !isAbsolute(rel) && existsSync(scopeDir)) {
-          try {
-            rmSync(scopeDir, { recursive: true, force: true });
-          } catch {
-            // Best-effort attachment directory cleanup.
+        const adapter = daemon.getAdapterForSession(sessionId, metaRow.session.harnessId);
+        if (adapter) {
+          await adapter.runtime.cancelSession(sessionId).catch(() => {});
+          if (adapter.runtime.terminateSession) {
+            await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
           }
         }
+        daemon.unpinSessionAdapter(sessionId);
+
+        daemon.interactions.cancelBySession(sessionId);
+        daemon.gateway.revokeSessionById(sessionId);
+
+        // Cancel and remove bridge task rows if this session belongs to a bridged subagent.
+        await daemon.bridge.deleteTaskBySession(sessionId).catch(() => {});
+
+        // Strictly only delete isolated native session artifacts & runtime patches owned by Plexus;
+        // NEVER touch user native sessions.
+        if (metaRow.metadata.plexusOwnedNativeSession === true) {
+          cleanupPlexusOwnedNativeSessionArtifacts({
+            harnessId: metaRow.session.harnessId,
+            nativeSessionId: metaRow.session.nativeSessionId,
+            sessionId,
+            plexusOwnedNativeSession: true,
+            harnessStateDir: daemon.paths.harnessStateDir,
+          });
+        }
+
+        // Remove staged session attachment files strictly confined inside sessionAttachmentsDir.
+        const attachBase = resolve(daemon.paths.sessionAttachmentsDir);
+        const safeScopeSegment = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+        if (safeScopeSegment) {
+          const scopeDir = resolve(join(attachBase, safeScopeSegment));
+          const rel = relative(attachBase, scopeDir);
+          if (rel && !rel.startsWith("..") && !isAbsolute(rel) && existsSync(scopeDir)) {
+            try {
+              rmSync(scopeDir, { recursive: true, force: true });
+            } catch {
+              // Best-effort attachment directory cleanup.
+            }
+          }
+        }
+
+        daemon.transcripts.deleteBySession(sessionId);
+        const deleted = daemon.sessions.delete(sessionId);
+        daemon.bus.publish({
+          scope: metaRow.scopeId || `session:${sessionId}`,
+          type: "session.deleted",
+          senderId: sessionId,
+          payload: { sessionId },
+        });
+
+        ctx.sendJson(200, { ok: true, deleted, sessionId });
+        return true;
+      } finally {
+        cancellingTurnCount = Math.max(0, cancellingTurnCount - 1);
       }
-
-      daemon.transcripts.deleteBySession(sessionId);
-      const deleted = daemon.sessions.delete(sessionId);
-      daemon.bus.publish({
-        scope: metaRow.scopeId || `session:${sessionId}`,
-        type: "session.deleted",
-        senderId: sessionId,
-        payload: { sessionId },
-      });
-
-      ctx.sendJson(200, { ok: true, deleted, sessionId });
-      return true;
     }
 
     return false;

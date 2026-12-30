@@ -15,6 +15,8 @@ const HOST_CADENCE: Record<string, string> = {
     "Use `plexus wait` to block without consuming cursors, then collect exact-once updates via `plexus inbox`.",
   hermes:
     "Use `plexus wait` to block without consuming cursors, then collect exact-once updates via `plexus inbox`.",
+  kettu:
+    "Use `plexus_bridge` / `plexus_workflow` (passing `ownerHost: \"kettu\"` and your Kettu session ID from `get_session`), or run `plexus wait` / `plexus inbox` in a shell.",
   opencode:
     "Use `plexus wait` to block without consuming cursors, then collect exact-once updates via `plexus inbox`.",
 };

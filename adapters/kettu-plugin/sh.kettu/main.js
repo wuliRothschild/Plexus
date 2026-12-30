@@ -1282,7 +1282,7 @@ kettu.on("action.run", async (req) => {
 });
 
 // Exported Agent Tools (permission: "tools")
-exports.plexus_kettu_status = async () => ({
+exports.status = async () => ({
   ok: true,
   hostKind: "kettu",
   version: PLUGIN_VERSION,
@@ -1296,7 +1296,7 @@ exports.plexus_kettu_status = async () => ({
   lastError: regState.lastError,
 });
 
-exports.plexus_kettu_sync_sessions = async () => {
+exports.sync_sessions = async () => {
   const ok = await syncWithDaemon({ forceRegister: true });
   return {
     ok,

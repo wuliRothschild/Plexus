@@ -1,10 +1,12 @@
 {
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
   "mcpServers": {
     "plexus": {
       "type": "stdio",
       "command": "node",
       "args": ["${PLUGIN_ROOT}/scripts/plexus-mcp.mjs"],
       "env": {
+        "PLEXUS_HOST": "kettu",
         "KETTU_MCP_SESSION": "1",
         "NODE_USE_ENV_PROXY": "0"
       }

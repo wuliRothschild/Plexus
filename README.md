@@ -166,7 +166,7 @@ node packages/cli/dist/index.js plugin install all
 node packages/cli/dist/index.js plugin status
 ```
 
-`all` selects existing Codex, ZCode, Kimi Code, and DeepSeek Harness user profiles. To install one, replace `all` with `codex`, `zcode`, `kimi-code`, or `dsh`. Antigravity has its own installer. Each host uses a single MCP server and the same playbooks in `~/.agents/skills`. Existing server options are preserved. Resolve conflicts or disabled entries in the host before retrying.
+`all` selects existing Codex, ZCode, Kimi Code, DeepSeek Harness, and Hermes Agent user profiles. To install one, replace `all` with `codex`, `zcode`, `kimi-code`, `dsh`, or `hermes`. Antigravity and Kettu have their own installers (`plugin install antigravity` / `plugin install kettu`). All hosts share one canonical MCP server (`packages/mcp/dist/index.js` with `PLEXUS_HOST` and `NODE_USE_ENV_PROXY=0`), one unified CLI, and the exact same 5 playbooks from `packages/skills/skills/` (`~/.agents/skills` + plugin mirrors). Existing server options are preserved. Resolve conflicts or disabled entries in the host before retrying.
 
 | Host | Native registration | Check after installing |
 | --- | --- | --- |
@@ -174,9 +174,10 @@ node packages/cli/dist/index.js plugin status
 | ZCode | Local marketplace plugin and `~/.zcode/cli/config.json` | Check `zcode plugins list`, `zcode skills list` and the MCP settings. The installer also accepts the CLI entry from the configured ZCode harness. |
 | Kimi Code | Local plugin via the loopback server, `mcp.json` and `config.toml` | Run `kimi doctor config`, then check `/plugins` and `/mcp`. |
 | DeepSeek Harness | Cordis middleware and MCP client in the user patch (auto-discovers Desktop App CLI across Windows/macOS/Linux) | Check `dsh --profile acp --dump-config` locally for one `plexus-routing` and one `plexus-mcp`. Keep profile overrides private. |
+| Hermes Agent | `config.yaml` (`mcp_servers.plexus`, `hooks.pre_llm_call` / `pre_tool_call`, `skills.external_dirs`) | Run `hermes mcp list` and `hermes hooks list` to confirm the unified Plexus MCP server and runtime hooks. |
 | Kettu | Official Kettu plugin bundle (`adapters/kettu-plugin`) via loopback `HostBridgeRegistry` | Run `node packages/cli/dist/index.js plugin install kettu`, load `adapters/kettu-plugin` in Kettu, and verify with `plugin status kettu`. |
 
-Restart clients that cache their tool list. The marketplace plugins provide the `plexus-status` connection guide. In DSH the plugin handles delegation through the Cordis tool pipeline. Routing follows the saved mode strictly through runtime hooks without modifying `AGENTS.md` or `CLAUDE.md`. Installation leaves that choice and host permissions unchanged. The status command checks files. To check the running service, call `plexus_providers` with `{"action":"harnesses"}`.
+Restart clients that cache their tool list. All bundled plugins mirror the exact same 5 canonical skills from `packages/skills/skills/`. Routing follows the saved mode strictly through runtime hooks without creating or modifying `AGENTS.md` or `CLAUDE.md` in any host. Installation leaves that choice and host permissions unchanged. The status command checks files. To check the running service, call `plexus_providers` with `{"action":"harnesses"}`.
 
 To disable routing, run `node packages/cli/dist/index.js routing disable <host>`. Use `routing sync <host>` to restore it. Remove the companion in the host's plugin manager and remove the Plexus MCP entry separately when no longer needed. DSH users can remove the `plexus-mcp` insertion from `cordis.patch.yml`. Keep the shared skills while other hosts use them.
 

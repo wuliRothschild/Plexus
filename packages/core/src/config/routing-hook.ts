@@ -1,4 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   PersistedAppSettingsSchema,
   defaultPersistedAppSettings,
@@ -13,6 +15,8 @@ export interface RoutingHookInput {
   tool_name?: string;
   tool_input?: Record<string, unknown>;
   last_user_input?: string;
+  session_id?: string;
+  extra?: Record<string, unknown>;
   conversationId?: string;
   lastUserInput?: string;
   cwd?: string;
@@ -21,6 +25,169 @@ export interface RoutingHookInput {
     name?: string;
     args?: Record<string, unknown>;
   };
+}
+
+interface RecordedTurnIntent {
+  explicitNative: boolean;
+  explicitPlexus: boolean;
+  updatedAt: number;
+  turnId?: string;
+}
+
+const TURN_INTENT_TTL_MS = 30 * 60_000;
+const TURN_INTENT_MAX_ENTRIES = 64;
+const inMemoryTurnIntents = new Map<string, RecordedTurnIntent>();
+
+function extractUserMessageText(raw: unknown): string | undefined {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed || undefined;
+  }
+  if (Array.isArray(raw)) {
+    const parts: string[] = [];
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) {
+        parts.push(item.trim());
+      } else if (item && typeof item === "object") {
+        const text = (item as Record<string, unknown>).text;
+        if (typeof text === "string" && text.trim()) {
+          parts.push(text.trim());
+        }
+      }
+    }
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  }
+  return undefined;
+}
+
+function turnIntentFilePath(paths: PlexusPaths, key: string): string {
+  const hash = createHash("sha256").update(key).digest("hex").slice(0, 24);
+  return join(paths.homeDir, "hook-turn-intent", `${hash}.json`);
+}
+
+function pruneTurnIntentDir(dir: string, cutoff: number): void {
+  try {
+    const entries = readdirSync(dir)
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => {
+        const full = join(dir, name);
+        try {
+          return { full, mtimeMs: statSync(full).mtimeMs };
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((e): e is { full: string; mtimeMs: number } => Boolean(e));
+    if (entries.length <= TURN_INTENT_MAX_ENTRIES && entries.every((e) => e.mtimeMs >= cutoff)) {
+      return;
+    }
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (let i = 0; i < entries.length; i += 1) {
+      if (i >= TURN_INTENT_MAX_ENTRIES || entries[i]!.mtimeMs < cutoff) {
+        try {
+          unlinkSync(entries[i]!.full);
+        } catch {
+          // Ignore concurrent unlink by another hook process.
+        }
+      }
+    }
+  } catch {
+    // Best-effort pruning only.
+  }
+}
+
+function writePerKeyTurnIntent(paths: PlexusPaths, key: string, signal: RecordedTurnIntent): void {
+  const dir = join(paths.homeDir, "hook-turn-intent");
+  const filePath = turnIntentFilePath(paths, key);
+  const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(tmp, JSON.stringify(signal), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmp, filePath);
+    pruneTurnIntentDir(dir, Date.now() - TURN_INTENT_TTL_MS);
+  } catch {
+    if (existsSync(tmp)) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Ignore temp cleanup failure.
+      }
+    }
+  }
+}
+
+function readPerKeyTurnIntent(paths: PlexusPaths, key: string): RecordedTurnIntent | undefined {
+  const filePath = turnIntentFilePath(paths, key);
+  if (!existsSync(filePath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const rec = parsed as Partial<RecordedTurnIntent>;
+    if (
+      typeof rec.explicitNative === "boolean" &&
+      typeof rec.explicitPlexus === "boolean" &&
+      typeof rec.updatedAt === "number"
+    ) {
+      return rec as RecordedTurnIntent;
+    }
+  } catch {
+    // Ignore malformed or concurrently rotated file.
+  }
+  return undefined;
+}
+
+function recordTurnIntent(
+  hostId: string,
+  sessionId: string,
+  turnId: string | undefined,
+  userPrompt: string,
+  extraNativeModelTokens: readonly string[] | undefined,
+  paths?: PlexusPaths,
+): void {
+  const normalizedHost = hostId.trim().toLowerCase();
+  const signal: RecordedTurnIntent = {
+    explicitNative: isExplicitNativeHostRequest(normalizedHost, userPrompt, extraNativeModelTokens),
+    explicitPlexus: EXPLICIT_PLEXUS_RE.test(userPrompt),
+    updatedAt: Date.now(),
+    ...(turnId ? { turnId } : {}),
+  };
+  const exactKey = turnId ? `${normalizedHost}::${sessionId}::${turnId}` : undefined;
+  const latestKey = `${normalizedHost}::${sessionId}::__latest__`;
+  if (exactKey) inMemoryTurnIntents.set(exactKey, signal);
+  inMemoryTurnIntents.set(latestKey, signal);
+  while (inMemoryTurnIntents.size > TURN_INTENT_MAX_ENTRIES * 2) {
+    const oldest = inMemoryTurnIntents.keys().next().value;
+    if (oldest === undefined) break;
+    inMemoryTurnIntents.delete(oldest);
+  }
+  if (paths) {
+    // Write independent per-key atomic files so concurrent hook processes never overwrite each other.
+    if (exactKey) writePerKeyTurnIntent(paths, exactKey, signal);
+    writePerKeyTurnIntent(paths, latestKey, signal);
+  }
+}
+
+function lookupTurnIntent(
+  hostId: string,
+  sessionId: string,
+  turnId: string | undefined,
+  paths?: PlexusPaths,
+): RecordedTurnIntent | undefined {
+  const normalizedHost = hostId.trim().toLowerCase();
+  const key = turnId
+    ? `${normalizedHost}::${sessionId}::${turnId}`
+    : `${normalizedHost}::${sessionId}::__latest__`;
+  const cutoff = Date.now() - TURN_INTENT_TTL_MS;
+  const mem = inMemoryTurnIntents.get(key);
+  if (mem && mem.updatedAt >= cutoff) return mem;
+  if (paths) {
+    const disk = readPerKeyTurnIntent(paths, key);
+    if (disk && disk.updatedAt >= cutoff) {
+      inMemoryTurnIntents.set(key, disk);
+      return disk;
+    }
+  }
+  return undefined;
 }
 
 export interface PreToolUseHookOutput {
@@ -63,7 +230,7 @@ const HOST_NATIVE_SIGNALS: Record<string, readonly RegExp[]> = {
   dsh: [/\bdsh\b/i, /\bdeepseek\b/i],
   zcode: [/\bzcode\b/i],
   "kimi-code": [/\bkimi\b/i, /\bmoonshot\b/i],
-  hermes: [/\bhermes\b/i],
+  hermes: [/\bhermes\b/i, /原生\s*(hermes|子代理)/i],
   opencode: [/\bopencode\b/i],
 };
 
@@ -144,6 +311,7 @@ export function evaluatePreToolUseHook(
     hostId: string;
     extraNativeModelTokens?: readonly string[];
     env?: NodeJS.ProcessEnv;
+    recordedTurnIntent?: { explicitNative: boolean; explicitPlexus: boolean };
   },
 ): PreToolUseHookOutput {
   if (opts.env?.PLEXUS_BRIDGE_TASK_ID?.trim()) {
@@ -166,13 +334,14 @@ export function evaluatePreToolUseHook(
     }
   }
 
-  const userPrompt = input.lastUserInput ?? "";
-  const explicitlyAskedPlexus = EXPLICIT_PLEXUS_RE.test(userPrompt);
-  if (
-    !explicitlyAskedPlexus &&
-    policy.mode === "plexus_default" &&
-    isExplicitNativeHostRequest(opts.hostId, userPrompt, opts.extraNativeModelTokens)
-  ) {
+  const userPrompt = input.lastUserInput?.trim() ?? "";
+  const explicitlyAskedPlexus = userPrompt
+    ? EXPLICIT_PLEXUS_RE.test(userPrompt)
+    : Boolean(opts.recordedTurnIntent?.explicitPlexus);
+  const explicitlyAskedNative = userPrompt
+    ? isExplicitNativeHostRequest(opts.hostId, userPrompt, opts.extraNativeModelTokens)
+    : Boolean(opts.recordedTurnIntent?.explicitNative);
+  if (!explicitlyAskedPlexus && policy.mode === "plexus_default" && explicitlyAskedNative) {
     return { decision: "allow" };
   }
 
@@ -235,9 +404,10 @@ export function evaluateRoutingHookPayload(
     extraNativeModelTokens?: readonly string[];
   },
 ): Record<string, unknown> {
-  const settings = readPersistedSettingsOffline(opts.paths, opts.env);
+  const resolvedPaths = opts.paths ?? resolvePlexusPaths({ env: opts.env });
+  const settings = readPersistedSettingsOffline(resolvedPaths, opts.env);
   if (input.hook_event_name) {
-    return nativeHookResponse(input, settings.subagentRouting, opts);
+    return nativeHookResponse(input, settings.subagentRouting, { ...opts, paths: resolvedPaths });
   }
   const policy = settings.subagentRouting;
   const eventName = input.hookEventName?.trim() ?? "";
@@ -263,6 +433,7 @@ export function nativeHookResponse(
     hostId: string;
     extraNativeModelTokens?: readonly string[];
     env?: NodeJS.ProcessEnv;
+    paths?: PlexusPaths;
   },
 ): Record<string, unknown> {
   const hookEventName = input.hook_event_name;
@@ -271,16 +442,67 @@ export function nativeHookResponse(
       ?.systemMessage.systemMessage;
     return additionalContext ? { hookSpecificOutput: { hookEventName, additionalContext } } : {};
   }
-  if (hookEventName !== "PreToolUse") return {};
+  if (hookEventName === "pre_llm_call") {
+    if (opts.env?.PLEXUS_BRIDGE_TASK_ID?.trim()) return {};
+    const sessionId = typeof input.session_id === "string" ? input.session_id.trim() : "";
+    const turnId =
+      typeof input.extra?.turn_id === "string" && input.extra.turn_id.trim()
+        ? input.extra.turn_id.trim()
+        : undefined;
+    const userPrompt =
+      input.last_user_input ??
+      input.lastUserInput ??
+      extractUserMessageText(input.extra?.user_message);
+    if (sessionId && userPrompt !== undefined) {
+      recordTurnIntent(
+        opts.hostId,
+        sessionId,
+        turnId,
+        userPrompt,
+        opts.extraNativeModelTokens,
+        opts.paths,
+      );
+    }
+    // Preserve first-turn injection semantics matching SessionStart on other hosts;
+    // Hermes `on_session_start` discards return values whereas `pre_llm_call` injects `{ context }`.
+    if (input.extra?.is_first_turn === false) {
+      return {};
+    }
+    const additionalContext = evaluateSessionStartHook(policy, { env: opts.env }).injectSteps?.[0]
+      ?.systemMessage.systemMessage;
+    return additionalContext ? { context: additionalContext } : {};
+  }
+  if (hookEventName !== "PreToolUse" && hookEventName !== "pre_tool_call") return {};
+  const directPrompt =
+    input.last_user_input ??
+    input.lastUserInput ??
+    extractUserMessageText(input.extra?.user_message);
+  let recordedTurnIntent: RecordedTurnIntent | undefined;
+  if (!directPrompt && hookEventName === "pre_tool_call") {
+    const sessionId = typeof input.session_id === "string" ? input.session_id.trim() : "";
+    const turnId =
+      typeof input.extra?.turn_id === "string" && input.extra.turn_id.trim()
+        ? input.extra.turn_id.trim()
+        : undefined;
+    if (sessionId) {
+      recordedTurnIntent = lookupTurnIntent(opts.hostId, sessionId, turnId, opts.paths);
+    }
+  }
   const decision = evaluatePreToolUseHook(
     {
-      lastUserInput: input.last_user_input ?? input.lastUserInput,
+      lastUserInput: directPrompt,
       toolCall: { name: input.tool_name, args: input.tool_input },
     },
     policy,
-    opts,
+    { ...opts, ...(recordedTurnIntent ? { recordedTurnIntent } : {}) },
   );
   if (decision.decision !== "deny") return {};
+  if (hookEventName === "pre_tool_call") {
+    return {
+      action: "block",
+      message: decision.reason ?? "Delegate through Plexus.",
+    };
+  }
   return {
     hookSpecificOutput: {
       hookEventName,

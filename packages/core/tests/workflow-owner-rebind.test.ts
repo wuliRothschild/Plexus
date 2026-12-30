@@ -1484,5 +1484,47 @@ describe("v0.1.6 Hot Workflow Owner Rebinding & Single-Flight Pending Approvals"
       },
     });
     expect(countOutboxForHole()).toBe(3);
+
+    // 4. Codex A9 (duplicate runId launch): Launching a duplicate `runId` while run R is already active
+    // MUST return 409 and MUST NOT delete R's active control record (`stop(R)` remains true & activeWorkCount >= 1).
+    const dupRunId = "dwfrun_dup_guard_test";
+    const holdScript = `const a = agent("DupWorker"); const out = await a.ask("hold"); return out;`;
+    const firstLaunchRes = await fetch(`${conn.url}/api/workflows/launch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${conn.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        runId: dupRunId,
+        scriptText: holdScript,
+        cwd: root,
+        ownerHost: "kettu",
+        parentSessionId: "kettu-r4-full",
+        confirmed: true,
+      }),
+    });
+    expect(firstLaunchRes.status).toBe(202);
+    expect(daemon.getActiveWorkCount()).toBeGreaterThanOrEqual(1);
+
+    const dupLaunchRes = await fetch(`${conn.url}/api/workflows/launch`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${conn.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        runId: dupRunId,
+        scriptText: holdScript,
+        cwd: root,
+        ownerHost: "kettu",
+        parentSessionId: "kettu-r4-full",
+        confirmed: true,
+      }),
+    });
+    expect(dupLaunchRes.status).toBe(409);
+    expect(daemon.getActiveWorkCount()).toBeGreaterThanOrEqual(1);
+    const stopped = await workflows.stop(dupRunId, "user");
+    expect(stopped).toBe(true);
   });
 });

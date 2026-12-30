@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
   HarnessRegistryStore,
+  expandHostHomePath,
   inspectRegistration,
   installableHosts,
   localPluginId,
@@ -99,7 +100,7 @@ async function installKimi(env: NodeJS.ProcessEnv) {
 }
 
 async function installPlugin(host: InstallableHost, env: NodeJS.ProcessEnv, paths: PlexusPaths) {
-  if (host === "dsh") return; // The Cordis middleware is installed with routing.
+  if (host === "dsh" || host === "hermes") return; // Managed natively via Cordis / config.yaml registration.
   if (host === "kimi-code") return installKimi(env);
   if (host === "codex") {
     const resolved = resolvePluginHostCommand("codex", env);
@@ -140,14 +141,17 @@ export async function nativePlugins(
   if (!selected.length) throw new Error("Unsupported plugin target: " + target);
   const results = [];
   for (const host of selected) {
+    const homeDir = homedir();
     const override = host === "codex" ? env.CODEX_HOME : host === "kimi-code" ? env.KIMI_CODE_HOME :
-      host === "dsh" ? env.DSH_HOME : undefined;
+      host === "dsh" ? env.DSH_HOME : host === "hermes" ? env.HERMES_HOME : undefined;
     const opts: RegistrationOptions = {
       host, cliEntry: join(root, "packages/cli/dist/index.js"), mcpEntry: join(root, "packages/mcp/dist/index.js"),
-      skills: listBundledSkills(), env, homeDir: homedir(),
+      skills: listBundledSkills(), env, homeDir,
     };
     const before = inspectRegistration(opts);
-    if (override && resolve(override) !== resolve(before.root)) {
+    const normCmp = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+    const resolvedOverride = override?.trim() ? expandHostHomePath(override, homeDir, env) : undefined;
+    if (resolvedOverride && normCmp(resolvedOverride) !== normCmp(before.root)) {
       throw new Error(host + " uses an alternate home. Run from the user profile to manage global registration.");
     }
     if (target === "all" && !existsSync(before.root)) continue;

@@ -87,7 +87,14 @@ function buildMcpCallerHeaders(env: NodeJS.ProcessEnv = process.env): Record<str
     if (kettuSessionId) {
       headers["X-Plexus-Caller"] = `kettu:${kettuSessionId}`;
     }
-  } else if (env.ANTIGRAVITY_CONVERSATION_ID?.trim() || env.ANTIGRAVITY_LS_ADDRESS?.trim()) {
+    return headers;
+  }
+  const explicitHost = env.PLEXUS_HOST?.trim().toLowerCase();
+  if (explicitHost) {
+    headers["X-Plexus-Caller-Host"] = explicitHost;
+    return headers;
+  }
+  if (env.ANTIGRAVITY_CONVERSATION_ID?.trim() || env.ANTIGRAVITY_LS_ADDRESS?.trim()) {
     headers["X-Plexus-Caller-Host"] = "antigravity";
   }
   return headers;

@@ -4,6 +4,7 @@
       "command": "node",
       "args": ["./scripts/plexus-mcp.mjs"],
       "env": {
+        "PLEXUS_HOST": "antigravity",
         "NODE_USE_ENV_PROXY": "0"
       }
     }

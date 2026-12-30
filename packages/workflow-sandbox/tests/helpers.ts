@@ -3,9 +3,10 @@
  * → 引擎核心 → AutoDriver。整条 phase-1 管线（短一个真模型）都在这里跑通。
  */
 
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { afterAll } from "vitest";
 import {
   InMemoryJournalStore,
   buildAskSpecs,
@@ -62,6 +63,15 @@ const DEFAULT_CAPS: Caps = { maxConcurrency: 16 };
  * 这个常量因此是每文件一份；文件内的用例串行，同名覆写无害。
  */
 export const TEST_CWD: string = mkdtempSync(join(tmpdir(), "dwf-test-cwd-"));
+const cleanupTestCwd = () => {
+  try {
+    rmSync(TEST_CWD, { recursive: true, force: true });
+  } catch {
+    // Best-effort temp cleanup.
+  }
+};
+afterAll(cleanupTestCwd);
+process.once("exit", cleanupTestCwd);
 
 /** 用真实管线跑一份脚本；AutoDriver 按 opts 里的 asks/worldReads 自动扮演模型。 */
 export async function runScript(scriptText: string, opts: RunScriptOptions = {}): Promise<RunScriptResult> {

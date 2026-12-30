@@ -3,7 +3,8 @@
   "name": "plexus-kettu-bridge",
   "displayName": "Plexus Bridge",
   "version": "0.1.6",
-  "description": "Connects Kettu to your local Plexus daemon over loopback so workflow holes, escalations, and completion wake the owning Kettu session reliably without leaving your computer.",
+  "license": "Apache-2.0",
+  "description": "Bridge Kettu sessions with local Plexus over loopback.",
   "extensions": {
     "sh.kettu": {
       "format": 1,
@@ -15,8 +16,8 @@
         "zh-CN": "Plexus 多宿主唤醒桥接"
       },
       "description": {
-        "en": "Registers Kettu with your local Plexus daemon over loopback (127.0.0.1) to sync session descriptors and deliver workflow wakeups back to the owning Kettu session.",
-        "zh-CN": "通过本机回环地址将 Kettu 注册到 Plexus 守护进程，实时同步会话目录并将工作流待填节点、求助与完成通知精准唤醒到归属的 Kettu 会话。"
+        "en": "Bridge Kettu sessions with local Plexus over loopback.",
+        "zh-CN": "本机回环桥接 Kettu 与 Plexus，同步会话并精准唤醒。"
       },
       "permissions": [
         "sessions.summary",
@@ -34,13 +35,7 @@
         "session.turnEnded",
         "session.renamed",
         "session.archived",
-        "session.unarchived",
-        "settings.changed",
-        "background.wake",
-        "network.request",
-        "view.data",
-        "view.action",
-        "action.run"
+        "session.unarchived"
       ],
       "background": {
         "start": true,
@@ -86,22 +81,12 @@
       ],
       "tools": [
         {
-          "name": "plexus_kettu_status",
-          "description": "Inspect the live Kettu <-> Plexus wakeup bridge registration state, daemon URL, and synchronized session count.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
+          "name": "status",
+          "description": "Inspect the live Kettu <-> Plexus wakeup bridge registration state, daemon URL, and synchronized session count."
         },
         {
-          "name": "plexus_kettu_sync_sessions",
-          "description": "Immediately resynchronize active Kettu session descriptors and bridge registration with the local Plexus daemon.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
+          "name": "sync_sessions",
+          "description": "Immediately resynchronize active Kettu session descriptors and bridge registration with the local Plexus daemon."
         }
       ],
       "views": [

@@ -327,11 +327,15 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(wakes.some((w) => w.message.includes("kettu_only") || w.conversationId === "kettu-sess-99")).toBe(false);
   });
 
-  it("installs plugin cleanly to an external directory with resolved .plexus-paths.json and rules/AGENTS.md", () => {
+  it("installs plugin cleanly to an external directory with resolved .plexus-paths.json and zero AGENTS.md rules", () => {
     const fakePluginsRoot = mkdtempSync(join(tmpdir(), "plexus-agy-install-"));
     cleanups.push(() => rmSync(fakePluginsRoot, { recursive: true, force: true }));
 
     const targetDir = join(fakePluginsRoot, "plexus");
+    // Seed a legacy rules/AGENTS.md file to verify reinstall prunes it completely (zero-AGENTS.md policy).
+    mkdirSync(join(targetDir, "rules"), { recursive: true });
+    writeFileSync(join(targetDir, "rules", "AGENTS.md"), "# legacy", "utf8");
+
     const res = installAntigravityPlugin({ targetDir });
     expect(res.installedDir).toBe(targetDir);
     expect(res.copiedSkills).toEqual([
@@ -343,12 +347,10 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     ]);
     expect(existsSync(join(targetDir, "plugin.json"))).toBe(true);
     expect(existsSync(join(targetDir, "mcp_config.json"))).toBe(true);
-    expect(existsSync(join(targetDir, "rules", "AGENTS.md"))).toBe(true);
+    expect(existsSync(join(targetDir, "rules"))).toBe(false);
     expect(existsSync(join(targetDir, "scripts", "plexus-mcp.mjs"))).toBe(true);
     expect(existsSync(join(targetDir, "sidecars", "plexus", "main.mjs"))).toBe(true);
     expect(existsSync(join(targetDir, ".plexus-paths.json"))).toBe(true);
-    const rules = readFileSync(join(targetDir, "rules", "AGENTS.md"), "utf8");
-    expect(rules.startsWith("---")).toBe(false);
     expect(res.pathsManifest.mcpEntry).toMatch(/mcp[\\/]dist[\\/]index\.js$/);
 
     // In-place reinstall prunes stale files without deleting active directories

@@ -428,6 +428,7 @@ export async function runCli(
     if (action === "status") {
       const hosts = inspectHostIntegrations({
         ...(flagStr(flags, "home-dir") ? { homeDir: resolve(flagStr(flags, "home-dir")!) } : {}),
+        env,
       });
       io.stdout(JSON.stringify({ ok: true, hosts }, null, 2));
       return 0;
