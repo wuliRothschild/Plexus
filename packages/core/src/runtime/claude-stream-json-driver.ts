@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import {
   classifyRuntimeError,
+  detectProviderErrorBannerInText,
   extractStructuredJson,
   type AdapterCapabilities,
   type ForkSessionInput,
@@ -669,19 +670,62 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
           },
         });
       }
-      const resultText = typeof msg.result === "string" ? msg.result : turn.text;
-      if (resultText && !turn.text) {
-        turn.text = resultText;
+      const rawResultText = typeof msg.result === "string" ? msg.result : "";
+      const resultText = rawResultText || turn.text;
+      if (rawResultText && !turn.text) {
+        turn.text = rawResultText;
       }
       const isErr = msg.is_error === true || msg.subtype === "error_during_execution";
       turn.settled = true;
       state.activeTurn = undefined;
-      state.record = { ...state.record, status: isErr ? "failed" : "idle", updatedAt: Date.now() };
-      const structuredResult = turn.outputSchema ? extractStructuredJson(turn.text) : undefined;
       const totalTokens =
         turn.inputTokens + turn.outputTokens + turn.cachedReadTokens + turn.cachedWriteTokens;
+
+      if (isErr) {
+        const classified = classifyRuntimeError(resultText || "Claude execution error");
+        state.record = { ...state.record, status: "failed", updatedAt: Date.now() };
+        turn.resolve({
+          status: "failed",
+          text: turn.text,
+          inputTokens: turn.inputTokens,
+          outputTokens: turn.outputTokens,
+          cachedReadTokens: turn.cachedReadTokens,
+          cachedWriteTokens: turn.cachedWriteTokens,
+          totalTokens,
+          usageSource: "provider",
+          error: (resultText || classified.message).slice(0, 4_096),
+          errorClass: classified.kind,
+          runtimeError: classified,
+        });
+        return;
+      }
+
+      // Check BOTH final `msg.result` and accumulated stream `turn.text` BEFORE JSON extraction!
+      const bannerErr =
+        detectProviderErrorBannerInText(rawResultText) ??
+        detectProviderErrorBannerInText(turn.text);
+      if (bannerErr) {
+        state.record = { ...state.record, status: "failed", updatedAt: Date.now() };
+        turn.resolve({
+          status: "failed",
+          text: "",
+          inputTokens: turn.inputTokens,
+          outputTokens: turn.outputTokens,
+          cachedReadTokens: turn.cachedReadTokens,
+          cachedWriteTokens: turn.cachedWriteTokens,
+          totalTokens,
+          usageSource: "provider",
+          error: bannerErr.message.slice(0, 4_096),
+          errorClass: bannerErr.kind,
+          runtimeError: bannerErr,
+        });
+        return;
+      }
+
+      state.record = { ...state.record, status: "idle", updatedAt: Date.now() };
+      const structuredResult = turn.outputSchema ? extractStructuredJson(turn.text) : undefined;
       turn.resolve({
-        status: isErr ? "failed" : "completed",
+        status: "completed",
         text: turn.text,
         ...(structuredResult !== undefined ? { structuredResult } : {}),
         inputTokens: turn.inputTokens,
@@ -690,7 +734,6 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
         cachedWriteTokens: turn.cachedWriteTokens,
         totalTokens,
         usageSource: "provider",
-        ...(isErr ? { error: resultText || "Claude execution error", ...classifyRuntimeError(resultText || "Claude execution error") } : {}),
       });
     }
   }

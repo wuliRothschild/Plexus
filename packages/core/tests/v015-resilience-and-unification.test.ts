@@ -814,17 +814,18 @@ return out;
     const home = makeTempHome();
     const { daemon, workflows } = createIsolatedDaemon(home);
 
-    const observed: Array<{ harnessId: string; step: string; model: string }> = [];
+    const observed: Array<{ harnessId: string; step: string; model: string; prompt: string }> = [];
     let stallInFlight = true;
 
     const makeHarnessHandler = (harnessId: string) =>
       makeAdapter({
         harnessId,
         onTurn: async ({ sessionId, prompt }) => {
-          const step = /STEP:([A-Z0-9_-]+)/.exec(prompt)?.[1] ?? "OTHER";
+          const matches = [...prompt.matchAll(/STEP:([A-Z0-9_-]+)/g)];
+          const step = matches.length > 0 ? matches[matches.length - 1]![1]! : "OTHER";
           const sess = daemon.sessions.get(sessionId);
           const model = sess?.modelTarget.modelId ?? "unknown";
-          observed.push({ harnessId, step, model });
+          observed.push({ harnessId, step, model, prompt });
           if (harnessId === "dsh" && (step === "INFLIGHT" || step === "P2") && stallInFlight) {
             return {
               status: "failed",
@@ -896,13 +897,20 @@ return out;
     }
 
     // Zero re-runs for DONE and P1; P2 and INFLIGHT executed strictly on antigravity!
-    expect(observed).toEqual(
+    expect(observed.map(({ harnessId, step, model }) => ({ harnessId, step, model }))).toEqual(
       expect.arrayContaining([
         { harnessId: "antigravity", step: "P2", model: "gemini-helium-xhigh" },
         { harnessId: "antigravity", step: "INFLIGHT", model: "gemini-helium-xhigh" },
       ]),
     );
     expect(observed).toHaveLength(2);
+
+    // G2-08: Cross-harness A1 amend MUST genuinely deliver P1's settled prefix context into
+    // the new harness's first prompt for P2, without leaking unconsumed suffix turns!
+    const p2Observed = observed.find((o) => o.step === "P2");
+    expect(p2Observed?.prompt).toContain("STEP:P1");
+    expect(p2Observed?.prompt).toContain("dsh:deepseek-flash:P1");
+    expect(p2Observed?.prompt).not.toContain("STEP:INFLIGHT");
 
     // Verify persisted session for actorLive uses antigravity and has NO stale dsh seedSourceSessionId
     const r2Actors = daemon.journal.listActors(r2.runId, { withPersona: false });
@@ -951,9 +959,11 @@ return out;
         r2: "antigravity:gemini-helium-xhigh:FLEX2_NEW", // Ran on new subagentModel!
       });
     }
-    expect(observed).toEqual([
+    expect(observed.map(({ harnessId, step, model }) => ({ harnessId, step, model }))).toEqual([
       { harnessId: "antigravity", step: "FLEX2_NEW", model: "gemini-helium-xhigh" },
     ]);
+    expect(observed[0]?.prompt).toContain("STEP:FLEX1");
+    expect(observed[0]?.prompt).toContain("dsh:deepseek-flash:FLEX1");
   }, 30_000);
 
   it("returns structured 409 already_resolved with authoritative interaction on stale respond and cancels orphan run escalations on boot", async () => {

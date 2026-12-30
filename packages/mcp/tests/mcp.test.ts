@@ -703,6 +703,41 @@ describe("@plexus/mcp thin MCP server contract", () => {
       });
       expect(grpAdd.isError).toBeFalsy();
       expect(JSON.parse(seen.at(-1)!.body).nativeSessionId || "").toBe("");
+
+      // 7. workflow reset_actor_session requires expectedStopToken & routes cleanly without affecting other actions
+      const resetOk = await client.callTool({
+        name: "plexus_workflow",
+        arguments: {
+          action: "reset_actor_session",
+          runId: "dwfrun_reset_1",
+          siteId: "hole#abc/actor#2",
+          ordinal: 0,
+          expectedStopToken: "tok-stop-123",
+          expectedNativeSessionId: "nat-dead-1",
+          autoResume: true,
+        },
+      });
+      expect(resetOk.isError).toBeFalsy();
+      expect(seen.at(-1)!.method).toBe("POST");
+      expect(seen.at(-1)!.url).toBe(
+        "/api/workflows/dwfrun_reset_1/actors/hole%23abc%2Factor%232/0/reset-session",
+      );
+      expect(JSON.parse(seen.at(-1)!.body)).toEqual({
+        expectedStopToken: "tok-stop-123",
+        expectedNativeSessionId: "nat-dead-1",
+        autoResume: true,
+      });
+
+      const resetMissingTok = await client.callTool({
+        name: "plexus_workflow",
+        arguments: {
+          action: "reset_actor_session",
+          runId: "dwfrun_reset_1",
+          siteId: "actor#1",
+          ordinal: 0,
+        },
+      });
+      expect(resetMissingTok.isError).toBe(true);
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
         if (v === undefined) delete process.env[k];

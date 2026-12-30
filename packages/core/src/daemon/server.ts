@@ -14,8 +14,10 @@ import {
   formatModelRef,
   formatUserInputQuestionsPrompt,
   normalizeOwnerHostKind,
+  normalizeTurnOutcome,
   normalizeUserInputAnswers,
   type BridgeRuntimeSettings,
+  type BusEventEnvelope,
   type DatabaseRetentionSettings,
   type GatewayTimeoutSettings,
   type HandoffPolicy,
@@ -27,6 +29,7 @@ import {
   type RuntimePermissionRequest,
   type RuntimeUserInputRequest,
   type RuntimeUserInputResponse,
+  type SessionRecord,
   type SubagentRoutingPolicy,
   ProviderProfileSchema,
   type HarnessAdapter,
@@ -63,6 +66,13 @@ import { SessionLaneRegistry } from "../kernel/session-lane.js";
 import { HostPullBridge } from "../runtime/host-pull-driver.js";
 import { buildPlexusStdioMcpServer, resolvePlexusMcpEntry } from "../runtime/mcp-injection.js";
 import {
+  applyHostDescriptorVisibilityProjection,
+  discoverNativeHarnessSessionsDetailed,
+  isPathWithin,
+  readHostSessionPreview,
+  type SessionVisibilityContext,
+} from "../runtime/native-session-discovery.js";
+import {
   formatModelCatalogResponse,
   RuntimeModelCatalogService,
 } from "../runtime/model-catalog.js";
@@ -80,7 +90,7 @@ import {
   ensureDaemonToken,
   type ExclusiveDaemonLockHandle,
 } from "./lock.js";
-import { HostBridgeRegistry } from "./host-bridge-registry.js";
+import { HostBridgeRegistry, type HostBridgeRegistryOptions } from "./host-bridge-registry.js";
 import {
   backfillLegacyInteractionOwnership,
   resolveEffectiveOwnerHost,
@@ -117,6 +127,8 @@ export interface PlexusDaemonOptions {
   buildHash?: string;
   /** Read active host permission preset read-only for spawned sessions (true in real CLI/Desktop daemon). */
   inheritHostPermissions?: boolean;
+  /** Optional HostBridgeRegistry hooks (e.g. deterministic health probe / PID checks in tests). */
+  bridgeOptions?: HostBridgeRegistryOptions;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -338,7 +350,7 @@ export class PlexusDaemon {
     this.lanes = new SessionLaneRegistry();
     this.pools = new ResourcePoolRegistry();
     this.outbox = new OutboxStore(this.db);
-    this.bridges = new HostBridgeRegistry();
+    this.bridges = new HostBridgeRegistry(options.bridgeOptions);
     this.interactions = new InteractionStore(this.db, this.bus, this.outbox);
     this.broker = new MessageBroker(this.db, this.bus, this.interactions);
     this.gateway = new ModelGateway({
@@ -585,6 +597,24 @@ export class PlexusDaemon {
               } finally {
                 self.unpinSessionAdapter(sessionId, wrapped);
               }
+            };
+          }
+          if (prop === "sendTurn") {
+            return async (
+              input: Parameters<typeof target.sendTurn>[0],
+              onEvent?: Parameters<typeof target.sendTurn>[1],
+            ) => {
+              const rawOutcome = await target.sendTurn(input, onEvent);
+              return normalizeTurnOutcome(rawOutcome);
+            };
+          }
+          if (prop === "retryLastTurn" && target.retryLastTurn) {
+            return async (
+              sessionId: Parameters<NonNullable<typeof target.retryLastTurn>>[0],
+              onEvent?: Parameters<NonNullable<typeof target.retryLastTurn>>[1],
+            ) => {
+              const rawOutcome = await target.retryLastTurn!(sessionId, onEvent);
+              return normalizeTurnOutcome(rawOutcome);
             };
           }
           const value = Reflect.get(target, prop, receiver);
@@ -1389,7 +1419,7 @@ export class PlexusDaemon {
       }
 
       wss.handleUpgrade(req, socket, head, (ws) => {
-        this.handleWsConnection(ws, url);
+        this.handleWsConnection(ws, req, url);
       });
     });
 
@@ -1556,13 +1586,14 @@ export class PlexusDaemon {
     return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : undefined;
   }
 
-  private handleWsConnection(ws: WebSocket, url: URL): void {
+  private handleWsConnection(ws: WebSocket, req: IncomingMessage, url: URL): void {
     this.wsClients.add(ws);
     const scope = url.searchParams.get("scope") ?? undefined;
     const afterSeq = PlexusDaemon.parseStreamAfterSeq(url.searchParams.get("afterSeq"));
 
     const unsubscribe = this.bus.subscribe(
       (event) => {
+        if (!this.canCallerReadBusEvent(event, req, url)) return;
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ kind: "bus_event", event }));
         }
@@ -1599,6 +1630,7 @@ export class PlexusDaemon {
 
     const unsubscribe = this.bus.subscribe(
       (event) => {
+        if (!this.canCallerReadBusEvent(event, req, url)) return;
         res.write(`id: ${event.sequence}\nevent: bus\ndata: ${JSON.stringify(event)}\n\n`);
       },
       {
@@ -1745,6 +1777,170 @@ export class PlexusDaemon {
     );
   }
 
+  /**
+   * Resolves the shared cross-host session visibility boundary for the authenticated HTTP caller.
+   * Main daemon/UI callers receive full access; scoped child session callers are restricted to
+   * their own working directory so private cross-project titles/previews cannot leak or be searched.
+   */
+  resolveCallerVisibility(req: IncomingMessage, url: URL): SessionVisibilityContext {
+    const isScoped = this.isChildOrScopedCaller(req, url);
+    if (!isScoped) return { isScoped: false };
+    const identity = this.resolveAuthenticatedCaller(req, url);
+    const allowedCwd =
+      identity.authenticatedSessionId && this.db.isOpen
+        ? this.sessions.get(identity.authenticatedSessionId)?.cwd
+        : undefined;
+    return {
+      isScoped: true,
+      ...(allowedCwd ? { allowedCwd } : {}),
+    };
+  }
+
+  isScopedCaller(req: IncomingMessage, url: URL): boolean {
+    return this.isChildOrScopedCaller(req, url);
+  }
+
+  /**
+   * Authoritative server-side session access gate shared across `/api/sessions*` routes.
+   * Master / UI callers receive full access; scoped child session callers may only access
+   * their own session or sessions whose `cwd` lies strictly within their authenticated
+   * session's authorized working directory.
+   */
+  canCallerAccessSession(
+    session: SessionRecord | undefined,
+    req: IncomingMessage,
+    url: URL,
+  ): boolean {
+    if (!this.isChildOrScopedCaller(req, url)) return true;
+    const identity = this.resolveAuthenticatedCaller(req, url);
+    if (identity.callerConflict) return false;
+    if (!session) return false;
+    if (identity.authenticatedSessionId && session.sessionId === identity.authenticatedSessionId) {
+      return true;
+    }
+    const visibility = this.resolveCallerVisibility(req, url);
+    if (!visibility.allowedCwd || !session.cwd) return false;
+    return isPathWithin(session.cwd, visibility.allowedCwd);
+  }
+
+  filterVisibleSessions(
+    sessions: readonly SessionRecord[],
+    req: IncomingMessage,
+    url: URL,
+  ): SessionRecord[] {
+    if (!this.isChildOrScopedCaller(req, url)) return [...sessions];
+    const identity = this.resolveAuthenticatedCaller(req, url);
+    if (identity.callerConflict) return [];
+    const visibility = this.resolveCallerVisibility(req, url);
+    return sessions.filter((s) => {
+      if (identity.authenticatedSessionId && s.sessionId === identity.authenticatedSessionId) {
+        return true;
+      }
+      if (!visibility.allowedCwd || !s.cwd) return false;
+      return isPathWithin(s.cwd, visibility.allowedCwd);
+    });
+  }
+
+  /**
+   * Authoritative server-side event visibility gate applied uniformly across
+   * `GET /api/bus/events`, `GET /events` (SSE replay + live), and `WS /ws` (replay + live).
+   * Master / UI callers receive full event streams; scoped child callers can ONLY observe
+   * events authorized for their own session or working directory (never cross-project
+   * transcripts or unrelated global events even when `scope === "global"`).
+   */
+  canCallerReadBusEvent(
+    event: BusEventEnvelope,
+    req: IncomingMessage,
+    url: URL,
+  ): boolean {
+    if (!this.isChildOrScopedCaller(req, url)) return true;
+    const identity = this.resolveAuthenticatedCaller(req, url);
+    if (identity.callerConflict) return false;
+    const visibility = this.resolveCallerVisibility(req, url);
+    const payload =
+      event.payload && typeof event.payload === "object"
+        ? (event.payload as Record<string, unknown>)
+        : {};
+    const entryObj =
+      payload.entry && typeof payload.entry === "object"
+        ? (payload.entry as Record<string, unknown>)
+        : undefined;
+    const sessionObj =
+      payload.session && typeof payload.session === "object"
+        ? (payload.session as Partial<SessionRecord>)
+        : undefined;
+
+    // 1. Any session-bearing event MUST pass strict session ownership / cwd authorization.
+    const scopeSessionId = event.scope.startsWith("session:")
+      ? event.scope.slice("session:".length).trim()
+      : undefined;
+    const candidateSessionId =
+      (typeof payload.sessionId === "string" && payload.sessionId.trim()) ||
+      (typeof entryObj?.sessionId === "string" && entryObj.sessionId.trim()) ||
+      (typeof sessionObj?.sessionId === "string" && sessionObj.sessionId.trim()) ||
+      (event.type.startsWith("session.") && scopeSessionId) ||
+      undefined;
+
+    if (candidateSessionId || event.type.startsWith("session.")) {
+      const persisted =
+        candidateSessionId && this.db.isOpen ? this.sessions.get(candidateSessionId) : undefined;
+      const fallbackSession =
+        !persisted &&
+        sessionObj &&
+        typeof sessionObj.sessionId === "string" &&
+        typeof sessionObj.cwd === "string"
+          ? (sessionObj as SessionRecord)
+          : undefined;
+      return this.canCallerAccessSession(persisted ?? fallbackSession, req, url);
+    }
+
+    // 2. Direct messages / task events addressed to or sent by this caller's own session/task.
+    const payloadSenderId =
+      (typeof payload.senderId === "string" && payload.senderId.trim()) ||
+      (typeof payload.fromSessionId === "string" && payload.fromSessionId.trim()) ||
+      undefined;
+    const payloadToSessionId =
+      typeof payload.toSessionId === "string" ? payload.toSessionId.trim() : undefined;
+    const payloadTargetIds = Array.isArray(payload.targetIds)
+      ? payload.targetIds.filter((t): t is string => typeof t === "string")
+      : [];
+
+    if (
+      identity.authenticatedSessionId &&
+      (payloadSenderId === identity.authenticatedSessionId ||
+        payloadToSessionId === identity.authenticatedSessionId ||
+        payloadTargetIds.includes(identity.authenticatedSessionId))
+    ) {
+      return true;
+    }
+    if (
+      identity.authenticatedTaskId &&
+      (payloadSenderId === identity.authenticatedTaskId ||
+        event.scope === `bridge:${identity.authenticatedTaskId}` ||
+        payload.taskId === identity.authenticatedTaskId)
+    ) {
+      return true;
+    }
+
+    // 3. Workflow/run-scoped events require the run's cwd to lie within caller's allowedCwd.
+    const runId = typeof payload.runId === "string" ? payload.runId.trim() : "";
+    if (runId && this.db.isOpen) {
+      const run = this.journal.getRun(runId);
+      if (run?.cwd && visibility.allowedCwd) {
+        return isPathWithin(run.cwd, visibility.allowedCwd);
+      }
+      return false;
+    }
+
+    // 4. Explicit cwd-bearing events require cwd strictly within caller's allowedCwd.
+    if (typeof payload.cwd === "string" && payload.cwd.trim() && visibility.allowedCwd) {
+      return isPathWithin(payload.cwd, visibility.allowedCwd);
+    }
+
+    // Default-deny global or cross-project bus traffic for scoped child tokens.
+    return false;
+  }
+
   private isAuthenticated(req: IncomingMessage, url: URL): boolean {
     const candidate = parseBearerFromRequest(req, url);
     if (!candidate) return false;
@@ -1886,6 +2082,7 @@ export class PlexusDaemon {
           pathname === "/api/sessions" ||
           pathname === "/api/sessions/create" ||
           /^\/api\/workflows\/[^/]+\/(?:resume|amend)$/.test(pathname) ||
+          /^\/api\/workflows\/[^/]+\/actors\/[^/]+\/[^/]+\/reset-session$/.test(pathname) ||
           /^\/api\/workflows\/pending-approvals\/[^/]+\/approve$/.test(pathname) ||
           /^\/api\/bridge\/tasks\/[^/]+\/(?:fork|wake|send)$/.test(pathname) ||
           /^\/api\/sessions\/[^/]+\/(?:turn|turns|wake|branch|duplicate|switch-model)$/.test(
@@ -1946,11 +2143,20 @@ export class PlexusDaemon {
       const afterSeq = url.searchParams.get("afterSeq");
       const scope = url.searchParams.get("scope") ?? undefined;
       const limit = url.searchParams.get("limit");
-      const events = this.bus.list({
+      const parsedLimit = limit !== null && Number.isFinite(Number(limit)) ? Number(limit) : undefined;
+      const isScoped = this.isChildOrScopedCaller(req, url);
+      const rawEvents = this.bus.list({
         afterSeq: afterSeq !== null ? Number(afterSeq) : undefined,
         scope,
-        limit: limit !== null ? Number(limit) : undefined,
+        limit: isScoped ? undefined : parsedLimit,
       });
+      const visibleEvents = isScoped
+        ? rawEvents.filter((ev) => this.canCallerReadBusEvent(ev, req, url))
+        : rawEvents;
+      const events =
+        isScoped && parsedLimit !== undefined
+          ? visibleEvents.slice(0, Math.max(0, parsedLimit))
+          : visibleEvents;
       sendJson(res, 200, { events, latestSequence: this.bus.latestSequence() });
       return true;
     }
@@ -2388,16 +2594,160 @@ export class PlexusDaemon {
       return true;
     }
 
+    if (pathname === "/api/host/sessions/preview" && method === "GET") {
+      if (this.isChildOrScopedCaller(req, url)) {
+        sendJson(res, 403, {
+          error: "Scoped child session callers cannot inspect cross-host session previews",
+        });
+        return true;
+      }
+      const hostKind = url.searchParams.get("hostKind")?.trim() || url.searchParams.get("host")?.trim() || "";
+      const sessionId = url.searchParams.get("sessionId")?.trim() || "";
+      if (!hostKind || !sessionId) {
+        sendJson(res, 400, { error: "Both hostKind and sessionId query parameters are required" });
+        return true;
+      }
+      if (normalizeOwnerHostKind(hostKind) === "plexus") {
+        const rec = this.sessions.get(sessionId);
+        if (!rec) {
+          sendJson(res, 200, { hostKind: "plexus", sessionId, available: false, reason: "not_found" });
+          return true;
+        }
+        const entries = this.transcripts.list(sessionId);
+        const firstUser = entries.find((e) => e.kind === "user_message");
+        const lastAssistant = [...entries].reverse().find((e) => e.kind === "text");
+        const turnCount = entries.filter((e) => e.kind === "user_message").length;
+        sendJson(res, 200, {
+          hostKind: "plexus",
+          sessionId,
+          title: rec.role || rec.sessionId,
+          cwd: rec.cwd,
+          model: rec.modelTarget ? `${rec.modelTarget.providerId}/${rec.modelTarget.modelId}` : undefined,
+          turnCount,
+          ...(firstUser && "text" in firstUser && firstUser.text ? { firstPrompt: firstUser.text.slice(0, 2_400) } : {}),
+          ...(lastAssistant && "text" in lastAssistant && lastAssistant.text
+            ? { lastReplyPreview: lastAssistant.text.slice(0, 2_400) }
+            : {}),
+          source: "plexus",
+          available: true,
+        });
+        return true;
+      }
+      const preview = readHostSessionPreview({ hostKind, sessionId });
+      sendJson(res, 200, preview);
+      return true;
+    }
+
     if (pathname === "/api/host/sessions" && method === "GET") {
       const host = url.searchParams.get("host")?.trim() || undefined;
       const cwd = url.searchParams.get("cwd")?.trim() || undefined;
-      const sessions = this.bridges.listAggregatedSessions({
-        ...(host ? { host } : {}),
+      const cwdScopeParam = url.searchParams.get("cwdScope")?.trim().toLowerCase();
+      const cwdScope: "all" | "exact" = cwdScopeParam === "exact" ? "exact" : "all";
+      const query = (url.searchParams.get("q") ?? url.searchParams.get("query") ?? "").trim().toLowerCase();
+      const includeNative = url.searchParams.get("includeNative") !== "0";
+      const visibility = this.resolveCallerVisibility(req, url);
+
+      const nativeResult = includeNative
+        ? discoverNativeHarnessSessionsDetailed({
+            unbounded: true,
+            includeKettu: true,
+            activeHostContexts: this.listHostContexts(),
+          })
+        : { sessions: [], hostMeta: {}, archivedKeys: new Set<string>() };
+
+      // Build full directory-unfiltered catalog first so countsByHost and directory facets are accurate.
+      const mergedAllRaw = this.bridges.listAggregatedSessions({
         ...(cwd ? { cwd } : {}),
+        cwdScope: "all",
         plexusSessions: this.sessions.list(),
+        nativeSessions: nativeResult.sessions,
+        archivedNativeKeys: nativeResult.archivedKeys,
       });
+
+      // Apply shared visibility projection strictly BEFORE `q` search and stats!
+      const mergedAllProjected = applyHostDescriptorVisibilityProjection(mergedAllRaw, visibility);
+
+      // Optional cwdScope exact filter before host/search filtering
+      const cwdFiltered =
+        cwdScope === "exact" && cwd
+          ? this.bridges.listAggregatedSessions({
+              ...(cwd ? { cwd } : {}),
+              cwdScope: "exact",
+              plexusSessions: this.sessions.list(),
+              nativeSessions: nativeResult.sessions,
+              archivedNativeKeys: nativeResult.archivedKeys,
+            })
+          : mergedAllRaw;
+      const cwdProjected =
+        cwdScope === "exact" && cwd
+          ? applyHostDescriptorVisibilityProjection(cwdFiltered, visibility)
+          : mergedAllProjected;
+
+      const filterByQuery = <T extends { title?: string; sessionId: string; cwd?: string; projectName?: string; hostKind: string; model?: string }>(
+        list: readonly T[],
+      ): T[] => {
+        if (!query) return [...list];
+        return list.filter(
+          (s) =>
+            (s.title?.toLowerCase().includes(query) ?? false) ||
+            s.sessionId.toLowerCase().includes(query) ||
+            (s.cwd?.toLowerCase().includes(query) ?? false) ||
+            (s.projectName?.toLowerCase().includes(query) ?? false) ||
+            s.hostKind.toLowerCase().includes(query) ||
+            (s.model?.toLowerCase().includes(query) ?? false),
+        );
+      };
+
+      const queryFiltered = filterByQuery(cwdProjected);
+      const countsByHost: Record<string, number> = {};
+      for (const s of queryFiltered) {
+        countsByHost[s.hostKind] = (countsByHost[s.hostKind] ?? 0) + 1;
+      }
+
+      const dirMap = new Map<string, { cwd: string; projectName?: string; count: number }>();
+      for (const s of filterByQuery(mergedAllProjected)) {
+        const dirRaw = s.cwd?.trim();
+        if (!dirRaw) continue;
+        const dirKey = process.platform === "win32" || process.platform === "darwin" ? dirRaw.toLowerCase() : dirRaw;
+        const existing = dirMap.get(dirKey);
+        if (existing) {
+          existing.count += 1;
+          if (!existing.projectName && s.projectName) existing.projectName = s.projectName;
+        } else {
+          dirMap.set(dirKey, {
+            cwd: dirRaw,
+            ...(s.projectName ? { projectName: s.projectName } : {}),
+            count: 1,
+          });
+        }
+      }
+      const directories = [...dirMap.values()].sort((a, b) => b.count - a.count || a.cwd.localeCompare(b.cwd));
+
+      const normalizedHost = normalizeOwnerHostKind(host);
+      const sessions = normalizedHost
+        ? queryFiltered.filter((s) => s.hostKind === normalizedHost)
+        : queryFiltered;
+
+      const hostMeta: Record<string, { count: number; truncated: boolean; readError?: string }> = {};
+      const allMetaHosts = new Set<string>([
+        ...Object.keys(nativeResult.hostMeta),
+        ...Object.keys(countsByHost),
+      ]);
+      for (const hk of allMetaHosts) {
+        const prev = nativeResult.hostMeta[hk];
+        hostMeta[hk] = {
+          count: countsByHost[hk] ?? 0,
+          truncated: prev?.truncated ?? false,
+          ...(prev?.readError ? { readError: prev.readError } : {}),
+        };
+      }
+
       sendJson(res, 200, {
         sessions,
+        total: sessions.length,
+        countsByHost,
+        directories,
+        hostMeta,
         bridges: this.bridges.listBridges(),
       });
       return true;

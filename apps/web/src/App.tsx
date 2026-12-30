@@ -548,6 +548,15 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
     [],
   );
 
+  const handleLoadHostSessions = useCallback(
+    (opts?: Parameters<typeof client.getHostSessions>[0]) => client.getHostSessions(opts),
+    [client],
+  );
+  const handleLoadHostSessionPreview = useCallback(
+    (hostKind: string, sessionId: string) => client.getHostSessionPreview(hostKind, sessionId),
+    [client],
+  );
+
   const hydrateAll = useCallback(async () => {
     const snap = await client.hydrateSnapshot();
     const currentStore = usePlexusStore.getState();
@@ -2009,7 +2018,9 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       })
                       .catch(showErrorNote);
                   }}
-                  onLoadHostSessions={(opts) => client.getHostSessions(opts)}
+                  registeredHarnesses={harnesses.map((h) => h.id)}
+                  onLoadHostSessions={handleLoadHostSessions}
+                  onLoadHostSessionPreview={handleLoadHostSessionPreview}
                   onRebindApprovalOwner={async (approvalId, req: RebindWorkflowOwnerRequest) => {
                     await client.rebindPendingApprovalOwner(approvalId, {
                       ownerHost: req.ownerHost,
@@ -2599,7 +2610,9 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                       maxConcurrency={activeMeta?.maxConcurrency}
                       owner={activeMeta?.owner}
                       lastWakeupStatus={activeMeta?.lastWakeupStatus}
-                      onLoadHostSessions={(opts) => client.getHostSessions(opts)}
+                      registeredHarnesses={harnesses.map((h) => h.id)}
+                      onLoadHostSessions={handleLoadHostSessions}
+                      onLoadHostSessionPreview={handleLoadHostSessionPreview}
                       onRebindOwner={async (id, req) => {
                         const res = await client.rebindWorkflowOwner(id, req);
                         usePlexusStore.getState().setWorkflowMeta(id, {
@@ -2607,6 +2620,26 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                           lastWakeupStatus: undefined,
                         });
                         setStatusNote(msg.workflow.ownerReboundNotice);
+                      }}
+                      onResetActorSession={async (input) => {
+                        const res = await client.resetWorkflowActorSession(
+                          input.runId,
+                          input.siteId,
+                          input.ordinal,
+                          {
+                            expectedStopToken: input.expectedStopToken,
+                            ...(input.expectedNativeSessionId
+                              ? { expectedNativeSessionId: input.expectedNativeSessionId }
+                              : {}),
+                            autoResume: input.autoResume,
+                          },
+                        );
+                        setStatusNote(
+                          res.resumeError
+                            ? `${msg.workflow.sessionNotFoundResetSuccessNotice} (${res.resumeError})`
+                            : msg.workflow.sessionNotFoundResetSuccessNotice,
+                        );
+                        await hydrateAll();
                       }}
                       runtimeCatalog={runtimeCatalog}
                       availableModels={availableModels}
@@ -2704,7 +2737,9 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
           availableModels={availableModels}
           catalogLoading={catalogLoading}
           onRefreshCatalog={() => refreshModelCatalog(true)}
-          onLoadHostSessions={(opts) => client.getHostSessions(opts)}
+          registeredHarnesses={harnesses.map((h) => h.id)}
+          onLoadHostSessions={handleLoadHostSessions}
+          onLoadHostSessionPreview={handleLoadHostSessionPreview}
           onRebindOwner={
             modalApproval.approvalId && modalApproval.approvalId !== modalApproval.scriptHash
               ? async (req) => {

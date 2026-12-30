@@ -141,8 +141,17 @@ export const NativeHarnessSessionSummarySchema = z
     updatedAt: z.number().int().nonnegative(),
     active: z.boolean().default(false),
     projectId: z.string().max(256).optional(),
+    projectName: z.string().max(256).optional(),
     model: z.string().max(256).optional(),
-    source: z.string().max(64),
+    turnCount: z.number().int().nonnegative().optional(),
+    firstPrompt: z.string().max(2_048).optional(),
+    lastReplyPreview: z.string().max(2_048).optional(),
+    origin: z.string().max(64).optional(),
+    parentSessionId: z.string().max(256).optional(),
+    archived: z.boolean().optional(),
+    permissionPolicy: z.string().max(64).optional(),
+    titleFromContent: z.boolean().optional(),
+    source: z.string().max(128),
   })
   .strict();
 export type NativeHarnessSessionSummary = z.infer<typeof NativeHarnessSessionSummarySchema>;

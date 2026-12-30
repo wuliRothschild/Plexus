@@ -178,6 +178,12 @@ export interface ResumeSessionInput {
    * sandbox downgrade, or tool denylist onto the native session.
    */
   nativeUnrestricted?: boolean;
+  /**
+   * When true (for Plexus-owned workflow actor sessions), the adapter MUST resume strictly
+   * inside the isolated Plexus overlay and MUST NEVER fall back to user desktop transports
+   * (such as native desktop ACP, Sidecar, Connect, or desktop CLI).
+   */
+  nativeIsolatedOnly?: boolean;
 }
 
 export interface ForkSessionInput {

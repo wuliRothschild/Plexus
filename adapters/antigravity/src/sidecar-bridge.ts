@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatWorkflowWakeupMessage } from "@plexus/core";
-import type { HostSessionDescriptor, UiSurfacePlugin } from "@plexus/protocol";
+import { isSessionNotFoundError, type HostSessionDescriptor, type UiSurfacePlugin } from "@plexus/protocol";
 
 export { formatWorkflowWakeupMessage };
 
@@ -48,14 +48,9 @@ function logSidecar(message: string): void {
 }
 
 function isConversationNotFoundError(err: unknown): boolean {
+  if (isSessionNotFoundError(err)) return true;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return (
-    msg.includes("not found") ||
-    msg.includes("unknown conversation") ||
-    msg.includes("does not exist") ||
-    msg.includes("session_not_found") ||
-    msg.includes("archived")
-  );
+  return msg.includes("archived") && !msg.includes("model");
 }
 
 export interface PlexusSidecarServerHandle {

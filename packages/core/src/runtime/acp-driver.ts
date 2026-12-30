@@ -1388,6 +1388,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     role?: string;
     envOverrides?: Record<string, string>;
     nativeUnrestricted?: boolean;
+    nativeIsolatedOnly?: boolean;
   }): Promise<ActiveAcpSession> {
     const resolvedCmd = resolveExecutableCommand(this.profile.command, this.baseEnv);
     if (!resolvedCmd) {
@@ -1398,13 +1399,18 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
     const cwdRoot = resolve(input.cwd || this.profile.cwd || ".");
     const isolation = input.nativeUnrestricted
-      ? { args: [...this.profile.args], envOverrides: {} as Record<string, string> }
+      ? { kind: "none" as const, args: [...this.profile.args], envOverrides: {} as Record<string, string> }
       : resolveHarnessSessionIsolation({
           profile: this.profile,
           harnessStateDir: this.harnessStateDir,
           permissionPolicy: input.permissionPolicy,
           baseEnv: this.baseEnv,
         });
+    if (input.nativeIsolatedOnly && isolation.kind === "none") {
+      throw new Error(
+        `ACP harness "${this.profile.id}" isolated session storage is unavailable; refusing fallback to native desktop storage`,
+      );
+    }
     const spawnArgs = [...isolation.args];
     let runtimePatchCleanup: (() => void) | undefined;
     const extraEnvOverrides: Record<string, string> = {
@@ -1737,6 +1743,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         role: input.role,
         envOverrides: input.envOverrides,
         nativeUnrestricted: input.nativeUnrestricted,
+        nativeIsolatedOnly: input.nativeIsolatedOnly,
       });
       state.resumeInput = input;
       state.wasResumed = true;
@@ -1746,9 +1753,12 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         const canResume = supportsAcpSessionResume(state.agentCapabilities);
         const canLoad = supportsAcpSessionLoad(state.agentCapabilities);
         if (!canResume && !canLoad) {
-          throw new Error(
+          const err = new Error(
             `ACP harness "${this.profile.id}" advertises neither session/resume nor session/load capability`,
-          );
+          ) as Error & { code?: string; kind?: string };
+          err.code = "session_resume_unsupported";
+          err.kind = "session_not_found";
+          throw err;
         }
         const mcpResolved =
           this.profile.injectPlexusMcp !== false && this.getMcpServers
@@ -2672,21 +2682,26 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
       let res = await dispatchPrompt();
 
-      const detectBannerOutcome = (
-        text: string,
-        toolsUsed: number,
+      const detectMergedBanner = (
+        streamText: string,
+        finalRespText: string,
       ): ReturnType<typeof detectProviderErrorBannerInText> => {
-        if (extractStructuredJson(text) !== undefined) return undefined;
-        if (toolsUsed > 0 && !/^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(text)) return undefined;
-        return detectProviderErrorBannerInText(text);
+        // Inspect BOTH the final RPC response text AND accumulated stream text unconditionally
+        // before any JSON extraction (regardless of `toolCallCount`).
+        return (
+          detectProviderErrorBannerInText(finalRespText) ??
+          detectProviderErrorBannerInText(streamText)
+        );
       };
 
-      let rawText = turnState.text || (typeof res.text === "string" ? res.text : "");
+      let finalRespText = typeof res.text === "string" ? res.text : "";
+      let rawText = turnState.text || finalRespText;
       let toolCallCount = turnState.toolCallCount;
       let bannerErr =
         res.stopReason !== "cancelled" && !input.signal?.aborted
-          ? detectBannerOutcome(rawText, toolCallCount)
+          ? detectMergedBanner(turnState.text, finalRespText)
           : undefined;
+      let rebuildTerminalErr: ReturnType<typeof classifyRuntimeError> | undefined;
 
       // Fast path: single bounded in-place model re-sync when a healthy process holds a
       // stale native model key (e.g., Antigravity's `MODEL_PLACEHOLDER_*` after account switch).
@@ -2694,7 +2709,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         bannerErr &&
         toolCallCount === 0 &&
         !activeState.modelResyncAttempted &&
-        isExecutorInitFailureBanner(rawText) &&
+        isExecutorInitFailureBanner(bannerErr.message) &&
         activeState.record.modelTarget.modelId.toLowerCase() !== "default"
       ) {
         activeState.modelResyncAttempted = true;
@@ -2702,11 +2717,12 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         if (!input.signal?.aborted) {
           resetTurnBuffer();
           res = await dispatchPrompt();
-          rawText = turnState.text || (typeof res.text === "string" ? res.text : "");
+          finalRespText = typeof res.text === "string" ? res.text : "";
+          rawText = turnState.text || finalRespText;
           toolCallCount = turnState.toolCallCount;
           bannerErr =
             res.stopReason !== "cancelled" && !input.signal?.aborted
-              ? detectBannerOutcome(rawText, toolCallCount)
+              ? detectMergedBanner(turnState.text, finalRespText)
               : undefined;
         }
       }
@@ -2718,7 +2734,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       if (
         bannerErr &&
         toolCallCount === 0 &&
-        isExecutorInitFailureBanner(rawText) &&
+        isExecutorInitFailureBanner(bannerErr.message) &&
         !input.signal?.aborted
       ) {
         for (
@@ -2726,7 +2742,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           rebuildAttempt < this.coldStartRetryDelaysMs.length &&
           bannerErr &&
           toolCallCount === 0 &&
-          isExecutorInitFailureBanner(rawText) &&
+          isExecutorInitFailureBanner(bannerErr.message) &&
           !input.signal?.aborted;
           rebuildAttempt += 1
         ) {
@@ -2777,7 +2793,13 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
               try {
                 rebuiltRecord = await this.resumeSessionImpl(resumeReq);
               } catch (resumeErr) {
-                if (prevCompletedTurns === 0 && prevSpawnInput) {
+                const classifiedResumeErr = classifyRuntimeError(resumeErr);
+                if (
+                  prevCompletedTurns === 0 &&
+                  prevSpawnInput &&
+                  !prevWasResumed &&
+                  classifiedResumeErr.kind !== "session_not_found"
+                ) {
                   rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput);
                 } else {
                   throw resumeErr;
@@ -2786,8 +2808,19 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
             } else if (prevSpawnInput) {
               rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput);
             }
-          } catch {
-            // Re-try on next backoff step if remaining; otherwise surface the original banner error.
+          } catch (rebuildErr) {
+            const classifiedRebuild = classifyRuntimeError(rebuildErr);
+            // Never swallow authoritative session_not_found / auth / usage_limit / content_blocked
+            // errors behind the older executor banner!
+            if (
+              classifiedRebuild.kind === "session_not_found" ||
+              classifiedRebuild.kind === "auth" ||
+              classifiedRebuild.kind === "usage_limit" ||
+              classifiedRebuild.kind === "content_blocked"
+            ) {
+              rebuildTerminalErr = classifiedRebuild;
+              break;
+            }
             if (rebuildAttempt + 1 < this.coldStartRetryDelaysMs.length) {
               continue;
             }
@@ -2810,11 +2843,12 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           blocks = buildPromptBlocks(activeState);
           activeState.firstTurnSent = true;
           res = await dispatchPrompt();
-          rawText = turnState.text || (typeof res.text === "string" ? res.text : "");
+          finalRespText = typeof res.text === "string" ? res.text : "";
+          rawText = turnState.text || finalRespText;
           toolCallCount = turnState.toolCallCount;
           bannerErr =
             res.stopReason !== "cancelled" && !input.signal?.aborted
-              ? detectBannerOutcome(rawText, toolCallCount)
+              ? detectMergedBanner(turnState.text, finalRespText)
               : undefined;
         }
       }
@@ -2822,7 +2856,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       const lastReasoning = turnState.lastReasoning.trim() || undefined;
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : undefined;
       const usageMeta = res.usage ?? res._meta?.usage;
-      const usageOutcome = finalizeAcpTurnUsage(turnState, usageMeta, !bannerErr);
+      const effectiveFailure = rebuildTerminalErr ?? bannerErr;
+      const usageOutcome = finalizeAcpTurnUsage(turnState, usageMeta, !effectiveFailure);
 
       if (res.stopReason === "cancelled" || input.signal?.aborted) {
         const errInfo = classifyRuntimeError("ACP turn cancelled", true);
@@ -2839,7 +2874,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         };
       }
 
-      if (bannerErr) {
+      if (effectiveFailure) {
         activeState.record = { ...activeState.record, status: "failed", updatedAt: Date.now() };
         return {
           status: "failed",
@@ -2847,9 +2882,9 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           ...(lastReasoning ? { lastReasoning } : {}),
           ...(stopReason ? { stopReason } : {}),
           ...(toolCallCount > 0 ? { toolCallCount } : {}),
-          error: rawText.trim(),
-          errorClass: bannerErr.kind,
-          runtimeError: bannerErr,
+          error: effectiveFailure.message.slice(0, 4_096),
+          errorClass: effectiveFailure.kind,
+          runtimeError: effectiveFailure,
           ...usageOutcome,
         };
       }

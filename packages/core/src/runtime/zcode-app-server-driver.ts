@@ -14,6 +14,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import {
   classifyRuntimeError,
+  detectProviderErrorBannerInText,
   extractStructuredJson,
   type AdapterCapabilities,
   type ForkSessionInput,
@@ -1699,6 +1700,19 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
           error: errInfo.message,
           errorClass: errInfo.kind,
           runtimeError: errInfo,
+          ...usageFields,
+        };
+      }
+
+      const bannerErr = detectProviderErrorBannerInText(outcome.text);
+      if (bannerErr) {
+        state.record = { ...state.record, status: "failed", updatedAt: Date.now() };
+        return {
+          status: "failed",
+          text: "",
+          error: bannerErr.message.slice(0, 4_096),
+          errorClass: bannerErr.kind,
+          runtimeError: bannerErr,
           ...usageFields,
         };
       }

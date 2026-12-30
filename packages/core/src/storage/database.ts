@@ -332,6 +332,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS plexus_session_events_session_seq_idx ON plexus_session_events(session_id, seq)`,
+  `CREATE TABLE IF NOT EXISTS plexus_session_transcript_meta (
+    session_id TEXT PRIMARY KEY,
+    first_turn_seq INTEGER,
+    max_turn_index INTEGER NOT NULL DEFAULT -1,
+    pruned_at INTEGER,
+    updated_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS plexus_bridge_tasks (
     task_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -495,8 +502,75 @@ export class PlexusDatabase {
 
   private migrate(): void {
     this.transaction(() => {
+      const hadTranscriptMetaTable = Boolean(
+        this.db
+          .prepare(
+            `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plexus_session_transcript_meta'`,
+          )
+          .get(),
+      );
       for (const ddl of SCHEMA_STATEMENTS) {
         this.db.exec(ddl);
+      }
+      if (!hadTranscriptMetaTable) {
+        const migrationNow = Date.now();
+        this.run(
+          `INSERT OR IGNORE INTO plexus_session_transcript_meta (
+            session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+          )
+          WITH legacy_sessions AS (
+            SELECT session_id FROM plexus_sessions
+            UNION
+            SELECT DISTINCT session_id FROM plexus_session_events
+          ),
+          event_bounds AS (
+            SELECT session_id, MAX(turn_index) AS max_turn
+            FROM plexus_session_events
+            WHERE turn_index IS NOT NULL
+            GROUP BY session_id
+          ),
+          workflow_links AS (
+            SELECT session_id, run_id, site_id, ordinal
+            FROM dwf_actor
+            WHERE session_id IS NOT NULL
+            UNION
+            SELECT session_id, run_id, site_id, ordinal
+            FROM dwf_driver_session
+            WHERE session_id IS NOT NULL
+          ),
+          workflow_bounds AS (
+            SELECT
+              wl.session_id AS session_id,
+              MAX(
+                CASE
+                  WHEN n.message_boundary IS NOT NULL
+                    AND n.message_boundary > 0
+                    AND (n.message_boundary % 2) = 0
+                  THEN (n.message_boundary / 2) - 1
+                  ELSE -1
+                END
+              ) AS max_turn
+            FROM workflow_links wl
+            JOIN dwf_node n
+              ON n.run_id = wl.run_id
+             AND n.actor_site_id = wl.site_id
+             AND n.actor_ordinal = wl.ordinal
+             AND n.kind = 'ask'
+             AND n.status = 'completed'
+            GROUP BY wl.session_id
+          )
+          SELECT
+            ls.session_id,
+            NULL,
+            MAX(-1, COALESCE(eb.max_turn, -1), COALESCE(wb.max_turn, -1)),
+            ?,
+            ?
+          FROM legacy_sessions ls
+          LEFT JOIN event_bounds eb ON eb.session_id = ls.session_id
+          LEFT JOIN workflow_bounds wb ON wb.session_id = ls.session_id`,
+          migrationNow,
+          migrationNow,
+        );
       }
       const dwfRunCols = this.db
         .prepare(`PRAGMA table_info(dwf_run)`)

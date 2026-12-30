@@ -25,6 +25,7 @@
 //      `nodesUsed` 由 `node-dispatched` 的首次相位跃迁计数（同一实例重放不重复计数），
 //      没有任何上限可供反算，也不需要。
 
+import type { ProviderStopDetails } from "../../engine/run-terminal.js";
 import {
   WORKFLOW_RUNS_LIMITS,
   type WorkflowRunNode,
@@ -579,6 +580,10 @@ function applyWorkflowRunEvent(
         status === "stopped" ? readWorkflowRunStopReason(payload.stopReason) : undefined;
       const carriedStopSource =
         status === "stopped" ? readWorkflowRunStopSource(payload.stopSource) : undefined;
+      const carriedProviderStop =
+        status === "stopped" && carriedStopReason === "provider"
+          ? readProviderStopDetails(error?.providerStop)
+          : undefined;
       const supersededBy =
         carriedStopReason === "superseded" ? readRunIdField(payload.supersededBy) : undefined;
       // 之前的 journal 里 `run-settled` 的 status 是
@@ -595,6 +600,7 @@ function applyWorkflowRunEvent(
         status: terminal ? status : "errored",
         ...(carriedStopReason === undefined ? {} : { stopReason: carriedStopReason }),
         ...(carriedStopSource === undefined ? {} : { stopSource: carriedStopSource }),
+        ...(carriedProviderStop === undefined ? {} : { providerStop: carriedProviderStop }),
         ...(supersededBy === undefined ? {} : { supersededBy }),
         ...(settledMessage === undefined
           ? {}
@@ -655,4 +661,64 @@ function workflowReportPreview(item: unknown): string {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const VALID_PROVIDER_STOP_KINDS = new Set<ProviderStopDetails["kind"]>([
+  "auth",
+  "not_configured",
+  "model_unavailable",
+  "invalid_request",
+  "quota",
+  "session_not_found",
+  "other",
+]);
+
+function readBoundedOptionalString(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length <= maxLen ? trimmed : trimmed.slice(0, maxLen);
+}
+
+/**
+ * Extracts and bounds structured `ProviderStopDetails` from `run-settled` payloads so live
+ * streaming and cold journal replay share one authoritative projection shape without string scraping.
+ */
+export function readProviderStopDetails(value: unknown): ProviderStopDetails | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  const kind = typeof value.kind === "string" && VALID_PROVIDER_STOP_KINDS.has(value.kind as ProviderStopDetails["kind"])
+    ? (value.kind as ProviderStopDetails["kind"])
+    : undefined;
+  const reason = readBoundedOptionalString(value.reason, 128);
+  if (!kind || !reason) return undefined;
+  const out: ProviderStopDetails = { kind, reason };
+  const providerId = readBoundedOptionalString(value.providerId, 256);
+  if (providerId) out.providerId = providerId;
+  const providerLabel = readBoundedOptionalString(value.providerLabel, 128);
+  if (providerLabel) out.providerLabel = providerLabel;
+  const modelId = readBoundedOptionalString(value.modelId, 256);
+  if (modelId) out.modelId = modelId;
+  const providerCode = readBoundedOptionalString(value.providerCode, 128);
+  if (providerCode) out.providerCode = providerCode;
+  const subagent = readBoundedOptionalString(value.subagent, 256);
+  if (subagent) out.subagent = subagent;
+  const subagentName = readBoundedOptionalString(value.subagentName, WORKFLOW_RUNS_LIMITS.maxActorNameLength);
+  if (subagentName) out.subagentName = subagentName;
+  const phase = readBoundedOptionalString(value.phase, WORKFLOW_RUNS_LIMITS.maxPhaseNameLength);
+  if (phase) out.phase = phase;
+  const sessionId = readBoundedOptionalString(value.sessionId, WORKFLOW_RUNS_LIMITS.maxSessionIdLength);
+  if (sessionId) out.sessionId = sessionId;
+  const nativeSessionId = readBoundedOptionalString(value.nativeSessionId, WORKFLOW_RUNS_LIMITS.maxSessionIdLength);
+  if (nativeSessionId) out.nativeSessionId = nativeSessionId;
+  const stopToken = readBoundedOptionalString(value.stopToken, 128);
+  if (stopToken) out.stopToken = stopToken;
+  if (typeof value.consumedAt === "number" && Number.isFinite(value.consumedAt) && value.consumedAt > 0) {
+    out.consumedAt = Math.floor(value.consumedAt);
+  }
+  const rawMessage = readBoundedOptionalString(value.rawMessage, WORKFLOW_RUNS_LIMITS.maxErrorLength);
+  if (rawMessage) out.rawMessage = rawMessage;
+  if (typeof value.resetAt === "number" && Number.isFinite(value.resetAt) && value.resetAt > 0) {
+    out.resetAt = Math.floor(value.resetAt);
+  }
+  return out;
 }

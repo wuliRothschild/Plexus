@@ -187,7 +187,7 @@ describe("v0.1.6 Workflow Lead Session Rebinding UI", () => {
     );
 
     // Switch to manual entry / offline host and enter a session ID directly
-    const sessionInput = await screen.findByPlaceholderText(/session/i);
+    const sessionInput = await screen.findByTestId("owner-session-id-input");
     fireEvent.change(sessionInput, { target: { value: "kettu-offline-99" } });
 
     expect(screen.getByTestId("owner-offline-hint")).toBeInTheDocument();
@@ -361,6 +361,282 @@ describe("v0.1.6 Workflow Lead Session Rebinding UI", () => {
     });
     expect(usePlexusStore.getState().workflowMeta["dwfrun-store-1"]?.lastWakeupStatus?.state).toBe(
       "offline",
+    );
+  });
+
+  it("renders master-detail harness/directory filters, deduplicates host bridge pills, loads on-demand preview, and clamps ownerLabel to 256 chars", async () => {
+    const longTitle = "L".repeat(380);
+    const onLoadHostSessions = vi.fn().mockResolvedValue({
+      bridges: [
+        {
+          bridgeId: "agy-1",
+          hostKind: "antigravity",
+          callbackUrl: "http://127.0.0.1:41001/wakeup",
+          heartbeatIntervalMs: 60_000,
+          leaseTtlMs: 180_000,
+          epoch: 1,
+          status: "online",
+          sessionCount: 1,
+          registeredAt: 1000,
+          lastHeartbeatAt: 1000,
+          expiresAt: 181_000,
+        },
+        {
+          bridgeId: "agy-2",
+          hostKind: "antigravity",
+          callbackUrl: "http://127.0.0.1:41002/wakeup",
+          heartbeatIntervalMs: 60_000,
+          leaseTtlMs: 180_000,
+          epoch: 1,
+          status: "online",
+          sessionCount: 1,
+          registeredAt: 1000,
+          lastHeartbeatAt: 1000,
+          expiresAt: 181_000,
+        },
+      ],
+      sessions: [
+        {
+          hostKind: "codex",
+          sessionId: "cx-1",
+          title: longTitle,
+          cwd: "C:\\Work\\Plexus",
+          projectName: "Plexus",
+          model: "gpt-6.3-astra",
+          turnCount: 12,
+          reachability: "offline",
+          updatedAt: Date.now() - 120_000,
+        },
+        {
+          hostKind: "kettu",
+          sessionId: "kt-1",
+          title: "Kettu Other Repo",
+          cwd: "C:\\Work\\Alpha",
+          projectName: "Alpha",
+          reachability: "bridge_confirmed",
+          updatedAt: Date.now() - 60_000,
+        },
+      ],
+    });
+    const onLoadHostSessionPreview = vi.fn().mockResolvedValue({
+      hostKind: "codex",
+      sessionId: "cx-1",
+      firstPrompt: "Please inspect the workflow state machine.",
+      lastReplyPreview: "All invariants verified.",
+      turnCount: 12,
+    });
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <WorkflowOwnerRebindModal
+        open={true}
+        workflowCwd="C:\Work\Plexus"
+        registeredHarnesses={["antigravity", "codex", "claude", "hermes"]}
+        onLoadHostSessions={onLoadHostSessions}
+        onLoadHostSessionPreview={onLoadHostSessionPreview}
+        onConfirm={onConfirm}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(onLoadHostSessions).toHaveBeenCalled());
+
+    // 1. Two online Antigravity bridges deduplicate into a SINGLE pill showing "2 instances"
+    const strip = screen.getByTestId("owner-bridge-strip");
+    expect(strip.querySelectorAll(".plexus-badge")).toHaveLength(1);
+    expect(strip.textContent).toContain("Antigravity");
+    expect(strip.textContent).toContain("2 instances");
+
+    // 2. Empty Plexus tab is hidden; registered harnesses (e.g. Hermes with 0) remain clickable
+    expect(screen.queryByTestId("owner-harness-tab-plexus")).toBeNull();
+    expect(screen.getByTestId("owner-harness-tab-hermes")).toBeInTheDocument();
+
+    // 3. Filter to Current Directory hides Alpha repo session
+    fireEvent.click(screen.getByTestId("owner-scope-current"));
+    expect(screen.queryByText("Kettu Other Repo")).toBeNull();
+    expect(screen.getByTestId("owner-session-option-codex-cx-1")).toBeInTheDocument();
+
+    // 4. Clicking codex session triggers on-demand preview and clamps ownerLabel <= 256
+    fireEvent.click(screen.getByTestId("owner-session-option-codex-cx-1"));
+    await waitFor(() => expect(onLoadHostSessionPreview).toHaveBeenCalledWith("codex", "cx-1"));
+    expect(await screen.findByText(/Please inspect the workflow state machine/i)).toBeInTheDocument();
+    expect(screen.getByText(/All invariants verified/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("owner-confirm-btn"));
+    await waitFor(() =>
+      expect(onConfirm).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ownerHost: "codex",
+          ownerSessionId: "cx-1",
+          ownerLabel: "L".repeat(256),
+        }),
+      ),
+    );
+  });
+
+  it("renders dedicated session_not_found recovery CTA in WorkflowRunSidePane instead of quota copy and switches to resume once consumedAt is set", async () => {
+    const onResetActorSession = vi.fn().mockResolvedValue(undefined);
+    const onResume = vi.fn();
+
+    const stoppedRun: WorkflowRunState = {
+      ...sampleRun,
+      status: "stopped",
+      stopReason: "provider",
+      error: "Session not found: nat-dead-999",
+      providerStop: {
+        kind: "session_not_found",
+        reason: "session_not_found",
+        subagent: "lane-1@1",
+        subagentName: "Worker",
+        sessionId: "wf_run_lane1_1",
+        nativeSessionId: "nat-dead-999",
+        stopToken: "tok-gen-1",
+      },
+    };
+
+    const { rerender } = render(
+      <WorkflowRunSidePane
+        run={stoppedRun}
+        graph={sampleGraph}
+        title="Recovery Flow"
+        onResetActorSession={onResetActorSession}
+        onResume={onResume}
+      />,
+    );
+
+    expect(screen.queryByTestId("provider-paused-banner")).toBeNull();
+    const banner = screen.getByTestId("session-not-found-paused-banner");
+    expect(banner.textContent).not.toMatch(/quota exhausted/i);
+
+    fireEvent.click(screen.getByTestId("reset-actor-session-btn"));
+    await waitFor(() =>
+      expect(onResetActorSession).toHaveBeenCalledWith({
+        runId: "dwfrun-owner-ui-1",
+        siteId: "lane-1",
+        ordinal: 1,
+        expectedStopToken: "tok-gen-1",
+        expectedNativeSessionId: "nat-dead-999",
+        autoResume: true,
+      }),
+    );
+
+    // Once consumedAt is persisted, CTA switches cleanly to Resume & Retry
+    rerender(
+      <WorkflowRunSidePane
+        run={{
+          ...stoppedRun,
+          providerStop: {
+            ...stoppedRun.providerStop!,
+            consumedAt: Date.now(),
+          },
+        }}
+        graph={sampleGraph}
+        title="Recovery Flow"
+        onResetActorSession={onResetActorSession}
+        onResume={onResume}
+      />,
+    );
+    expect(screen.queryByTestId("reset-actor-session-btn")).toBeNull();
+    fireEvent.click(screen.getByTestId("session-not-found-resume-btn"));
+    expect(onResume).toHaveBeenCalledWith("dwfrun-owner-ui-1");
+  });
+
+  it("closes G2-11 & P2-01: preserves search, selected target, and handoff toggles across parent re-renders with new inline callbacks, and keeps POSIX directory case sensitivity", async () => {
+    const loadSpy = vi.fn().mockResolvedValue({
+      bridges: [],
+      sessions: [
+        {
+          hostKind: "codex",
+          sessionId: "cx-alpha-upper",
+          title: "Upper Alpha Session",
+          cwd: "/work/Alpha",
+          projectName: "Alpha",
+          reachability: "metadata_only",
+          updatedAt: Date.now() - 1_000,
+        },
+        {
+          hostKind: "claude",
+          sessionId: "cl-alpha-lower",
+          title: "Lower alpha Session",
+          cwd: "/work/alpha",
+          projectName: "alpha",
+          reachability: "metadata_only",
+          updatedAt: Date.now() - 2_000,
+        },
+      ],
+    });
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+    const currentOwner = {
+      host: "kettu" as const,
+      sessionId: "kt-orig-1",
+      label: "Original Kettu",
+      bridgeStatus: "online" as const,
+    };
+
+    const { rerender } = render(
+      <WorkflowOwnerRebindModal
+        open={true}
+        currentOwner={currentOwner}
+        workflowCwd="/work/Alpha"
+        registeredHarnesses={["codex", "claude", "kettu"]}
+        onLoadHostSessions={(opts) => loadSpy(opts)}
+        onLoadHostSessionPreview={async (hostKind, sessionId) => ({
+          hostKind,
+          sessionId,
+          available: true,
+        })}
+        onConfirm={onConfirm}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(1));
+
+    // P2-01: Current directory filter on Linux `/work/Alpha` MUST NOT match `/work/alpha`!
+    fireEvent.click(screen.getByTestId("owner-scope-current"));
+    expect(screen.getByTestId("owner-session-option-codex-cx-alpha-upper")).toBeInTheDocument();
+    expect(screen.queryByTestId("owner-session-option-claude-cl-alpha-lower")).toBeNull();
+
+    // User types search, selects codex session, and checks notifyNewOwner
+    const searchInput = screen.getByTestId("owner-search-input") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "Upper" } });
+    fireEvent.click(screen.getByTestId("owner-session-option-codex-cx-alpha-upper"));
+    const notifyCheckbox = screen.getByTestId("owner-notify-checkbox") as HTMLInputElement;
+    fireEvent.click(notifyCheckbox);
+    expect(notifyCheckbox.checked).toBe(true);
+
+    // G2-11: Simulate parent re-render with brand-new inline callbacks (e.g. from bus events)
+    rerender(
+      <WorkflowOwnerRebindModal
+        open={true}
+        currentOwner={{ ...currentOwner }}
+        workflowCwd="/work/Alpha"
+        registeredHarnesses={["codex", "claude", "kettu"]}
+        onLoadHostSessions={(opts) => loadSpy(opts)}
+        onLoadHostSessionPreview={async (hostKind, sessionId) => ({
+          hostKind,
+          sessionId,
+          available: true,
+        })}
+        onConfirm={onConfirm}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // User draft state MUST survive intact with ZERO redundant discovery fetches!
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(searchInput.value).toBe("Upper");
+    expect(notifyCheckbox.checked).toBe(true);
+
+    fireEvent.click(screen.getByTestId("owner-confirm-btn"));
+    await waitFor(() =>
+      expect(onConfirm).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ownerHost: "codex",
+          ownerSessionId: "cx-alpha-upper",
+          notifyNewOwner: true,
+        }),
+      ),
     );
   });
 });

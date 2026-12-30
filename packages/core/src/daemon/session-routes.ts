@@ -3,7 +3,8 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   buildContextHandoff,
-  detectProviderErrorBannerInText,
+  classifyRuntimeError,
+  normalizeTurnOutcome,
   parseModelRef,
   SessionBranchRequestSchema,
   SessionCreateRequestSchema,
@@ -617,6 +618,8 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             }
           }
 
+          outcome = normalizeTurnOutcome(outcome);
+
           // Bounded 1-shot continuation when a turn stops with empty output or leaked DSML/tool markup.
           if (!abortController.signal.aborted && outcome.status === "completed") {
             const check = detectIncompleteOrDegenerateTurnOutput({
@@ -626,19 +629,35 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             });
             if (check.incomplete && check.continuationPrompt) {
               try {
-                const cont = await adapter.runtime.sendTurn(
-                  {
-                    sessionId,
-                    prompt: check.continuationPrompt,
-                    signal: abortController.signal,
-                  },
-                  onTurnEvent,
+                const cont = normalizeTurnOutcome(
+                  await adapter.runtime.sendTurn(
+                    {
+                      sessionId,
+                      prompt: check.continuationPrompt,
+                      signal: abortController.signal,
+                    },
+                    onTurnEvent,
+                  ),
                 );
                 if (cont.status === "completed" && cont.text.trim().length > 0) {
                   outcome = cont;
+                } else if (cont.status === "failed" || cont.status === "cancelled") {
+                  // Never mask a failed continuation (e.g. quota banner or session_not_found) behind a stale empty completed turn!
+                  outcome = cont;
                 }
-              } catch {
-                // Preserve original completed turn if continuation errors.
+              } catch (contErr) {
+                if (abortController.signal.aborted) {
+                  outcome = { status: "cancelled", text: outcome.text };
+                } else {
+                  const classifiedCont = classifyRuntimeError(contErr);
+                  outcome = {
+                    status: "failed",
+                    text: "",
+                    error: classifiedCont.message.slice(0, 4_096),
+                    errorClass: classifiedCont.kind,
+                    runtimeError: classifiedCont,
+                  };
+                }
               }
             }
           }
@@ -654,21 +673,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             };
           }
 
-          if (
-            outcome.status === "completed" &&
-            ((outcome.toolCallCount ?? 0) === 0 || /^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(outcome.text))
-          ) {
-            const bannerErr = detectProviderErrorBannerInText(outcome.text);
-            if (bannerErr) {
-              outcome = {
-                ...outcome,
-                status: "failed",
-                error: outcome.text.trim(),
-                errorClass: bannerErr.kind,
-                runtimeError: bannerErr,
-              };
-            }
-          }
+          outcome = normalizeTurnOutcome(outcome);
 
           if (outcome.status === "completed") {
             daemon.turnRollback.commitTurn(sessionId);
@@ -781,6 +786,22 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     }
   };
 
+  const requireAuthorizedSession = (
+    sessionId: string,
+    ctx: { req: import("node:http").IncomingMessage; url: URL; sendJson: (status: number, body: unknown) => void },
+  ): boolean => {
+    if (!daemon.isScopedCaller(ctx.req, ctx.url)) return true;
+    const target = daemon.sessions.get(sessionId);
+    if (!daemon.canCallerAccessSession(target, ctx.req, ctx.url)) {
+      ctx.sendJson(403, {
+        ok: false,
+        error: "Scoped child session callers cannot access sessions outside their authorized scope",
+      });
+      return false;
+    }
+    return true;
+  };
+
   daemon.addRoute(async (ctx) => {
     if (ctx.pathname === "/api/skills" && ctx.method === "GET") {
       const cwd = ctx.url.searchParams.get("cwd") ?? process.cwd();
@@ -790,7 +811,12 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
 
     if (ctx.pathname === "/api/sessions" && ctx.method === "GET") {
       const scopeId = ctx.url.searchParams.get("scopeId") ?? undefined;
-      ctx.sendJson(200, { sessions: daemon.sessions.list({ scopeId }) });
+      const sessions = daemon.filterVisibleSessions(
+        daemon.sessions.list({ scopeId }),
+        ctx.req,
+        ctx.url,
+      );
+      ctx.sendJson(200, { sessions });
       return true;
     }
 
@@ -809,6 +835,13 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           systemPrompt?: string;
         }>();
         if (body.session) {
+          if (daemon.isScopedCaller(ctx.req, ctx.url)) {
+            ctx.sendJson(403, {
+              ok: false,
+              error: "Scoped child session callers cannot directly upsert raw session records",
+            });
+            return true;
+          }
           daemon.sessions.upsert(body.session, { mode: body.mode, scopeId: body.scopeId });
           daemon.bus.publish({
             scope: body.scopeId ?? body.session.sessionId,
@@ -848,6 +881,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const patchSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(ctx.pathname);
     if (patchSessionMatch && ctx.method === "PATCH") {
       const sessionId = decodeURIComponent(patchSessionMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       try {
         const parsed = SessionRenameRequestSchema.parse(await ctx.readJsonBody());
         const metaRow = daemon.sessions.getWithMetadata(sessionId);
@@ -877,6 +911,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const branchSessionMatch = /^\/api\/sessions\/([^/]+)\/branch$/.exec(ctx.pathname);
     if (branchSessionMatch && ctx.method === "POST") {
       const sourceSessionId = decodeURIComponent(branchSessionMatch[1]!);
+      if (!requireAuthorizedSession(sourceSessionId, ctx)) return true;
       try {
         const parsed = SessionBranchRequestSchema.parse(await ctx.readJsonBody());
         const sourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
@@ -1020,6 +1055,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const duplicateSessionMatch = /^\/api\/sessions\/([^/]+)\/duplicate$/.exec(ctx.pathname);
     if (duplicateSessionMatch && ctx.method === "POST") {
       const sourceSessionId = decodeURIComponent(duplicateSessionMatch[1]!);
+      if (!requireAuthorizedSession(sourceSessionId, ctx)) return true;
       try {
         const parsed = SessionDuplicateRequestSchema.parse(await ctx.readJsonBody());
         const sourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
@@ -1098,6 +1134,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const transcriptMatch = /^\/api\/sessions\/([^/]+)\/transcript$/.exec(ctx.pathname);
     if (transcriptMatch && ctx.method === "GET") {
       const sessionId = decodeURIComponent(transcriptMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       const session = daemon.sessions.get(sessionId);
       if (!session) {
         ctx.sendJson(404, { error: `Session "${sessionId}" not found` });
@@ -1116,6 +1153,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const turnMatch = /^\/api\/sessions\/([^/]+)\/turn$/.exec(ctx.pathname);
     if (turnMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(turnMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       // Count in-flight HTTP turn requests synchronously BEFORE reading body so `/api/shutdown?ifIdle=1`
       // never observes idle=0 while a turn request body is still streaming (P1-22).
       preparingTurnCount += 1;
@@ -1156,6 +1194,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const cancelMatch = /^\/api\/sessions\/([^/]+)\/cancel$/.exec(ctx.pathname);
     if (cancelMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(cancelMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       cancellingTurnCount += 1;
       try {
         const metaRow = daemon.sessions.getWithMetadata(sessionId);
@@ -1192,6 +1231,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const switchMatch = /^\/api\/sessions\/([^/]+)\/switch-model$/.exec(ctx.pathname);
     if (switchMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(switchMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       try {
         const body = SwitchModelRequestSchema.parse(await ctx.readJsonBody());
         const metaRow = daemon.sessions.getWithMetadata(sessionId);
@@ -1257,6 +1297,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const sessionWakeMatch = /^\/api\/sessions\/([^/]+)\/wake$/.exec(ctx.pathname);
     if (sessionWakeMatch && ctx.method === "POST") {
       const id = decodeURIComponent(sessionWakeMatch[1]!);
+      if (!requireAuthorizedSession(id, ctx)) return true;
       preparingTurnCount += 1;
       try {
         const body = await ctx.readJsonBody<{ prompt?: string }>();
@@ -1278,6 +1319,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const handoffMatch = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(ctx.pathname);
     if (handoffMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(handoffMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       const rec = daemon.sessions.get(sessionId);
       const body = await ctx.readJsonBody<{
         goal?: string;
@@ -1354,6 +1396,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const openNativeMatch = /^\/api\/sessions\/([^/]+)\/open-native$/.exec(ctx.pathname);
     if (openNativeMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(openNativeMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       const rec = daemon.sessions.get(sessionId);
       if (!rec) {
         ctx.sendJson(404, { error: `Unknown session ${sessionId}` });
@@ -1417,9 +1460,11 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       ctx.pathname,
     );
     if (sessionAttachMatch && ctx.method === "GET") {
+      const attachSessionId = decodeURIComponent(sessionAttachMatch[1]!);
+      if (!requireAuthorizedSession(attachSessionId, ctx)) return true;
       const resolved = resolveStagedAttachmentPath({
         baseDir: daemon.paths.sessionAttachmentsDir,
-        scopeId: decodeURIComponent(sessionAttachMatch[1]!),
+        scopeId: attachSessionId,
         messageId: decodeURIComponent(sessionAttachMatch[2]!),
         fileName: decodeURIComponent(sessionAttachMatch[3]!),
       });
@@ -1440,6 +1485,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     const deleteSessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(ctx.pathname);
     if (deleteSessionMatch && ctx.method === "DELETE") {
       const sessionId = decodeURIComponent(deleteSessionMatch[1]!);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
       const metaRow = daemon.sessions.getWithMetadata(sessionId);
       if (!metaRow) {
         ctx.sendJson(404, { ok: false, error: `Session "${sessionId}" not found` });

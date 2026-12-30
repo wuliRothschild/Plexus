@@ -17,11 +17,13 @@ import {
   BridgeWakeRequestSchema,
   bridgeTierToPermissions,
   canDelegateBridgeTier,
+  classifyRuntimeError,
   DEFAULT_BRIDGE_DEFAULT_TIMEOUT_MS,
   DEFAULT_BRIDGE_MAX_ACTIVE_PER_CALLER,
   DEFAULT_BRIDGE_MAX_CONCURRENT_PER_CALLER,
   formatUserInputAnswersSummary,
   formatUserInputQuestionsPrompt,
+  normalizeTurnOutcome,
   normalizeUserInputAnswers,
   packBridgeInboxItems,
   parseCallerIdentity,
@@ -85,6 +87,61 @@ export interface BridgeServiceOptions {
   /** Base backoff delay (ms) before resuming a task after a transient ECONNRESET/5xx crash (default `2000`). */
   transientRetryBaseMs?: number;
   env?: NodeJS.ProcessEnv;
+}
+
+function isValidPermissionPolicy(raw: unknown): raw is PermissionPolicy {
+  return raw === "read-only" || raw === "ask" || raw === "auto-edit" || raw === "full-auto";
+}
+
+function resolveBridgePermissions(opts: {
+  effectiveTier: BridgePermissionTier;
+  explicitTier?: BridgePermissionTier;
+  inheritedPolicy?: PermissionPolicy;
+  storedPolicy?: unknown;
+}): { permission: PermissionCeiling; permissionPolicy: PermissionPolicy } {
+  const tierDefaults = bridgeTierToPermissions(opts.effectiveTier);
+  if (opts.explicitTier) {
+    return tierDefaults;
+  }
+  const candidate = isValidPermissionPolicy(opts.storedPolicy)
+    ? opts.storedPolicy
+    : opts.inheritedPolicy;
+  if (candidate && permissionPolicyToBridgeTier(candidate) === opts.effectiveTier) {
+    return {
+      permission: tierDefaults.permission,
+      permissionPolicy: candidate,
+    };
+  }
+  return tierDefaults;
+}
+
+function buildBridgeSessionMetadata(opts: {
+  taskId: string;
+  caller: string;
+  tier: BridgePermissionTier;
+  permissionPolicy: PermissionPolicy;
+  prevMeta?: Record<string, unknown>;
+  worktreePath?: string;
+  repoRoot?: string;
+  baseCommit?: string;
+  extra?: Record<string, unknown>;
+}): Record<string, unknown> {
+  return {
+    ...(opts.prevMeta ?? {}),
+    bridgeTaskId: opts.taskId,
+    bridgeCaller: opts.caller,
+    bridgeTier: opts.tier,
+    bridgePermissionPolicy: opts.permissionPolicy,
+    plexusOwnedNativeSession: true,
+    ...(opts.worktreePath
+      ? {
+          worktreePath: opts.worktreePath,
+          ...(opts.repoRoot ? { repoRoot: opts.repoRoot } : {}),
+          ...(opts.baseCommit ? { baseCommit: opts.baseCommit } : {}),
+        }
+      : {}),
+    ...(opts.extra ?? {}),
+  };
 }
 
 interface PendingBridgeSlot {
@@ -1124,7 +1181,15 @@ export class BridgeService {
     const taskId = makeTaskId(resolvedHarnessId);
     const sessionId = `sess_${taskId}`;
     const modelTarget = this.buildModelTarget(resolvedHarnessId, resolvedModel, resolvedEffort);
-    const { permission, permissionPolicy } = bridgeTierToPermissions(effectiveTier);
+    const parentStoredPolicy = parentTask
+      ? this.daemon.sessions.getWithMetadata(parentTask.sessionId)?.metadata.bridgePermissionPolicy
+      : undefined;
+    const { permission, permissionPolicy } = resolveBridgePermissions({
+      effectiveTier,
+      explicitTier: input.tier,
+      inheritedPolicy,
+      storedPolicy: parentStoredPolicy,
+    });
     const now = Date.now();
     const timeoutMs = input.timeoutMs ?? this.defaultTimeoutMs;
     const displayRole = input.role?.trim() || input.name || `${resolvedHarnessId} subagent`;
@@ -1203,6 +1268,7 @@ export class BridgeService {
             bridgeTaskId: taskId,
             bridgeCaller: caller,
             bridgeTier: effectiveTier,
+            bridgePermissionPolicy: permissionPolicy,
             plexusOwnedNativeSession: true,
             ...(worktreePath ? { worktreePath, repoRoot, baseCommit } : {}),
           },
@@ -1280,6 +1346,7 @@ export class BridgeService {
             bridgeTaskId: taskId,
             bridgeCaller: caller,
             bridgeTier: effectiveTier,
+            bridgePermissionPolicy: permissionPolicy,
             plexusOwnedNativeSession: true,
             ...(worktreePath ? { worktreePath, repoRoot, baseCommit } : {}),
           },
@@ -1472,7 +1539,10 @@ export class BridgeService {
 
       const liveStatus = await adapter.runtime.getSessionStatus(updated.sessionId);
       if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
-        const { permission, permissionPolicy } = bridgeTierToPermissions(updated.tier);
+        const { permission, permissionPolicy } = resolveBridgePermissions({
+          effectiveTier: updated.tier,
+          storedPolicy: storedMeta?.metadata.bridgePermissionPolicy,
+        });
         const target =
           storedSession?.modelTarget ??
           this.buildModelTarget(updated.harnessId, updated.modelRef, updated.effort);
@@ -1518,6 +1588,7 @@ export class BridgeService {
           bridgeTaskId: updated.taskId,
           bridgeCaller: updated.caller,
           bridgeTier: updated.tier,
+          bridgePermissionPolicy: permissionPolicy,
           plexusOwnedNativeSession: true,
         };
         delete nextMeta.pendingHandoffContext;
@@ -1653,12 +1724,17 @@ export class BridgeService {
 
     const newTaskId = makeTaskId(targetHarnessId);
     const newSessionId = `sess_${newTaskId}`;
-    const sourceSession = this.daemon.sessions.get(source.sessionId);
+    const sourceSessionMeta = this.daemon.sessions.getWithMetadata(source.sessionId);
+    const sourceSession = sourceSessionMeta?.session;
     const modelTarget =
       !input.model && !input.harnessId && !input.effort && sourceSession
         ? sourceSession.modelTarget
         : this.buildModelTarget(targetHarnessId, targetModelRef, targetEffort);
-    const { permission, permissionPolicy } = bridgeTierToPermissions(effectiveTier);
+    const { permission, permissionPolicy } = resolveBridgePermissions({
+      effectiveTier,
+      explicitTier: input.tier,
+      storedPolicy: sourceSessionMeta?.metadata.bridgePermissionPolicy,
+    });
     const now = Date.now();
     const timeoutMs = input.timeoutMs ?? source.timeoutMs ?? this.defaultTimeoutMs;
     const displayRole =
@@ -1798,6 +1874,7 @@ export class BridgeService {
             bridgeTaskId: newTaskId,
             bridgeCaller: caller,
             bridgeTier: effectiveTier,
+            bridgePermissionPolicy: permissionPolicy,
             plexusOwnedNativeSession: true,
             branchedFromSessionId: source.sessionId,
             forkedFromTaskId: source.taskId,
@@ -1864,6 +1941,7 @@ export class BridgeService {
               bridgeTaskId: newTaskId,
               bridgeCaller: caller,
               bridgeTier: effectiveTier,
+              bridgePermissionPolicy: permissionPolicy,
               plexusOwnedNativeSession: true,
               branchedFromSessionId: source.sessionId,
               forkedFromTaskId: source.taskId,
@@ -2066,6 +2144,7 @@ export class BridgeService {
             bridgeTaskId: slot.taskId,
             bridgeCaller: slot.caller,
             bridgeTier: slot.effectiveTier,
+            bridgePermissionPolicy: slot.permissionPolicy,
             plexusOwnedNativeSession: true,
             ...(slot.worktreePath
               ? {
@@ -2277,8 +2356,12 @@ export class BridgeService {
         if (liveStatus && liveStatus.status !== "cancelled" && liveStatus.status !== "failed") {
           return;
         }
-        const storedSession = this.daemon.sessions.get(task.sessionId);
-        const { permission, permissionPolicy } = bridgeTierToPermissions(task.tier);
+        const storedSessionMeta = this.daemon.sessions.getWithMetadata(task.sessionId);
+        const storedSession = storedSessionMeta?.session;
+        const { permission, permissionPolicy } = resolveBridgePermissions({
+          effectiveTier: task.tier,
+          storedPolicy: storedSessionMeta?.metadata.bridgePermissionPolicy,
+        });
         const target =
           storedSession?.modelTarget ??
           this.buildModelTarget(task.harnessId, task.modelRef, task.effort);
@@ -2318,19 +2401,16 @@ export class BridgeService {
           {
             mode: "bridge",
             scopeId: `bridge:${task.taskId}`,
-            metadata: {
-              bridgeTaskId: task.taskId,
-              bridgeCaller: task.caller,
-              bridgeTier: task.tier,
-              plexusOwnedNativeSession: true,
-              ...(task.worktreePath
-                ? {
-                    worktreePath: task.worktreePath,
-                    repoRoot: task.repoRoot,
-                    baseCommit: task.baseCommit,
-                  }
-                : {}),
-            },
+            metadata: buildBridgeSessionMetadata({
+              taskId: task.taskId,
+              caller: task.caller,
+              tier: task.tier,
+              permissionPolicy,
+              prevMeta: storedSessionMeta?.metadata,
+              worktreePath: task.worktreePath,
+              repoRoot: task.repoRoot,
+              baseCommit: task.baseCommit,
+            }),
           },
         );
       };
@@ -2416,20 +2496,25 @@ export class BridgeService {
           let attemptOutcome: Awaited<ReturnType<typeof adapter.runtime.sendTurn>>;
           let thrownError: unknown;
           try {
-            attemptOutcome = await adapter.runtime.sendTurn(
-              {
-                sessionId: task.sessionId,
-                prompt: currentTurnPrompt,
-                signal: abortController.signal,
-              },
-              handleRuntimeEvent,
+            attemptOutcome = normalizeTurnOutcome(
+              await adapter.runtime.sendTurn(
+                {
+                  sessionId: task.sessionId,
+                  prompt: currentTurnPrompt,
+                  signal: abortController.signal,
+                },
+                handleRuntimeEvent,
+              ),
             );
           } catch (err) {
             thrownError = err;
+            const classified = classifyRuntimeError(err);
             attemptOutcome = {
               status: "failed",
               text: "",
-              error: err instanceof Error ? err.message : String(err),
+              error: classified.message.slice(0, 4_096),
+              errorClass: classified.kind,
+              runtimeError: classified,
             };
           }
 
@@ -2440,11 +2525,18 @@ export class BridgeService {
             !timedOut &&
             !abortController.signal.aborted &&
             attemptOutcome.status === "failed" &&
-            isTransientRecoverableTurnError(attemptOutcome.error ?? (thrownError instanceof Error ? thrownError.message : "")) &&
+            isTransientRecoverableTurnError(
+              attemptOutcome.error ?? (thrownError instanceof Error ? thrownError.message : ""),
+              attemptOutcome.errorClass,
+            ) &&
             transientAttempt < MAX_TRANSIENT_CRASH_RECOVERY_ATTEMPTS;
 
           if (!isRecoverableFailure) {
-            if (thrownError !== undefined && attemptOutcome.status === "failed" && !isTransientRecoverableTurnError(attemptOutcome.error)) {
+            if (
+              thrownError !== undefined &&
+              attemptOutcome.status === "failed" &&
+              !isTransientRecoverableTurnError(attemptOutcome.error, attemptOutcome.errorClass)
+            ) {
               throw thrownError;
             }
             outcome = attemptOutcome;
@@ -2484,6 +2576,7 @@ export class BridgeService {
         }
 
         if (!outcome || this.disposed || !this.daemon.db.isOpen) return;
+        outcome = normalizeTurnOutcome(outcome);
 
         // Bounded continuation loop for empty-after-work, malformed DSML/patch markup, or truncated replies.
         for (
@@ -2504,13 +2597,15 @@ export class BridgeService {
           runEntry.inFlightTools.clear();
           markProgress("starting");
           try {
-            const continuation = await adapter.runtime.sendTurn(
-              {
-                sessionId: task.sessionId,
-                prompt: detected.continuationPrompt,
-                signal: abortController.signal,
-              },
-              handleRuntimeEvent,
+            const continuation = normalizeTurnOutcome(
+              await adapter.runtime.sendTurn(
+                {
+                  sessionId: task.sessionId,
+                  prompt: detected.continuationPrompt,
+                  signal: abortController.signal,
+                },
+                handleRuntimeEvent,
+              ),
             );
             if (this.disposed || !this.daemon.db.isOpen) return;
             cumulativeToolCalls = Math.max(
@@ -2524,8 +2619,18 @@ export class BridgeService {
                 lastReasoning: continuation.lastReasoning ?? outcome.lastReasoning,
                 toolCallCount: cumulativeToolCalls,
               };
-            } else if (continuation.status === "cancelled" || timedOut || abortController.signal.aborted) {
-              outcome = continuation;
+            } else if (
+              continuation.status === "failed" ||
+              continuation.status === "cancelled" ||
+              timedOut ||
+              abortController.signal.aborted
+            ) {
+              // Never swallow a failed/cancelled continuation behind the prior empty completed outcome!
+              outcome = {
+                ...continuation,
+                lastReasoning: continuation.lastReasoning ?? outcome.lastReasoning,
+                toolCallCount: cumulativeToolCalls,
+              };
               break;
             } else {
               outcome = {
@@ -2535,10 +2640,23 @@ export class BridgeService {
               };
               break;
             }
-          } catch {
+          } catch (contErr) {
+            if (!timedOut && !abortController.signal.aborted) {
+              const classifiedCont = classifyRuntimeError(contErr);
+              outcome = {
+                status: "failed",
+                text: "",
+                error: classifiedCont.message.slice(0, 4_096),
+                errorClass: classifiedCont.kind,
+                runtimeError: classifiedCont,
+                lastReasoning: outcome.lastReasoning,
+                toolCallCount: cumulativeToolCalls,
+              };
+            }
             break;
           }
         }
+        outcome = normalizeTurnOutcome(outcome);
 
         const doneAt = Date.now();
         if (timedOut) {

@@ -714,6 +714,30 @@ export type RunEvent =
    */
   | { type: "import-cache-closed"; instance: InstanceRef; cause: ImportCloseCause; actorName?: string }
   /**
+   * 显式检查点重建已获授权（与 `dwf_run.failure_json.providerStop.consumedAt` 同事务持久化）。
+   * 跨越逻辑会话删除与 `claimRunForResumeCas()`，避免未完成重建的 actor 退回自动初始化。
+   */
+  | {
+      type: "session-reset-authorized";
+      actor: ActorRef;
+      sessionId: string;
+      stopToken: string;
+      checkpointDigest: string;
+      previousNativeSessionId?: string;
+      partialTranscript?: boolean;
+    }
+  /**
+   * 已授权的检查点重建已成功注入并完成首轮结算核销（与清除 `pendingCheckpointSeed` 同事务持久化），
+   * 终结对应待处理授权，确保后续正常恢复直接沿用新建原生会话。
+   */
+  | {
+      type: "session-reset-applied";
+      actor: ActorRef;
+      sessionId: string;
+      stopToken: string;
+      checkpointDigest: string;
+    }
+  /**
    * 控制流经过了一个 `phase("…")` 标记。**无站点、无 journal 行、无 driver 往返**——标记不是一步工作，它只是
    * 「跑到哪了」的一个刻度。`name` 是作者的原词（去两端空白，与分析器铸造阶段 id 的键同一）；
    * `ordinal` 按名字计数，**每次求值都发**：同名再入即 +1，分析器也正是把第二个同名标记读成

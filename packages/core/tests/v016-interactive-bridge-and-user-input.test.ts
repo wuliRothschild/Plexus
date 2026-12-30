@@ -228,6 +228,8 @@ import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let mode = process.env.MOCK_CODEX_MODE || "blocking_question";
 let currentThreadId = "thr_codex_001";
+let turnSeq = 0;
+let activeTurnId = "turn_1";
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 
 rl.on("line", (line) => {
@@ -248,7 +250,8 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "turn/start") {
-    const turnId = "turn_1";
+    const turnId = "turn_" + (++turnSeq);
+    activeTurnId = turnId;
     send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId } } });
     const promptText = msg.params?.input?.[0]?.text || "";
     if (promptText.includes("ASK_BLOCKING")) {
@@ -338,8 +341,8 @@ rl.on("line", (line) => {
   // Client response to our ServerRequest (item/tool/requestUserInput)
   if (msg.id === "srv_req_u1" && msg.result) {
     const out = "RECEIVED_ANSWERS:" + JSON.stringify(msg.result);
-    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { delta: out } });
-    send({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn_1", status: "completed" } } });
+    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { turnId: activeTurnId, delta: out } });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: activeTurnId, status: "completed" } } });
   }
 });
 `,

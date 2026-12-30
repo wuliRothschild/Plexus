@@ -137,6 +137,11 @@ async function startCallbackReceiver(
   ) => void | Promise<void>,
 ): Promise<{ url: string; close: () => Promise<void> }> {
   const srv = createServer((req, res) => {
+    if (req.method === "GET" && (req.url ?? "").endsWith("/health")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", async () => {
@@ -450,7 +455,7 @@ describe("v0.1.6 Multi-Host OwnerTarget, HostBridgeRegistry, Single Wakeup Autho
       }),
     });
     expect(spawnBRes.status).toBe(201);
-    const taskB = (await spawnBRes.json()) as { task: { tier: string } };
+    const taskB = (await spawnBRes.json()) as { task: { tier: string; sessionId: string } };
     expect(taskB.task.tier).toBe("work");
 
     // Cross-directory explicit cwd from kettu-full-a MUST be allowed (zero artificial directory walls)
@@ -479,7 +484,9 @@ describe("v0.1.6 Multi-Host OwnerTarget, HostBridgeRegistry, Single Wakeup Autho
     const byId = new Map(spawns.map((s) => [s.sessionId, s]));
     expect(resolve(byId.get(taskA.task.sessionId)!.cwd)).toBe(resolve(dirA));
     expect(byId.get(taskA.task.sessionId)!.permissionPolicy).toBe("full-auto");
-    expect(spawns.some((s) => resolve(s.cwd) === resolve(dirB))).toBe(true);
+    expect(resolve(byId.get(taskB.task.sessionId)!.cwd)).toBe(resolve(dirB));
+    // G2-04: Inherited host `ask` MUST NOT be promoted to `auto-edit` through Bridge tier `"work"`!
+    expect(byId.get(taskB.task.sessionId)!.permissionPolicy).toBe("ask");
     expect(spawns.some((s) => resolve(s.cwd) === resolve(dirExternal))).toBe(true);
 
     // INV-2: Child `task:*` caller forbidden from privileged routes
@@ -1561,6 +1568,7 @@ describe("v0.1.6 Multi-Host OwnerTarget, HostBridgeRegistry, Single Wakeup Autho
       port: 0,
       enableLock: false,
       inheritHostPermissions: true,
+      bridgeOptions: { probeHealth: async () => "alive" },
     });
     const baseR3 = createRecordingHarnessAdapter("mock-r3");
     daemon.registerAdapter(baseR3.adapter, "mock-r3");
@@ -1938,6 +1946,7 @@ describe("v0.1.6 Multi-Host OwnerTarget, HostBridgeRegistry, Single Wakeup Autho
       port: 0,
       enableLock: false,
       inheritHostPermissions: true,
+      bridgeOptions: { probeHealth: async () => "alive" },
     });
 
     let holdCancelSession = false;

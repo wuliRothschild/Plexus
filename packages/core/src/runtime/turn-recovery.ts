@@ -103,6 +103,7 @@ export function isTransientRecoverableTurnError(
     errorClass === "content_blocked" ||
     errorClass === "invalid_request" ||
     errorClass === "usage_limit" ||
+    errorClass === "session_not_found" ||
     errorClass === "unavailable"
   ) {
     return false;

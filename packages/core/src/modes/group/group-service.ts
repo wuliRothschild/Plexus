@@ -14,6 +14,7 @@ import {
   PostGroupMessageRequestSchema,
   RenameGroupMemberRequestSchema,
   defaultBotLoopGuardConfig,
+  isSessionNotFoundError,
   parseGroupMentions,
   suggestGroupMemberAlias,
   type AddGroupMemberInput,
@@ -35,7 +36,10 @@ import {
 } from "@plexus/protocol";
 import { DEFAULT_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS } from "../../bus/message-broker.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
-import { discoverNativeHarnessSessions } from "../../runtime/native-session-discovery.js";
+import {
+  discoverNativeHarnessSessions,
+  type SessionVisibilityContext,
+} from "../../runtime/native-session-discovery.js";
 import {
   cleanupManagedAttachments,
   prepareMultimodalTurnSkills,
@@ -390,6 +394,7 @@ export class GroupService {
     query?: string;
     limit?: number;
     userHomeDir?: string;
+    visibility?: SessionVisibilityContext;
   } = {}): NativeHarnessSessionSummary[] {
     return discoverNativeHarnessSessions({
       ...opts,
@@ -762,11 +767,7 @@ export class GroupService {
       );
 
       if (oldMirrorId !== newMirrorId) {
-        this.daemon.db.run(
-          `UPDATE plexus_session_events SET session_id = ? WHERE session_id = ?`,
-          newMirrorId,
-          oldMirrorId,
-        );
+        this.daemon.transcripts.rekeySession(oldMirrorId, newMirrorId);
         this.daemon.db.run(`DELETE FROM plexus_sessions WHERE session_id = ?`, oldMirrorId);
       }
       this.daemon.sessions.upsert(
@@ -893,7 +894,7 @@ export class GroupService {
       );
       // Remove only Plexus's read-only mirror rows; native session files are never touched.
       this.daemon.db.run(`DELETE FROM plexus_sessions WHERE session_id = ?`, mirrorId);
-      this.daemon.db.run(`DELETE FROM plexus_session_events WHERE session_id = ?`, mirrorId);
+      this.daemon.transcripts.deleteBySession(mirrorId);
       this.daemon.db.run(
         `UPDATE plexus_groups SET updated_at = ? WHERE group_id = ?`,
         now,
@@ -1781,8 +1782,7 @@ export class GroupService {
         try {
           outcome = await dispatchTurn();
         } catch (turnErr) {
-          const turnErrMsg = turnErr instanceof Error ? turnErr.message : String(turnErr);
-          if (!resumedFresh && /thread\s+not\s+found/i.test(turnErrMsg) && !abortController.signal.aborted) {
+          if (!resumedFresh && isSessionNotFoundError(turnErr) && !abortController.signal.aborted) {
             await adapter.runtime.terminateSession?.(sessionId).catch(() => {});
             await ensureResumed();
             outcome = await dispatchTurn();
@@ -1870,10 +1870,12 @@ export class GroupService {
         const harnessId = ctx.url.searchParams.get("harnessId") ?? undefined;
         const query = ctx.url.searchParams.get("q") ?? ctx.url.searchParams.get("query") ?? undefined;
         const limitParam = ctx.url.searchParams.get("limit");
+        const visibility = daemon.resolveCallerVisibility(ctx.req, ctx.url);
         const sessions = this.discoverNativeSessions({
           ...(harnessId ? { harnessId } : {}),
           ...(query ? { query } : {}),
           ...(limitParam ? { limit: Number(limitParam) } : {}),
+          visibility,
         });
         ctx.sendJson(200, { sessions });
         return true;

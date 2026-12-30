@@ -120,11 +120,18 @@ Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`�
 
 ## 快速开始
 
-### 下载预编译程序（Windows x64）
+### 下载预编译桌面端（Windows x64）
 
-1. 前往 [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6) 下载 `Plexus-v0.1.6-windows-x64.exe`。
-2. 搭配本地守护进程运行需要本机装有 Node.js 24 或更高版本（如需完整 CLI、MCP 和插件安装，建议按下方步骤从源码构建）。
-3. 打开软件后在「模型与运行时」页面添加自己的模型提供方与 Agent Harness，默认配置为空，不含任何预置密钥或本机路径。
+`Plexus-v0.1.6-windows-x64.exe` 为预编译的 Tauri 2 桌面客户端壳层（无需本机安装 Rust 工具链）。启动后会自动附着到已在运行的本地 `PlexusDaemon`，或通过 Node.js `>= 24` 拉起已构建的 Plexus CLI（`packages/cli/dist/index.js`）。
+
+1. 安装 **Node.js 24+**，并准备好本地 CLI / 守护进程（连接已有 `PlexusDaemon`，或按下方步骤克隆仓库执行一次 `pnpm install && pnpm build` 生成 `packages/cli/dist/index.js`）。
+2. 前往 [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6) 下载 `Plexus-v0.1.6-windows-x64.exe`。
+3. 按以下任一方式启动桌面端：
+   - 先行启动本地守护进程（`node packages/cli/dist/index.js daemon start`）；
+   - 在已构建的仓库目录内运行（自动发现 `packages/cli/dist/index.js`）；
+   - 设置环境变量 `PLEXUS_DAEMON_SCRIPT` 指向已构建的 `packages/cli/dist/index.js`（或将构建好的 CLI 放置于可执行文件同级的 `cli/dist/index.js` / `resources/cli/index.js`）。
+4. 验证连接状态：窗口顶栏连接指示灯变为已连接（绿色状态点），且 `node packages/cli/dist/index.js daemon status` 返回健康状态。
+5. 打开「模型与运行时」页面添加自己的模型提供方与 Agent Harness，默认配置为空，不含任何预置密钥或本机路径。
 
 ### 从源码构建
 

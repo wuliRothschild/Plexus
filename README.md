@@ -120,11 +120,18 @@ The three-pane shell supports 20% to 80% drag-resizable splits, right-click cont
 
 ## Quick start
 
-### Prebuilt binary (Windows x64)
+### Prebuilt desktop shell (Windows x64)
 
-1. Download `Plexus-v0.1.6-windows-x64.exe` from the [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6).
-2. Install Node.js 24 or newer when running the local daemon alongside the desktop shell (build from source below for full CLI, MCP, and plugin installation).
-3. Open Models & Runtimes to add your local providers and Agent Harnesses. Default configurations ship empty with no embedded keys or paths.
+`Plexus-v0.1.6-windows-x64.exe` is the precompiled Tauri 2 desktop client shell (no Rust toolchain required). It attaches to a running local `PlexusDaemon` or launches the daemon via Node.js `>= 24` using the built Plexus CLI (`packages/cli/dist/index.js`).
+
+1. Install **Node.js 24+** and prepare the local CLI/daemon (either start an existing `PlexusDaemon`, or clone this repository and run `pnpm install && pnpm build` once to build `packages/cli/dist/index.js`).
+2. Download `Plexus-v0.1.6-windows-x64.exe` from the [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6).
+3. Launch the executable either:
+   - with an already-running local daemon (`node packages/cli/dist/index.js daemon start`),
+   - from inside the built checkout (so `packages/cli/dist/index.js` is discovered automatically), or
+   - with `PLEXUS_DAEMON_SCRIPT` pointing to your built `packages/cli/dist/index.js` (or by placing the built CLI at `cli/dist/index.js` or `resources/cli/index.js` alongside the executable).
+4. Verify connection: the topbar emerald connection indicator turns connected (and `node packages/cli/dist/index.js daemon status` reports healthy).
+5. Open **Models & Runtimes** to add your local providers and Agent Harnesses. Default configurations ship empty with no embedded keys or paths.
 
 ### Build from source
 

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { SQLInputValue } from "node:sqlite";
 import {
   extractStructuredJson,
+  normalizeTurnOutcome,
   type AdapterCapabilities,
   type HarnessAdapter,
   type HarnessProfile,
@@ -287,8 +288,16 @@ export class HostPullBridge {
         `Invalid worker job terminal status "${String(payload.status)}"; expected "completed" or "failed"`,
       );
     }
-    const finalStatus: "completed" | "failed" =
+    const rawFinalStatus: "completed" | "failed" =
       payload.status === "failed" || payload.error ? "failed" : "completed";
+    const preliminaryOutcome: TurnOutcome = normalizeTurnOutcome({
+      status: rawFinalStatus,
+      text,
+      ...(payload.error ? { error: payload.error } : {}),
+    });
+    const finalStatus: "completed" | "failed" =
+      preliminaryOutcome.status === "failed" ? "failed" : "completed";
+    const finalError = preliminaryOutcome.status === "failed" ? preliminaryOutcome.error : undefined;
 
     if (this.db) {
       return this.db.transaction(() => {
@@ -300,11 +309,13 @@ export class HostPullBridge {
           throw new Error(`Worker job "${jobId}" is already ${existing.status}`);
         }
         const structuredResult =
-          payload.structuredResult !== undefined
-            ? payload.structuredResult
-            : existing.outputSchema
-              ? extractStructuredJson(text)
-              : undefined;
+          finalStatus === "completed"
+            ? payload.structuredResult !== undefined
+              ? payload.structuredResult
+              : existing.outputSchema
+                ? extractStructuredJson(text)
+                : undefined
+            : undefined;
         this.db!.run(
           `UPDATE plexus_worker_jobs
            SET status = ?, text = ?, structured_result_json = ?, error = ?, updated_at = ?
@@ -312,7 +323,7 @@ export class HostPullBridge {
           finalStatus,
           text,
           structuredResult !== undefined ? JSON.stringify(structuredResult) : null,
-          payload.error ?? null,
+          finalError ?? null,
           now,
           jobId,
         );
@@ -321,7 +332,7 @@ export class HostPullBridge {
           status: finalStatus,
           text,
           ...(structuredResult !== undefined ? { structuredResult } : {}),
-          ...(payload.error ? { error: payload.error } : {}),
+          ...(finalError ? { error: finalError } : {}),
           updatedAt: now,
         };
         this.bus.publish({
@@ -333,12 +344,15 @@ export class HostPullBridge {
         const waiter = this.liveTurnWaiters.get(jobId);
         if (waiter) {
           this.db!.afterCommit(() => {
-            waiter({
-              status: finalStatus,
-              text,
-              ...(structuredResult !== undefined ? { structuredResult } : {}),
-              ...(payload.error ? { error: payload.error, errorClass: "fatal" } : {}),
-            });
+            waiter(
+              normalizeTurnOutcome({
+                ...preliminaryOutcome,
+                status: finalStatus,
+                text,
+                ...(structuredResult !== undefined ? { structuredResult } : {}),
+                ...(finalError ? { error: finalError } : {}),
+              }),
+            );
           });
         }
         return updated;
@@ -348,15 +362,17 @@ export class HostPullBridge {
     const entry = this.memoryJobs.get(jobId);
     if (!entry) throw new Error(`Worker job "${jobId}" not found`);
     const structuredResult =
-      payload.structuredResult !== undefined
-        ? payload.structuredResult
-        : entry.record.outputSchema
-          ? extractStructuredJson(text)
-          : undefined;
+      finalStatus === "completed"
+        ? payload.structuredResult !== undefined
+          ? payload.structuredResult
+          : entry.record.outputSchema
+            ? extractStructuredJson(text)
+            : undefined
+        : undefined;
     entry.record.status = finalStatus;
     entry.record.text = text;
     entry.record.structuredResult = structuredResult;
-    entry.record.error = payload.error;
+    entry.record.error = finalError;
     entry.record.updatedAt = now;
     this.memoryJobs.delete(jobId);
 
@@ -367,12 +383,15 @@ export class HostPullBridge {
       payload: { job: entry.record },
     });
 
-    entry.resolveTurn({
-      status: finalStatus,
-      text,
-      ...(structuredResult !== undefined ? { structuredResult } : {}),
-      ...(payload.error ? { error: payload.error, errorClass: "fatal" } : {}),
-    });
+    entry.resolveTurn(
+      normalizeTurnOutcome({
+        ...preliminaryOutcome,
+        status: finalStatus,
+        text,
+        ...(structuredResult !== undefined ? { structuredResult } : {}),
+        ...(finalError ? { error: finalError } : {}),
+      }),
+    );
     return entry.record;
   }
 

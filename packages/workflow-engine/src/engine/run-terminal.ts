@@ -13,7 +13,14 @@
  * 配额 / 兜底），读文案表时用它而不是 reason。
  */
 export interface ProviderStopDetails {
-  kind: "auth" | "not_configured" | "model_unavailable" | "invalid_request" | "quota" | "other";
+  kind:
+    | "auth"
+    | "not_configured"
+    | "model_unavailable"
+    | "invalid_request"
+    | "quota"
+    | "session_not_found"
+    | "other";
   reason: string;
   providerId?: string;
   providerLabel?: string;
@@ -23,6 +30,13 @@ export interface ProviderStopDetails {
   subagent?: string;
   subagentName?: string;
   phase?: string;
+  /** 触发停止的逻辑会话 ID 与原生会话 ID（存在时带，用于精准重置 CAS 校验）。 */
+  sessionId?: string;
+  nativeSessionId?: string;
+  /** 本次暂停代际唯一令牌（用于 `reset-session` 强绑定防跨代重放）。 */
+  stopToken?: string;
+  /** 本次暂停令牌已被权威消费的毫秒时间戳（持久落盘于 `dwf_run.failure_json`，脱离会话行生命周期）。 */
+  consumedAt?: number;
   /** provider 的原文，逐字（有界，由 driver 截断）。 */
   rawMessage?: string;
   /** 配额类：provider 给出的重置时刻（epoch ms），能解析出来才在场。 */

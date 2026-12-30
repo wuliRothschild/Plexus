@@ -496,6 +496,13 @@ describe("Workflow Parity: ACP Tuple+$Effort Routing, Deterministic Skills, Prov
       expect(firstSettle.error?.message).toContain("ENOTFOUND");
     }
 
+    // Wait briefly for async dispose -> session/close to finish flushing stateFile before toggling failStep2
+    for (let i = 0; i < 40; i += 1) {
+      const snap = JSON.parse(readFileSync(stateFile, "utf8")) as { closeCalls?: number };
+      if ((snap.closeCalls ?? 0) >= 1) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
     // Heal network & resume
     const curState = JSON.parse(readFileSync(stateFile, "utf8")) as {
       step1: number;

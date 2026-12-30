@@ -800,6 +800,79 @@ export function registerWorkflowRoutes(
       return true;
     }
 
+    const actorResetMatch =
+      /^\/api\/workflows\/([^/]+)\/actors\/([^/]+)\/([^/]+)\/reset-session$/.exec(ctx.pathname);
+    if (actorResetMatch && ctx.method === "POST") {
+      if (isChildOrScopedCaller()) {
+        ctx.sendJson(403, {
+          ok: false,
+          code: "forbidden_child_reset",
+          error: "Bridged subagent or scoped child sessions cannot reset workflow actor sessions",
+        });
+        return true;
+      }
+      const runId = decodeURIComponent(actorResetMatch[1]!);
+      const siteId = decodeURIComponent(actorResetMatch[2]!);
+      const ordinalRaw = decodeURIComponent(actorResetMatch[3]!);
+      if (!/^\d+$/.test(ordinalRaw)) {
+        ctx.sendJson(400, {
+          ok: false,
+          code: "invalid_ordinal",
+          error: `Invalid actor ordinal "${ordinalRaw}"`,
+        });
+        return true;
+      }
+      const ordinal = Number(ordinalRaw);
+      const releasePendingWork = service.beginPendingWork();
+      try {
+        let body: {
+          expectedStopToken?: unknown;
+          expectedNativeSessionId?: unknown;
+          autoResume?: unknown;
+        };
+        try {
+          body = await ctx.readJsonBody<{
+            expectedStopToken?: unknown;
+            expectedNativeSessionId?: unknown;
+            autoResume?: unknown;
+          }>();
+        } catch (err) {
+          ctx.sendJson(400, {
+            ok: false,
+            code: "invalid_json",
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return true;
+        }
+        const expectedStopToken =
+          typeof body.expectedStopToken === "string" ? body.expectedStopToken.trim() : "";
+        if (!expectedStopToken) {
+          ctx.sendJson(400, {
+            ok: false,
+            code: "stop_token_required",
+            error: "expectedStopToken is required to reset an actor native session",
+          });
+          return true;
+        }
+        const expectedNativeSessionId =
+          typeof body.expectedNativeSessionId === "string" && body.expectedNativeSessionId.trim()
+            ? body.expectedNativeSessionId.trim()
+            : undefined;
+        const autoResume =
+          typeof body.autoResume === "boolean" ? body.autoResume : undefined;
+
+        const outcome = await service.resetActorNativeSession(runId, siteId, ordinal, {
+          expectedStopToken,
+          ...(expectedNativeSessionId ? { expectedNativeSessionId } : {}),
+          ...(autoResume !== undefined ? { autoResume } : {}),
+        });
+        ctx.sendJson(outcome.ok ? 200 : outcome.status, outcome);
+      } finally {
+        releasePendingWork();
+      }
+      return true;
+    }
+
     const runMatch = /^\/api\/workflows\/([^/]+)$/.exec(ctx.pathname);
     if (runMatch && ctx.method === "GET") {
       const runId = decodeURIComponent(runMatch[1]!);

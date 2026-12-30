@@ -851,3 +851,75 @@ test("bundles Open Agent Plugins content layer (mcp.json + 5 Plexus skills) and 
   await plugin.advance(500);
   assert.ok(syncCalls > before, "session.turnEnded must schedule a session catalog sync");
 });
+
+test("closes P2-02 & G2-R2-N01: per-project × 6-origin sweep independently recovers sessions excluded by the global 200-item limit", async () => {
+  const syncedSessionIds = new Set();
+  const alphaUsers = Array.from({ length: 205 }, (_, i) =>
+    makeSession({
+      id: `alpha-user-${i}`,
+      projectKey: "proj-alpha",
+      origin: "user",
+      updatedAt: 10_000 + i,
+    }),
+  );
+  const alphaBots = Array.from({ length: 205 }, (_, i) =>
+    makeSession({
+      id: `alpha-bot-${i}`,
+      projectKey: "proj-alpha",
+      origin: "bot_main",
+      updatedAt: 10_000 + i,
+    }),
+  );
+  const plugin = loadPlugin(PLUGIN_DIR, {
+    settings: { daemonUrl: "http://127.0.0.1:41777", notifyOnFailure: false },
+    secrets: { daemonToken: "daemon-secret-tok" },
+    workspace: {
+      projects: [
+        {
+          projectKey: "proj-alpha",
+          projectName: "Alpha",
+          projectPath: "C:\\Work\\Alpha",
+          archived: false,
+          pinned: false,
+          missing: false,
+          lastActivityAt: 10_000,
+        },
+        {
+          projectKey: "proj-beta",
+          projectName: "Beta",
+          projectPath: "C:\\Work\\Beta",
+          archived: false,
+          pinned: false,
+          missing: false,
+          lastActivityAt: 500,
+        },
+      ],
+    },
+    // Place proj-beta's `user` and `bot_main` sessions strictly AFTER 205 proj-alpha sessions of
+    // the SAME origin so global per-origin `limit: 200` queries CANNOT return them; ONLY the
+    // per-project × 6-origin sweep can recover both!
+    sessions: [
+      ...alphaUsers,
+      makeSession({ id: "beta-user-beyond-200", projectKey: "proj-beta", origin: "user", updatedAt: 500 }),
+      ...alphaBots,
+      makeSession({ id: "beta-bot-beyond-200", projectKey: "proj-beta", origin: "bot_main", updatedAt: 500 }),
+    ],
+    fetch: async (req) => {
+      if (req.url.endsWith("/register") || req.url.endsWith("/sessions")) {
+        for (const s of req.body.sessions ?? []) {
+          if (s?.sessionId) syncedSessionIds.add(s.sessionId);
+        }
+      }
+      return { status: 200, body: { ok: true, bridge: { epoch: 1 } } };
+    },
+  });
+  await plugin.advance(10);
+  assert.ok(
+    syncedSessionIds.has("beta-user-beyond-200"),
+    "proj-beta user session past global index 200 must be recovered by per-project sweep",
+  );
+  assert.ok(
+    syncedSessionIds.has("beta-bot-beyond-200"),
+    "proj-beta bot_main session past global index 200 must be recovered by per-project × origin sweep",
+  );
+});

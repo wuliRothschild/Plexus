@@ -352,7 +352,10 @@ export class HostWakeupDispatcher {
         (b) => !triedBridges.has(b) && this.opts.bridges.isBridgeCurrent(b),
       );
       if (remaining.length === 0) return { transientError: false, sawStaleDuringProbe: false };
-      const cachedMatch = remaining.find((b) => b.sessions.has(sessionId));
+      const cachedMatch = remaining.find((b) => {
+        const cached = b.sessions.get(sessionId);
+        return cached !== undefined && cached.archived !== true;
+      });
       if (cachedMatch) {
         return { bridge: cachedMatch, transientError: false, sawStaleDuringProbe: false };
       }
@@ -368,14 +371,11 @@ export class HostWakeupDispatcher {
           this.fetchImpl,
         );
         const stillCurrent = this.opts.bridges.isBridgeCurrent(cand);
-        if (!stillCurrent) {
+        if (!stillCurrent || probe === "stale") {
           sawStaleDuringProbe = true;
+          continue;
         }
         if (probe === "found") {
-          // Ignore stale probe results if the bridge was replaced or unregistered mid-probe (Item 6).
-          if (!stillCurrent) {
-            continue;
-          }
           return { bridge: cand, transientError: false, sawStaleDuringProbe };
         }
         if (probe === "error") {
@@ -556,7 +556,9 @@ export class HostWakeupDispatcher {
       | { ok: false; missing: false; status?: number; detail: string };
 
     // Exhaust ALL remaining candidate bridges on 410 while re-checking BOTH delivery freshness AND
-    // bridge registration-generation freshness before EVERY external HTTP POST (P0-4 / P0-5 / P1-20).
+    // bridge registration-generation / mutationSeq snapshot freshness before EVERY external HTTP POST.
+    let hadStaleMissing = false;
+    let staleImmediateRetryBudget = 1;
     for (;;) {
       if (!isDeliveryStillFresh()) {
         return;
@@ -577,12 +579,47 @@ export class HostWakeupDispatcher {
         };
         break;
       }
+      const deliverySnap = this.opts.bridges.snapshotBridge(bridge);
       triedBridges.add(bridge);
       outcome = await dispatchToBridge(bridge);
       if (outcome.ok || !outcome.missing) {
         break;
       }
-      bridge.sessions.delete(sessionId);
+      const delRes = this.opts.bridges.deleteBridgeSession(
+        bridge.bridgeId,
+        deliverySnap,
+        sessionId,
+      );
+      if (delRes === "stale") {
+        // Snapshot mutated/renewed mid-flight: NEVER dead-letter based on a stale 410!
+        hadStaleMissing = true;
+        const latestCached = this.opts.bridges.isBridgeCurrent(bridge)
+          ? bridge.sessions.get(sessionId)
+          : undefined;
+        if (
+          latestCached &&
+          latestCached.archived !== true &&
+          staleImmediateRetryBudget > 0
+        ) {
+          staleImmediateRetryBudget -= 1;
+          triedBridges.delete(bridge);
+          continue;
+        }
+        const nextSelectionAfterStale = await selectNextCurrentBridge();
+        if (!isDeliveryStillFresh()) {
+          return;
+        }
+        if (nextSelectionAfterStale.bridge) {
+          bridge = nextSelectionAfterStale.bridge;
+          continue;
+        }
+        outcome = {
+          ok: false,
+          missing: false,
+          detail: `Host "${ownerHost}" bridge catalog updated while delivering "${sessionId}" (stale HTTP ${outcome.status}); retrying`,
+        };
+        break;
+      }
       const nextSelection = await selectNextCurrentBridge();
       if (!isDeliveryStillFresh()) {
         return;
@@ -592,6 +629,7 @@ export class HostWakeupDispatcher {
         continue;
       }
       if (
+        hadStaleMissing ||
         nextSelection.transientError ||
         nextSelection.sawReplacement ||
         this.opts.bridges.listActiveBridgesForHost(ownerHost).length === 0

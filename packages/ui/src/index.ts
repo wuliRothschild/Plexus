@@ -117,6 +117,9 @@ export {
   WorkflowOwnerRebindModal,
   formatOwnerHostDisplay,
   shortSessionId,
+  type HostSessionsDirectoryFacet,
+  type HostSessionsQueryOptions,
+  type HostSessionsResponse,
   type WorkflowOwnerRebindModalProps,
 } from "./components/workflow/WorkflowOwnerRebindModal.js";
 export {
@@ -157,6 +160,7 @@ export {
 } from "./components/workflow/WorkflowHubView.js";
 export {
   WorkflowRunSidePane,
+  type ResetWorkflowActorSessionInput,
   type WorkflowRunSidePaneProps,
 } from "./components/workflow/WorkflowRunSidePane.js";
 export {

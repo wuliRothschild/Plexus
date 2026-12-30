@@ -10,6 +10,7 @@ export const OwnerHostKindSchema = z.enum([
   "dsh",
   "zcode",
   "kimi-code",
+  "hermes",
   "opencode",
   "unknown",
 ]);
@@ -27,6 +28,7 @@ const OWNER_HOST_ALIASES: Readonly<Record<string, OwnerHostKind>> = {
   zcode: "zcode",
   kimi: "kimi-code",
   "kimi-code": "kimi-code",
+  hermes: "hermes",
   opencode: "opencode",
   unknown: "unknown",
 };
@@ -60,6 +62,13 @@ export const HostSessionOriginSchema = z.enum([
 ]);
 export type HostSessionOrigin = z.infer<typeof HostSessionOriginSchema>;
 
+export const HostSessionReachabilitySchema = z.enum([
+  "bridge_confirmed",
+  "native_unverified",
+  "offline",
+]);
+export type HostSessionReachability = z.infer<typeof HostSessionReachabilitySchema>;
+
 export const HostSessionDescriptorSchema = z
   .object({
     sessionId: z.string().min(1).max(256),
@@ -72,10 +81,46 @@ export const HostSessionDescriptorSchema = z
     parentSessionId: z.string().max(256).optional(),
     archived: z.boolean().optional(),
     permissionPolicy: PermissionPolicySchema.optional(),
+    model: z.string().max(256).optional(),
+    turnCount: z.number().int().nonnegative().optional(),
+    firstPrompt: z.string().max(2_048).optional(),
+    lastReplyPreview: z.string().max(2_048).optional(),
+    source: z.string().max(128).optional(),
+    bridgeOnline: z.boolean().optional(),
+    hostOnline: z.boolean().optional(),
+    reachability: HostSessionReachabilitySchema.optional(),
+    titleFromContent: z.boolean().optional(),
     updatedAt: z.number().int().nonnegative(),
   })
   .strict();
 export type HostSessionDescriptor = z.infer<typeof HostSessionDescriptorSchema>;
+
+export const HostSessionsHostMetaSchema = z
+  .object({
+    count: z.number().int().nonnegative(),
+    truncated: z.boolean(),
+    readError: z.string().max(512).optional(),
+  })
+  .strict();
+export type HostSessionsHostMeta = z.infer<typeof HostSessionsHostMetaSchema>;
+
+export const HostSessionPreviewResponseSchema = z
+  .object({
+    hostKind: OwnerHostKindSchema,
+    sessionId: z.string().min(1).max(256),
+    title: z.string().max(512).optional(),
+    cwd: z.string().max(1_024).optional(),
+    projectName: z.string().max(256).optional(),
+    model: z.string().max(256).optional(),
+    turnCount: z.number().int().nonnegative().optional(),
+    firstPrompt: z.string().max(4_096).optional(),
+    lastReplyPreview: z.string().max(4_096).optional(),
+    source: z.string().max(128).optional(),
+    available: z.boolean(),
+    reason: z.string().max(256).optional(),
+  })
+  .strict();
+export type HostSessionPreviewResponse = z.infer<typeof HostSessionPreviewResponseSchema>;
 
 export const HostBridgeCapabilitiesSchema = z
   .object({

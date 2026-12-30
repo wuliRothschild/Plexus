@@ -3,6 +3,11 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  auditDesktopBinaryPrivacy,
+  escapeRegExp,
+  GENERIC_USERNAMES,
+} from "./release-privacy.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, "..");
@@ -60,20 +65,6 @@ const BINARY_EXTS = new Set([
 ]);
 
 const FORBIDDEN_FILENAMES = new Set([".env", ".plexus-paths.json", ".DS_Store", "Thumbs.db"]);
-const GENERIC_USERNAMES = new Set([
-  "root",
-  "user",
-  "runner",
-  "builder",
-  "admin",
-  "administrator",
-  "ci",
-  "dev",
-]);
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 function collectPublicFiles() {
   const files = [];
@@ -256,33 +247,10 @@ function scanDesktopBinary(violations) {
     return undefined;
   }
 
-  const buf = readFileSync(binPath);
-  const ascii = buf.toString("latin1");
-  const utf16 = buf.toString("utf16le");
-  const currentUser = (() => {
-    try {
-      return userInfo().username.trim();
-    } catch {
-      return "";
-    }
-  })();
-
-  const checks = [
-    { name: "binary_private_key", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-    { name: "binary_github_token", re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
-    { name: "binary_home_path", re: new RegExp(escapeRegExp(resolve(homedir())), "i") },
-  ];
-  if (currentUser.length >= 3 && !GENERIC_USERNAMES.has(currentUser.toLowerCase())) {
-    checks.push({
-      name: "binary_os_username",
-      re: new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(currentUser)}(?![A-Za-z0-9])`, "i"),
-    });
-  }
-
-  for (const check of checks) {
-    if (check.re.test(ascii) || check.re.test(utf16)) {
-      violations.push(`${check.name}: ${relative(repoRoot, binPath).replace(/\\/g, "/")}`);
-    }
+  const audit = auditDesktopBinaryPrivacy(binPath, { repoRoot });
+  const relPath = relative(repoRoot, binPath).replace(/\\/g, "/");
+  for (const name of audit.violations) {
+    violations.push(`${name}: ${relPath}`);
   }
   return binPath;
 }

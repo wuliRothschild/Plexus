@@ -18,7 +18,8 @@ const HEARTBEAT_INTERVAL_MS = 300_000;
 const LEASE_TTL_MS = 720_000;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_OUTBOUND_BODY_BYTES = 220 * 1024;
-const MAX_TITLE_CHARS = 160;
+const MAX_BATCH_SESSIONS = 500;
+const MAX_TITLE_CHARS = 512;
 const MAX_BODY_READ_MS = 10_000;
 const MAX_WAKE_RING = 512;
 const NOTIFY_COOLDOWN_MS = 60_000;
@@ -502,17 +503,100 @@ async function ensureIdentityAndListener() {
 }
 
 /**
- * Collects active Kettu sessions across all 6 SessionOrigin kinds.
+ * Collects active Kettu sessions across all registered projects and all 6 SessionOrigin kinds
+ * within official `@kettuai/plugin-api` v1 bounds (`limit <= 200`), deduplicated by session ID.
  */
 async function collectKettuSessions() {
-  const res = await kettu.call("sessions.list", {
-    origins: [...ALL_KETTU_ORIGINS],
-    includeSubagents: true,
-    includeArchived: false,
-    limit: 200,
-  });
-  const list = Array.isArray(res?.sessions) ? res.sessions : [];
-  const mapped = list.map(toHostSessionDescriptor);
+  /** @type {Map<string, import('@kettuai/plugin-api').SessionInfo>} */
+  const byId = new Map();
+  const absorb = (res) => {
+    const list = Array.isArray(res?.sessions) ? res.sessions : [];
+    for (const info of list) {
+      if (!info || typeof info.id !== "string" || !info.id) continue;
+      const prev = byId.get(info.id);
+      if (!prev || (info.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+        byId.set(info.id, info);
+      }
+    }
+  };
+
+  // 1) Global scan across each SessionOrigin so high-volume subagent/task buckets never crowd out user sessions.
+  for (const origin of ALL_KETTU_ORIGINS) {
+    try {
+      const res = await kettu.call("sessions.list", {
+        origins: [origin],
+        includeSubagents: origin === "subagent",
+        includeArchived: false,
+        limit: 200,
+      });
+      absorb(res);
+    } catch {
+      // Fall back to combined scan below if per-origin filter fails on a test stub.
+    }
+  }
+
+  // Fallback combined scan if per-origin returned nothing (e.g. minimal mock host).
+  if (byId.size === 0) {
+    const res = await kettu.call("sessions.list", {
+      origins: [...ALL_KETTU_ORIGINS],
+      includeSubagents: true,
+      includeArchived: false,
+      limit: 200,
+    });
+    absorb(res);
+  }
+
+  // 2) Per-project × 6-origin sweep via normal-risk `workspace.projects` (gracefully degraded if permission not yet granted).
+  try {
+    const projRes = await kettu.call("workspace.projects", { includeArchived: false });
+    const projects = Array.isArray(projRes?.projects) ? projRes.projects : [];
+    for (const proj of projects) {
+      const projectKey =
+        typeof proj?.projectKey === "string"
+          ? proj.projectKey.trim()
+          : typeof proj?.key === "string"
+            ? proj.key.trim()
+            : "";
+      if (!projectKey) continue;
+      let projectGotAny = false;
+      for (const origin of ALL_KETTU_ORIGINS) {
+        try {
+          const res = await kettu.call("sessions.list", {
+            projectKey,
+            origins: [origin],
+            includeSubagents: origin === "subagent",
+            includeArchived: false,
+            limit: 200,
+          });
+          const before = byId.size;
+          absorb(res);
+          if (byId.size > before) projectGotAny = true;
+        } catch {
+          // Ignore individual project × origin query errors cleanly.
+        }
+      }
+      if (!projectGotAny) {
+        try {
+          const res = await kettu.call("sessions.list", {
+            projectKey,
+            origins: [...ALL_KETTU_ORIGINS],
+            includeSubagents: true,
+            includeArchived: false,
+            limit: 200,
+          });
+          absorb(res);
+        } catch {
+          // Ignore individual project fallback query errors cleanly.
+        }
+      }
+    }
+  } catch {
+    // Graceful degradation when `workspace.read` is absent or unavailable.
+  }
+
+  const mapped = [...byId.values()]
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .map(toHostSessionDescriptor);
   regState.lastSessionCount = mapped.length;
   return mapped;
 }
@@ -598,15 +682,17 @@ async function adoptServerEpoch(bodyText) {
  * @returns {{ primaryBody: string; primaryCount: number; overflowChunks: Array<{ body: string; count: number }> }}
  */
 function packSessionPayloadsWithinLimit(sessions, buildPrimaryBody, buildChunkBody) {
-  const fullBody = buildPrimaryBody(sessions);
-  if (utf8ByteLength(fullBody) <= MAX_OUTBOUND_BODY_BYTES) {
-    return { primaryBody: fullBody, primaryCount: sessions.length, overflowChunks: [] };
+  if (sessions.length <= MAX_BATCH_SESSIONS) {
+    const fullBody = buildPrimaryBody(sessions);
+    if (utf8ByteLength(fullBody) <= MAX_OUTBOUND_BODY_BYTES) {
+      return { primaryBody: fullBody, primaryCount: sessions.length, overflowChunks: [] };
+    }
   }
 
   /** @type {Array<Record<string, unknown>>} */
   const primaryBatch = [];
   let idx = 0;
-  while (idx < sessions.length) {
+  while (idx < sessions.length && primaryBatch.length < MAX_BATCH_SESSIONS) {
     primaryBatch.push(sessions[idx]);
     if (utf8ByteLength(buildPrimaryBody(primaryBatch)) > MAX_OUTBOUND_BODY_BYTES) {
       primaryBatch.pop();
@@ -621,7 +707,7 @@ function packSessionPayloadsWithinLimit(sessions, buildPrimaryBody, buildChunkBo
   while (idx < sessions.length) {
     /** @type {Array<Record<string, unknown>>} */
     const chunk = [];
-    while (idx < sessions.length) {
+    while (idx < sessions.length && chunk.length < MAX_BATCH_SESSIONS) {
       chunk.push(sessions[idx]);
       if (utf8ByteLength(buildChunkBody(chunk)) > MAX_OUTBOUND_BODY_BYTES) {
         chunk.pop();

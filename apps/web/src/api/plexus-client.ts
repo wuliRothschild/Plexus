@@ -12,8 +12,7 @@ import type {
   HandoffPolicy,
   HarnessProbeResult,
   HarnessProfile,
-  HostBridgeSummary,
-  HostSessionDescriptor,
+  HostSessionPreviewResponse,
   InteractionDecision,
   InteractionRequest,
   KanbanBoard,
@@ -46,6 +45,8 @@ import type {
 import type {
   HostIntegrationStatusItem,
   HostMcpImportPreview,
+  HostSessionsQueryOptions,
+  HostSessionsResponse,
   SavedWorkflowHubItem,
   WorkflowRunSettingsUpdate,
 } from "@plexus/ui";
@@ -195,10 +196,31 @@ export interface PlexusApiClient {
     input: { maxConcurrency?: number; subagentModel?: string | null },
   ): Promise<{ runId?: string; ok?: boolean }>;
   rejectPendingWorkflow(approvalId: string, reason?: string): Promise<{ ok?: boolean }>;
-  getHostSessions(opts?: {
-    host?: string;
-    cwd?: string;
-  }): Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  getHostSessions(opts?: HostSessionsQueryOptions): Promise<HostSessionsResponse>;
+  getHostSessionPreview(
+    hostKind: string,
+    sessionId: string,
+  ): Promise<HostSessionPreviewResponse>;
+  resetWorkflowActorSession(
+    runId: string,
+    siteId: string,
+    ordinal: number,
+    req: {
+      expectedStopToken: string;
+      expectedNativeSessionId?: string;
+      autoResume?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    runId: string;
+    siteId: string;
+    ordinal: number;
+    sessionId: string;
+    checkpointDigest: string;
+    resumed: boolean;
+    resumeError?: string;
+    projection?: WorkflowRunState;
+  }>;
   rebindWorkflowOwner(
     runId: string,
     req: RebindWorkflowOwnerRequest,
@@ -582,9 +604,25 @@ export function createPlexusClient(
       const qs = new URLSearchParams();
       if (opts?.host) qs.set("host", opts.host);
       if (opts?.cwd) qs.set("cwd", opts.cwd);
+      if (opts?.cwdScope) qs.set("cwdScope", opts.cwdScope);
+      if (opts?.q) qs.set("q", opts.q);
+      if (opts?.includeNative === false) qs.set("includeNative", "0");
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
-      return request<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>(
-        `/api/host/sessions${suffix}`,
+      return request<HostSessionsResponse>(`/api/host/sessions${suffix}`);
+    },
+    getHostSessionPreview(hostKind, sessionId) {
+      const qs = new URLSearchParams();
+      qs.set("hostKind", hostKind);
+      qs.set("sessionId", sessionId);
+      return request<HostSessionPreviewResponse>(`/api/host/sessions/preview?${qs.toString()}`);
+    },
+    resetWorkflowActorSession(runId, siteId, ordinal, req) {
+      return request(
+        `/api/workflows/${encodeURIComponent(runId)}/actors/${encodeURIComponent(siteId)}/${ordinal}/reset-session`,
+        {
+          method: "POST",
+          body: JSON.stringify(req),
+        },
       );
     },
     rebindWorkflowOwner(runId, req) {

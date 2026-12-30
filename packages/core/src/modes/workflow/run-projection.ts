@@ -292,12 +292,19 @@ export function projectColdRunState(
   const projected = state.runs.find((r) => r.runId === runId);
   if (!projected) return undefined;
   const persistedNodes = journal.listNodes(runId, { kinds: ["ask"], withResult: false });
+  const authoritativeProviderStop =
+    projected.status === "stopped" &&
+    projected.stopReason === "provider" &&
+    run.failure?.providerStop
+      ? run.failure.providerStop
+      : undefined;
   return overlayActorResolvedModels(
     {
       ...projected,
       ...(projected.status === "stopped" && !projected.stopSource && run.stopSource
         ? { stopSource: run.stopSource }
         : {}),
+      ...(authoritativeProviderStop ? { providerStop: authoritativeProviderStop } : {}),
       ...(subagentModel ? { subagentModel } : {}),
     },
     actors,
@@ -348,14 +355,30 @@ export function seedLiveProjectionFromJournal(
     if (reduced) nextState = reduced;
   }
   const persistedNodes = journal.listNodes(runId, { kinds: ["ask"], withResult: false });
+  const authoritativeProviderStop =
+    run.status === "stopped" && run.stopReason === "provider" && run.failure?.providerStop
+      ? run.failure.providerStop
+      : undefined;
   return {
     ...nextState,
     runs: nextState.runs.map((r) =>
       r.runId === runId
-        ? overlayActorResolvedModels(r, actors, persistedNodes, {
-            sessionMap,
-            ...(opts?.hasSession ? { hasSession: opts.hasSession } : {}),
-          })
+        ? overlayActorResolvedModels(
+            {
+              ...r,
+              ...(r.status === "stopped" &&
+              r.stopReason === "provider" &&
+              authoritativeProviderStop
+                ? { providerStop: authoritativeProviderStop }
+                : {}),
+            },
+            actors,
+            persistedNodes,
+            {
+              sessionMap,
+              ...(opts?.hasSession ? { hasSession: opts.hasSession } : {}),
+            },
+          )
         : r,
     ),
   };

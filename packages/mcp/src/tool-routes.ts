@@ -32,6 +32,7 @@ export function routeWorkflowAction(
       | "amend"
       | "fill_hole"
       | "set_owner"
+      | "reset_actor_session"
       | "stop"
       | "delete"
       | "hub";
@@ -49,6 +50,11 @@ export function routeWorkflowAction(
     notifyNewOwner?: boolean;
     replayPending?: boolean;
     expectedOwnerVersion?: number;
+    siteId?: string;
+    ordinal?: number;
+    expectedStopToken?: string;
+    expectedNativeSessionId?: string;
+    autoResume?: boolean;
     fallbackModels?: string[];
     permissionPolicy?: "ask" | "auto-edit" | "full-auto" | "read-only";
     requestApproval?: boolean;
@@ -74,6 +80,43 @@ export function routeWorkflowAction(
     ...(inferredOwnerHost ? { ownerHost: inferredOwnerHost } : {}),
     ...(inferredParentSessionId ? { parentSessionId: inferredParentSessionId } : {}),
   };
+
+  if (input.action === "reset_actor_session") {
+    const runId = input.runId?.trim();
+    const siteId = input.siteId?.trim();
+    const expectedStopToken = input.expectedStopToken?.trim();
+    if (!runId) {
+      throw new Error("plexus_workflow(action='reset_actor_session') requires runId");
+    }
+    if (!siteId) {
+      throw new Error("plexus_workflow(action='reset_actor_session') requires siteId");
+    }
+    if (
+      typeof input.ordinal !== "number" ||
+      !Number.isInteger(input.ordinal) ||
+      input.ordinal < 0
+    ) {
+      throw new Error(
+        "plexus_workflow(action='reset_actor_session') requires a non-negative integer ordinal",
+      );
+    }
+    if (!expectedStopToken) {
+      throw new Error(
+        "plexus_workflow(action='reset_actor_session') requires expectedStopToken from providerStop",
+      );
+    }
+    return [
+      "POST",
+      `/api/workflows/${enc(runId)}/actors/${enc(siteId)}/${input.ordinal}/reset-session`,
+      {
+        expectedStopToken,
+        ...(input.expectedNativeSessionId?.trim()
+          ? { expectedNativeSessionId: input.expectedNativeSessionId.trim() }
+          : {}),
+        ...(input.autoResume !== undefined ? { autoResume: input.autoResume } : {}),
+      },
+    ];
+  }
 
   if (input.action === "set_owner") {
     const ownerSessionId = input.ownerSessionId ?? input.parentSessionId ?? "";

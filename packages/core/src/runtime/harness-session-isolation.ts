@@ -1,13 +1,16 @@
 import { randomBytes } from "node:crypto";
 import {
+  constants as fsConstants,
   copyFileSync,
   cpSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -18,6 +21,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { backup as sqliteBackup, DatabaseSync } from "node:sqlite";
 import {
   DSH_MAX_TIMER_DELAY_MS,
   resolveProviderModelConfig,
@@ -500,8 +504,10 @@ function copyFileIfChanged(srcPath: string, dstPath: string): void {
     try {
       const dstStat = lstatSync(dstPath);
       if (dstStat.isSymbolicLink()) {
-        unlinkSync(dstPath);
-      } else if (
+        // Refuse to overwrite or follow symlink destinations during auth overlay sync.
+        return;
+      }
+      if (
         dstStat.isFile() &&
         dstStat.size === srcStat.size &&
         Math.abs(dstStat.mtimeMs - srcStat.mtimeMs) < 1_000
@@ -518,6 +524,134 @@ function copyFileIfChanged(srcPath: string, dstPath: string): void {
     }
   } catch {
     // Skip transient locked/missing auth files cleanly.
+  }
+}
+
+function isSameOrNestedPath(child: string, parent: string): boolean {
+  const normChild =
+    process.platform === "win32" || process.platform === "darwin"
+      ? resolve(child).toLowerCase()
+      : resolve(child);
+  const normParent =
+    process.platform === "win32" || process.platform === "darwin"
+      ? resolve(parent).toLowerCase()
+      : resolve(parent);
+  if (normChild === normParent) return true;
+  const rel = relative(normParent, normChild);
+  return Boolean(rel && !rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function resolveNearestExistingRealpath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const uncreated: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) {
+      return abs;
+    }
+    uncreated.unshift(basename(cur));
+    cur = parent;
+  }
+  const realBase = realpathSync(cur);
+  return uncreated.length > 0 ? join(realBase, ...uncreated) : realBase;
+}
+
+function assertNoSymlinkSegments(baseDir: string, targetPath: string): void {
+  const resolvedBase = resolve(baseDir);
+  const resolvedTarget = resolve(targetPath);
+  const rel = relative(resolvedBase, resolvedTarget);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(`Target path "${resolvedTarget}" escapes isolated root "${resolvedBase}"`);
+  }
+  if (existsSync(resolvedBase) && lstatSync(resolvedBase).isSymbolicLink()) {
+    throw new Error(`Refusing symlink isolated root "${resolvedBase}"`);
+  }
+  if (!rel) return;
+  const segments = rel.split(/[\\/]/).filter(Boolean);
+  let cur = resolvedBase;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    if (existsSync(cur) && lstatSync(cur).isSymbolicLink()) {
+      throw new Error(`Refusing symlink target path "${cur}"`);
+    }
+  }
+}
+
+function resolveAntigravityIsolatedOverlayPaths(opts: {
+  harnessStateDir: string;
+  harnessId?: string;
+  userHomeDir?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}): {
+  userHome: string;
+  safeId: string;
+  harnessStateRoot: string;
+  sourceGeminiDir: string;
+  isolatedGeminiDir: string;
+  isolatedAppDataDir: string;
+  isolatedBrainDir: string;
+  appDataDirName: string;
+} {
+  const userHome = resolveUserHome(opts.baseEnv, opts.userHomeDir);
+  const safeId = sanitizePathSegment(opts.harnessId ?? "antigravity", "antigravity");
+  const harnessStateRoot = resolve(opts.harnessStateDir);
+  const sourceGeminiDir = join(userHome, ".gemini");
+  const isolatedGeminiDir = resolve(harnessStateRoot, safeId, "gemini");
+  const isolatedAppDataDir = join(isolatedGeminiDir, ANTIGRAVITY_ISOLATED_APP_DATA_NAME);
+  const isolatedBrainDir = join(isolatedAppDataDir, "brain");
+  return {
+    userHome,
+    safeId,
+    harnessStateRoot,
+    sourceGeminiDir,
+    isolatedGeminiDir,
+    isolatedAppDataDir,
+    isolatedBrainDir,
+    appDataDirName: ANTIGRAVITY_ISOLATED_APP_DATA_NAME,
+  };
+}
+
+/**
+ * Side-effect-free pre-write validation guaranteeing that neither `harnessStateRoot` nor any
+ * existing directory segment leading to `isolatedAppDataDir` / `isolatedBrainDir` / subdirs
+ * is a symbolic link or Windows junction, and that the resolved realpath of the isolated
+ * overlay never aliases or overlaps the user's `~/.gemini` source directories.
+ */
+function assertAntigravityOverlayPathsSafe(
+  paths: ReturnType<typeof resolveAntigravityIsolatedOverlayPaths>,
+  extraTargets: readonly string[] = [],
+): void {
+  // Check every existing path segment from harnessStateRoot down to overlay & extra targets.
+  assertNoSymlinkSegments(paths.harnessStateRoot, paths.isolatedGeminiDir);
+  assertNoSymlinkSegments(paths.harnessStateRoot, paths.isolatedAppDataDir);
+  assertNoSymlinkSegments(paths.harnessStateRoot, paths.isolatedBrainDir);
+  for (const extra of extraTargets) {
+    assertNoSymlinkSegments(paths.harnessStateRoot, extra);
+  }
+
+  // Verify realpath separation against `~/.gemini` and its Antigravity user subdirectories
+  // BEFORE creating any directory or copying any auth file.
+  const realIsolatedGemini = resolveNearestExistingRealpath(paths.isolatedGeminiDir);
+  const realIsolatedAppData = resolveNearestExistingRealpath(paths.isolatedAppDataDir);
+  const protectedSourceDirs = [
+    paths.sourceGeminiDir,
+    join(paths.sourceGeminiDir, "antigravity"),
+    join(paths.sourceGeminiDir, "antigravity-cli"),
+    join(paths.sourceGeminiDir, "antigravity-acp"),
+  ];
+  for (const srcDir of protectedSourceDirs) {
+    const realSrc = resolveNearestExistingRealpath(srcDir);
+    if (
+      isSameOrNestedPath(realIsolatedGemini, realSrc) ||
+      isSameOrNestedPath(realSrc, realIsolatedGemini) ||
+      isSameOrNestedPath(realIsolatedAppData, realSrc) ||
+      isSameOrNestedPath(realSrc, realIsolatedAppData)
+    ) {
+      throw new Error(
+        `Refusing Antigravity isolated overlay "${paths.isolatedAppDataDir}" that aliases user source directory "${srcDir}"`,
+      );
+    }
   }
 }
 
@@ -538,31 +672,31 @@ export function ensureAntigravityIsolatedOverlay(opts: {
   isolatedBrainDir: string;
   appDataDirName: string;
 } {
-  const userHome = resolveUserHome(opts.baseEnv, opts.userHomeDir);
-  const safeId = sanitizePathSegment(opts.harnessId ?? "antigravity", "antigravity");
-  const sourceGeminiDir = join(userHome, ".gemini");
-  const isolatedGeminiDir = resolve(opts.harnessStateDir, safeId, "gemini");
-  const isolatedAppDataDir = join(isolatedGeminiDir, ANTIGRAVITY_ISOLATED_APP_DATA_NAME);
-  const isolatedBrainDir = join(isolatedAppDataDir, "brain");
+  const paths = resolveAntigravityIsolatedOverlayPaths(opts);
+  // Pre-write safety check MUST run BEFORE any mkdirSync or auth file copy (G2-R2-02).
+  assertAntigravityOverlayPathsSafe(paths);
 
-  mkdirSync(isolatedBrainDir, { recursive: true });
+  mkdirSync(paths.isolatedBrainDir, { recursive: true });
 
   for (const fileName of ANTIGRAVITY_GEMINI_AUTH_FILES) {
-    copyFileIfChanged(join(sourceGeminiDir, fileName), join(isolatedGeminiDir, fileName));
+    copyFileIfChanged(
+      join(paths.sourceGeminiDir, fileName),
+      join(paths.isolatedGeminiDir, fileName),
+    );
   }
   for (const src of ANTIGRAVITY_APP_AUTH_SOURCES) {
     for (const fileName of src.files) {
-      const dstPath = join(isolatedAppDataDir, fileName);
+      const dstPath = join(paths.isolatedAppDataDir, fileName);
       if (fileName === "settings.json" && existsSync(dstPath)) continue;
-      copyFileIfChanged(join(sourceGeminiDir, src.subdir, fileName), dstPath);
+      copyFileIfChanged(join(paths.sourceGeminiDir, src.subdir, fileName), dstPath);
     }
   }
 
   return {
-    isolatedGeminiDir,
-    isolatedAppDataDir,
-    isolatedBrainDir,
-    appDataDirName: ANTIGRAVITY_ISOLATED_APP_DATA_NAME,
+    isolatedGeminiDir: paths.isolatedGeminiDir,
+    isolatedAppDataDir: paths.isolatedAppDataDir,
+    isolatedBrainDir: paths.isolatedBrainDir,
+    appDataDirName: paths.appDataDirName,
   };
 }
 const DSH_VALID_MODALITIES = new Set(["text", "image"]);
@@ -1443,4 +1577,423 @@ export function migrateLegacyDshSessions(
     unattachedNonPlexusCount,
     projCacheMigratedCount,
   };
+}
+
+export interface TryMigrateLegacyAntigravityOwnedSessionOptions {
+  nativeSessionId: string;
+  plexusOwnedNativeSession: boolean;
+  harnessStateDir?: string;
+  harnessId?: string;
+  userHomeDir?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  profileArgs?: readonly string[];
+}
+
+export interface TryMigrateLegacyAntigravityOwnedSessionResult {
+  migrated: boolean;
+  alreadyComplete?: boolean;
+  sourceDir?: string;
+  reason?: string;
+}
+
+const antigravityMigrationLocks = new Map<string, Promise<TryMigrateLegacyAntigravityOwnedSessionResult>>();
+
+function copyRegularTreeNoSymlinks(srcDir: string, dstDir: string): void {
+  const srcStat = lstatSync(srcDir);
+  if (srcStat.isSymbolicLink() || !srcStat.isDirectory()) {
+    throw new Error(`Refusing non-directory or symlink source "${srcDir}"`);
+  }
+  mkdirSync(dstDir, { recursive: true });
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = join(srcDir, entry.name);
+    const dstPath = join(dstDir, entry.name);
+    const st = lstatSync(srcPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink "${srcPath}" during Antigravity session migration`);
+    }
+    if (st.isDirectory()) {
+      copyRegularTreeNoSymlinks(srcPath, dstPath);
+    } else if (st.isFile()) {
+      copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function publishFileNonClobber(stagedPath: string, finalPath: string): void {
+  try {
+    linkSync(stagedPath, finalPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      throw new Error(`Refusing to overwrite existing target file "${finalPath}"`);
+    }
+    if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "ENOSYS") {
+      copyFileSync(stagedPath, finalPath, fsConstants.COPYFILE_EXCL);
+      return;
+    }
+    throw err;
+  }
+}
+
+function inspectExistingTargetReadOnly(targetDbPath: string, targetPbPath: string): string {
+  if (existsSync(targetDbPath)) {
+    try {
+      const st = lstatSync(targetDbPath);
+      if (st.isSymbolicLink()) return "unsafe_target_symlink";
+      if (st.isFile()) {
+        let roDb: DatabaseSync | undefined;
+        try {
+          roDb = new DatabaseSync(targetDbPath, { readOnly: true });
+          const checkRow = roDb.prepare(`PRAGMA quick_check`).get() as Record<string, unknown> | undefined;
+          const firstVal = checkRow ? Object.values(checkRow)[0] : undefined;
+          return String(firstVal ?? "").toLowerCase() === "ok"
+            ? "existing_target_present_without_marker"
+            : "existing_target_corrupt_without_marker";
+        } catch {
+          return "existing_target_corrupt_without_marker";
+        } finally {
+          try {
+            roDb?.close();
+          } catch {
+            // Ignore close error.
+          }
+        }
+      }
+    } catch {
+      return "existing_target_present_without_marker";
+    }
+  }
+  if (existsSync(targetPbPath)) {
+    try {
+      const st = lstatSync(targetPbPath);
+      if (st.isSymbolicLink()) return "unsafe_target_symlink";
+    } catch {
+      // Ignore stat error.
+    }
+    return "existing_target_present_without_marker";
+  }
+  return "existing_target_sidecar_present_without_marker";
+}
+
+async function runLegacyAntigravityOwnedSessionMigration(
+  opts: TryMigrateLegacyAntigravityOwnedSessionOptions,
+): Promise<TryMigrateLegacyAntigravityOwnedSessionResult> {
+  const nativeId = opts.nativeSessionId.trim();
+  if (!opts.plexusOwnedNativeSession) {
+    return { migrated: false, reason: "not_plexus_owned" };
+  }
+  if (!STRICT_NATIVE_ID_RE.test(nativeId)) {
+    return { migrated: false, reason: "invalid_native_id" };
+  }
+  if (!opts.harnessStateDir?.trim()) {
+    return { migrated: false, reason: "isolation_not_configured" };
+  }
+  const profileArgs = opts.profileArgs ?? [];
+  const hasExplicitDirFlag = profileArgs.some(
+    (a) =>
+      a === "--gemini-dir" ||
+      a === "--gemini_dir" ||
+      a.startsWith("--gemini-dir=") ||
+      a.startsWith("--gemini_dir=") ||
+      a === "--app-data-dir" ||
+      a === "--app_data_dir" ||
+      a.startsWith("--app-data-dir=") ||
+      a.startsWith("--app_data_dir="),
+  );
+  if (hasExplicitDirFlag) {
+    return { migrated: false, reason: "explicit_dir_override" };
+  }
+
+  const baseEnv = opts.baseEnv ?? process.env;
+  const userHome = resolveUserHome(baseEnv, opts.userHomeDir);
+  const safeId = sanitizePathSegment(opts.harnessId ?? "antigravity", "antigravity");
+  // Compute pure overlay paths and enforce ALL symlink/junction/realpath overlap checks
+  // STRICTLY BEFORE `ensureAntigravityIsolatedOverlay()` executes any mkdirSync or file copy (G2-R2-02).
+  const overlayPaths = resolveAntigravityIsolatedOverlayPaths({
+    harnessStateDir: resolve(opts.harnessStateDir),
+    harnessId: safeId,
+    userHomeDir: userHome,
+    baseEnv,
+  });
+
+  const targetConversationsDir = join(overlayPaths.isolatedAppDataDir, "conversations");
+  const targetAnnotationsDir = join(overlayPaths.isolatedAppDataDir, "annotations");
+  const targetBrainDir = overlayPaths.isolatedBrainDir;
+  const markerDir = join(overlayPaths.isolatedAppDataDir, ".plexus-migrated");
+  const markerPath = join(markerDir, `${nativeId}.done`);
+  const targetDbPath = join(targetConversationsDir, `${nativeId}.db`);
+  const targetPbPath = join(targetConversationsDir, `${nativeId}.pb`);
+  const targetWalPath = `${targetDbPath}-wal`;
+  const targetShmPath = `${targetDbPath}-shm`;
+
+  try {
+    assertAntigravityOverlayPathsSafe(overlayPaths, [
+      targetConversationsDir,
+      targetDbPath,
+      targetPbPath,
+      targetAnnotationsDir,
+      targetBrainDir,
+      markerDir,
+      markerPath,
+    ]);
+  } catch (err) {
+    return {
+      migrated: false,
+      reason: err instanceof Error ? err.message : "unsafe_target_symlink",
+    };
+  }
+
+  if (existsSync(markerPath) && (existsSync(targetDbPath) || existsSync(targetPbPath))) {
+    return { migrated: false, alreadyComplete: true, reason: "already_migrated" };
+  }
+
+  // Strictly non-destructive: NEVER delete or overwrite an existing target DB/PB/WAL/SHM
+  // just because a `.done` marker is absent.
+  if (
+    existsSync(targetDbPath) ||
+    existsSync(targetPbPath) ||
+    existsSync(targetWalPath) ||
+    existsSync(targetShmPath)
+  ) {
+    const reason = inspectExistingTargetReadOnly(targetDbPath, targetPbPath);
+    return { migrated: false, reason };
+  }
+
+  // Strictly read-only source candidates (NEVER move or delete user source files).
+  const candidateRoots = [
+    join(userHome, ".gemini", "antigravity-cli"),
+    join(userHome, ".gemini", "antigravity"),
+  ];
+  let matchedSourceRoot: string | undefined;
+  let sourceKind: "db" | "pb" | undefined;
+  let sourceConvPath: string | undefined;
+
+  for (const root of candidateRoots) {
+    const dbCandidate = join(root, "conversations", `${nativeId}.db`);
+    if (existsSync(dbCandidate)) {
+      const st = lstatSync(dbCandidate);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        matchedSourceRoot = root;
+        sourceKind = "db";
+        sourceConvPath = dbCandidate;
+        break;
+      }
+    }
+    const pbCandidate = join(root, "conversations", `${nativeId}.pb`);
+    if (existsSync(pbCandidate)) {
+      const st = lstatSync(pbCandidate);
+      if (!st.isSymbolicLink() && st.isFile()) {
+        matchedSourceRoot = root;
+        sourceKind = "pb";
+        sourceConvPath = pbCandidate;
+        break;
+      }
+    }
+  }
+
+  if (!matchedSourceRoot || !sourceKind || !sourceConvPath) {
+    return { migrated: false, reason: "source_not_found" };
+  }
+
+  // Only provision the isolated overlay AFTER pre-write path safety and source availability pass.
+  let overlay: ReturnType<typeof ensureAntigravityIsolatedOverlay>;
+  try {
+    overlay = ensureAntigravityIsolatedOverlay({
+      harnessStateDir: resolve(opts.harnessStateDir),
+      harnessId: safeId,
+      userHomeDir: userHome,
+      baseEnv,
+    });
+  } catch (err) {
+    return {
+      migrated: false,
+      reason: err instanceof Error ? err.message : "unsafe_target_symlink",
+    };
+  }
+
+  // Double-check realpath separation now that both source and isolated target roots exist.
+  try {
+    const realTargetRoot = realpathSync(overlay.isolatedAppDataDir);
+    const realSourceRoot = realpathSync(matchedSourceRoot);
+    if (
+      isSameOrNestedPath(realTargetRoot, realSourceRoot) ||
+      isSameOrNestedPath(realSourceRoot, realTargetRoot)
+    ) {
+      return { migrated: false, reason: "unsafe_target_aliases_source" };
+    }
+  } catch {
+    return { migrated: false, reason: "unsafe_target_realpath_check_failed" };
+  }
+
+  const stagingRoot = join(
+    overlay.isolatedAppDataDir,
+    `.plexus-migrate-${nativeId}-${randomBytes(4).toString("hex")}`,
+  );
+  const publishedPaths: string[] = [];
+
+  try {
+    mkdirSync(stagingRoot, { recursive: true });
+    const stagedConvDir = join(stagingRoot, "conversations");
+    const stagedAnnDir = join(stagingRoot, "annotations");
+    const stagedBrainDir = join(stagingRoot, "brain");
+    mkdirSync(stagedConvDir, { recursive: true });
+
+    // 1) Consistent read-only snapshot of conversation DB using official SQLite Online Backup API
+    //    (skipping raw .db-wal/.db-shm copies entirely) + PRAGMA quick_check integrity verification.
+    let stagedConvTargetFile: string;
+    let finalConvTargetFile: string;
+    if (sourceKind === "db") {
+      stagedConvTargetFile = join(stagedConvDir, `${nativeId}.db`);
+      finalConvTargetFile = targetDbPath;
+      let srcDb: DatabaseSync | undefined;
+      try {
+        srcDb = new DatabaseSync(sourceConvPath, { readOnly: true });
+        await sqliteBackup(srcDb, stagedConvTargetFile);
+      } finally {
+        try {
+          srcDb?.close();
+        } catch {
+          // Ignore close error.
+        }
+      }
+      // Verify backup integrity before publishing anything.
+      let checkDb: DatabaseSync | undefined;
+      try {
+        checkDb = new DatabaseSync(stagedConvTargetFile, { readOnly: true });
+        const checkRow = checkDb.prepare(`PRAGMA quick_check`).get() as Record<string, unknown> | undefined;
+        const firstVal = checkRow ? Object.values(checkRow)[0] : undefined;
+        if (String(firstVal ?? "").toLowerCase() !== "ok") {
+          throw new Error(`SQLite quick_check failed for staged backup of "${nativeId}"`);
+        }
+      } finally {
+        try {
+          checkDb?.close();
+        } catch {
+          // Ignore close error.
+        }
+      }
+    } else {
+      stagedConvTargetFile = join(stagedConvDir, `${nativeId}.pb`);
+      finalConvTargetFile = targetPbPath;
+      copyFileSync(sourceConvPath, stagedConvTargetFile);
+    }
+
+    // 2) Stage optional annotations/<id>.* (regular files only, rejecting symlinks).
+    const stagedAnnotations: Array<{ staged: string; final: string }> = [];
+    const srcAnnDir = join(matchedSourceRoot, "annotations");
+    if (existsSync(srcAnnDir) && !lstatSync(srcAnnDir).isSymbolicLink()) {
+      for (const name of readdirSync(srcAnnDir)) {
+        if (name === nativeId || name.startsWith(`${nativeId}.`)) {
+          const srcPath = join(srcAnnDir, name);
+          const st = lstatSync(srcPath);
+          if (st.isSymbolicLink()) {
+            throw new Error(`Refusing symlink annotation "${srcPath}"`);
+          }
+          if (st.isFile()) {
+            mkdirSync(stagedAnnDir, { recursive: true });
+            const stagedPath = join(stagedAnnDir, name);
+            copyFileSync(srcPath, stagedPath);
+            stagedAnnotations.push({ staged: stagedPath, final: join(targetAnnotationsDir, name) });
+          }
+        }
+      }
+    }
+
+    // 3) Stage optional brain/<id>/ tree (regular files/dirs only, rejecting symlinks).
+    const srcBrainPath = join(matchedSourceRoot, "brain", nativeId);
+    let stagedBrainPath: string | undefined;
+    const finalBrainPath = join(targetBrainDir, nativeId);
+    if (existsSync(srcBrainPath)) {
+      const st = lstatSync(srcBrainPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink brain directory "${srcBrainPath}"`);
+      }
+      if (st.isDirectory()) {
+        stagedBrainPath = join(stagedBrainDir, nativeId);
+        copyRegularTreeNoSymlinks(srcBrainPath, stagedBrainPath);
+      }
+    }
+
+    // 4) Publish in strict order: annotations -> brain -> conversations -> completion marker.
+    //    NEVER clobber or unlink any pre-existing target file or WAL/SHM; track ONLY paths
+    //    proven to be freshly created by THIS transaction so rollback is strictly safe.
+    mkdirSync(targetAnnotationsDir, { recursive: true });
+    assertNoSymlinkSegments(overlay.isolatedAppDataDir, targetAnnotationsDir);
+    for (const item of stagedAnnotations) {
+      if (!existsSync(item.final)) {
+        publishFileNonClobber(item.staged, item.final);
+        publishedPaths.push(item.final);
+      }
+    }
+
+    if (stagedBrainPath && !existsSync(finalBrainPath)) {
+      mkdirSync(targetBrainDir, { recursive: true });
+      assertNoSymlinkSegments(overlay.isolatedAppDataDir, finalBrainPath);
+      renameSync(stagedBrainPath, finalBrainPath);
+      publishedPaths.push(finalBrainPath);
+    }
+
+    mkdirSync(targetConversationsDir, { recursive: true });
+    assertNoSymlinkSegments(overlay.isolatedAppDataDir, finalConvTargetFile);
+    if (
+      existsSync(finalConvTargetFile) ||
+      existsSync(`${finalConvTargetFile}-wal`) ||
+      existsSync(`${finalConvTargetFile}-shm`)
+    ) {
+      throw new Error(`Existing target conversation artifact detected before publish for "${nativeId}"`);
+    }
+    publishFileNonClobber(stagedConvTargetFile, finalConvTargetFile);
+    publishedPaths.push(finalConvTargetFile);
+
+    mkdirSync(markerDir, { recursive: true });
+    assertNoSymlinkSegments(overlay.isolatedAppDataDir, markerPath);
+    writeFileSync(
+      markerPath,
+      JSON.stringify({ nativeSessionId: nativeId, sourceDir: matchedSourceRoot, migratedAt: Date.now() }) + "\n",
+      { encoding: "utf8", flag: "wx" },
+    );
+    publishedPaths.push(markerPath);
+
+    return { migrated: true, sourceDir: matchedSourceRoot };
+  } catch (err) {
+    // Roll back ONLY target paths freshly created during THIS failed transaction
+    // (never touching any pre-existing files).
+    for (let i = publishedPaths.length - 1; i >= 0; i -= 1) {
+      try {
+        rmSync(publishedPaths[i]!, { recursive: true, force: true });
+      } catch {
+        // Ignore rollback cleanup error.
+      }
+    }
+    return {
+      migrated: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    try {
+      rmSync(stagingRoot, { recursive: true, force: true });
+    } catch {
+      // Ignore staging cleanup error.
+    }
+  }
+}
+
+/**
+ * Serialized, read-only-source, SQLite-Online-Backup migration for Plexus-owned Antigravity
+ * sessions created prior to `antigravity-plexus` overlay isolation. Never moves or modifies
+ * files in `~/.gemini/antigravity*`.
+ */
+export async function tryMigrateLegacyAntigravityOwnedSession(
+  opts: TryMigrateLegacyAntigravityOwnedSessionOptions,
+): Promise<TryMigrateLegacyAntigravityOwnedSessionResult> {
+  const key = `${opts.harnessStateDir ?? ""}:${opts.nativeSessionId.trim()}`;
+  const inFlight = antigravityMigrationLocks.get(key);
+  if (inFlight) return inFlight;
+  const promise = runLegacyAntigravityOwnedSessionMigration(opts).finally(() => {
+    if (antigravityMigrationLocks.get(key) === promise) {
+      antigravityMigrationLocks.delete(key);
+    }
+  });
+  antigravityMigrationLocks.set(key, promise);
+  return promise;
 }

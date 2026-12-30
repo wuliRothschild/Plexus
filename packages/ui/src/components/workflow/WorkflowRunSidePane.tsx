@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
-  HostBridgeSummary,
-  HostSessionDescriptor,
+  HostSessionPreviewResponse,
   RebindWorkflowOwnerRequest,
   RuntimeModelCatalogEntry,
   WakeupStatusSummary,
@@ -55,6 +54,8 @@ import {
   WorkflowOwnerRebindModal,
   formatOwnerHostDisplay,
   shortSessionId,
+  type HostSessionsQueryOptions,
+  type HostSessionsResponse,
 } from "./WorkflowOwnerRebindModal.js";
 import { WorkflowRunSettingsPopover } from "./WorkflowRunSettingsPopover.js";
 import { WorkflowScriptTranscriptTab } from "./WorkflowScriptTranscriptTab.js";
@@ -80,6 +81,15 @@ import {
 } from "./ZCodePrimitives.js";
 import { partitionStationPills, shortModelName } from "./zcode-geometry.js";
 
+export interface ResetWorkflowActorSessionInput {
+  runId: string;
+  siteId: string;
+  ordinal: number;
+  expectedStopToken: string;
+  expectedNativeSessionId?: string;
+  autoResume?: boolean;
+}
+
 export interface WorkflowRunSidePaneProps {
   run: WorkflowRunState;
   graph: CreateWorkflowCausalityGraph;
@@ -90,11 +100,14 @@ export interface WorkflowRunSidePaneProps {
   maxConcurrency?: number;
   owner?: WorkflowOwnerView;
   lastWakeupStatus?: WakeupStatusSummary;
-  onLoadHostSessions?: (opts?: {
-    host?: string;
-    cwd?: string;
-  }) => Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  registeredHarnesses?: readonly string[];
+  onLoadHostSessions?: (opts?: HostSessionsQueryOptions) => Promise<HostSessionsResponse>;
+  onLoadHostSessionPreview?: (
+    hostKind: string,
+    sessionId: string,
+  ) => Promise<HostSessionPreviewResponse>;
   onRebindOwner?: (runId: string, req: RebindWorkflowOwnerRequest) => Promise<void> | void;
+  onResetActorSession?: (input: ResetWorkflowActorSessionInput) => Promise<void> | void;
   runtimeCatalog?: RuntimeModelCatalogEntry[];
   availableModels?: string[];
   catalogLoading?: boolean;
@@ -302,8 +315,11 @@ export function WorkflowRunSidePane({
   maxConcurrency = 4,
   owner,
   lastWakeupStatus,
+  registeredHarnesses,
   onLoadHostSessions,
+  onLoadHostSessionPreview,
   onRebindOwner,
+  onResetActorSession,
   runtimeCatalog,
   availableModels = [],
   catalogLoading = false,
@@ -360,6 +376,8 @@ export function WorkflowRunSidePane({
   const lastPhaseLandingAtRef = useRef<number | undefined>(undefined);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [ownerModalOpen, setOwnerModalOpen] = useState(false);
+  const [resettingActorSession, setResettingActorSession] = useState(false);
+  const [resetActorError, setResetActorError] = useState<string | undefined>();
   const [expandOverrides, setExpandOverrides] = useState<Record<string, boolean>>({});
   const [moreOpenMap, setMoreOpenMap] = useState<Record<string, boolean>>({});
   const [holeDrafts, setHoleDrafts] = useState<Record<string, string>>({});
@@ -847,32 +865,143 @@ export function WorkflowRunSidePane({
         </div>
       ) : null}
 
-      {run.status === "stopped" && run.stopReason === "provider" ? (
-        <div
-          className="plexus-hole-banner wf-arrive"
-          style={{ borderColor: "var(--accent, #e8913a)" }}
-          data-testid="provider-paused-banner"
-        >
-          <div className="plexus-row-between">
-            <strong>{msg.providerPausedTitle}</strong>
-            {onResume ? (
-              <button
-                type="button"
-                className="plexus-btn-primary"
-                onClick={() => onResume(run.runId)}
-              >
-                <RotateCcw size={12} />
-                <span>{msg.resumeRetryBtn}</span>
-              </button>
+      {run.status === "stopped" && run.stopReason === "provider" ? (() => {
+        const stopDetails = run.providerStop;
+        const isSessionNotFound = stopDetails?.kind === "session_not_found";
+        if (isSessionNotFound) {
+          const parsedActor = stopDetails?.subagent
+            ? /^(.*)@(\d+)$/.exec(stopDetails.subagent)
+            : null;
+          const siteId = parsedActor?.[1];
+          const ordinal = parsedActor ? Number(parsedActor[2]) : undefined;
+          const checkpointConsumed = stopDetails?.consumedAt !== undefined;
+          const canReset = Boolean(
+            onResetActorSession &&
+              !checkpointConsumed &&
+              siteId &&
+              ordinal !== undefined &&
+              stopDetails?.stopToken,
+          );
+          return (
+            <div
+              className="plexus-hole-banner wf-arrive"
+              style={{ borderColor: "var(--wf-warning, #e8913a)" }}
+              data-testid="session-not-found-paused-banner"
+            >
+              <div className="plexus-row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                <strong>
+                  {checkpointConsumed
+                    ? msg.sessionNotFoundCheckpointReadyTitle
+                    : msg.sessionNotFoundPausedTitle}
+                </strong>
+                {checkpointConsumed && onResume ? (
+                  <button
+                    type="button"
+                    className="plexus-btn-primary"
+                    onClick={() => onResume(run.runId)}
+                    data-testid="session-not-found-resume-btn"
+                  >
+                    <RotateCcw size={12} />
+                    <span>{msg.resumeRetryBtn}</span>
+                  </button>
+                ) : canReset && siteId !== undefined && ordinal !== undefined && stopDetails?.stopToken ? (
+                  <button
+                    type="button"
+                    className="plexus-btn-primary"
+                    disabled={resettingActorSession}
+                    data-testid="reset-actor-session-btn"
+                    onClick={() => {
+                      setResettingActorSession(true);
+                      setResetActorError(undefined);
+                      void Promise.resolve(
+                        onResetActorSession!({
+                          runId: run.runId,
+                          siteId,
+                          ordinal,
+                          expectedStopToken: stopDetails.stopToken!,
+                          ...(stopDetails.nativeSessionId
+                            ? { expectedNativeSessionId: stopDetails.nativeSessionId }
+                            : {}),
+                          autoResume: true,
+                        }),
+                      )
+                        .catch((err) => {
+                          setResetActorError(err instanceof Error ? err.message : String(err));
+                        })
+                        .finally(() => {
+                          setResettingActorSession(false);
+                        });
+                    }}
+                  >
+                    <RotateCcw size={12} className={resettingActorSession ? "plexus-spin" : undefined} />
+                    <span>
+                      {resettingActorSession
+                        ? msg.sessionNotFoundResettingBtn
+                        : msg.sessionNotFoundResetBtn}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+              {!checkpointConsumed ? (
+                <div className="plexus-mono-muted" style={{ marginTop: 4, lineHeight: 1.5 }}>
+                  {msg.sessionNotFoundPausedDesc}
+                </div>
+              ) : null}
+              {stopDetails?.subagentName || stopDetails?.subagent ? (
+                <div className="plexus-mono-muted" style={{ marginTop: 4, fontSize: 11.5 }}>
+                  {[
+                    stopDetails.subagentName ?? stopDetails.subagent,
+                    stopDetails.nativeSessionId ? `native: ${shortSessionId(stopDetails.nativeSessionId)}` : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+              ) : null}
+              {run.error ? (
+                <div className="plexus-mono-muted" style={{ marginTop: 4 }}>
+                  {run.error}
+                </div>
+              ) : null}
+              {resetActorError ? (
+                <div
+                  className="plexus-mono-muted"
+                  style={{ marginTop: 4, color: "var(--plexus-red)" }}
+                  data-testid="reset-actor-session-error"
+                >
+                  {resetActorError}
+                </div>
+              ) : null}
+            </div>
+          );
+        }
+
+        return (
+          <div
+            className="plexus-hole-banner wf-arrive"
+            style={{ borderColor: "var(--accent, #e8913a)" }}
+            data-testid="provider-paused-banner"
+          >
+            <div className="plexus-row-between">
+              <strong>{msg.providerPausedTitle}</strong>
+              {onResume ? (
+                <button
+                  type="button"
+                  className="plexus-btn-primary"
+                  onClick={() => onResume(run.runId)}
+                >
+                  <RotateCcw size={12} />
+                  <span>{msg.resumeRetryBtn}</span>
+                </button>
+              ) : null}
+            </div>
+            {run.error ? (
+              <div className="plexus-mono-muted" style={{ marginTop: 4 }}>
+                {run.error}
+              </div>
             ) : null}
           </div>
-          {run.error ? (
-            <div className="plexus-mono-muted" style={{ marginTop: 4 }}>
-              {run.error}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       {pendingQuestions.map((q) => (
         <div key={q.qid} className="plexus-escalation-banner wf-arrive" data-escalation-qid={q.qid}>
@@ -1432,7 +1561,9 @@ export function WorkflowRunSidePane({
           currentOwner={owner}
           lastWakeupStatus={lastWakeupStatus}
           workflowCwd={cwd}
+          registeredHarnesses={registeredHarnesses}
           onLoadHostSessions={onLoadHostSessions}
+          onLoadHostSessionPreview={onLoadHostSessionPreview}
           onConfirm={(req) => onRebindOwner(run.runId, req)}
           onClose={() => setOwnerModalOpen(false)}
         />

@@ -212,6 +212,12 @@ export interface PlexusMessages {
     holeDecisionSent: string;
     providerPausedTitle: string;
     resumeRetryBtn: string;
+    sessionNotFoundPausedTitle: string;
+    sessionNotFoundPausedDesc: string;
+    sessionNotFoundResetBtn: string;
+    sessionNotFoundResettingBtn: string;
+    sessionNotFoundCheckpointReadyTitle: string;
+    sessionNotFoundResetSuccessNotice: string;
     escalationTitle: string;
     escalationPlaceholder: string;
     replyEscalationBtn: string;
@@ -299,13 +305,43 @@ export interface PlexusMessages {
     ownerUnboundLabel: string;
     ownerSwitchBtn: string;
     ownerModalTitle: string;
+    ownerModalSubtitle: string;
     ownerRefreshBtn: string;
+    ownerSearchPlaceholder: string;
+    ownerScopeAllDirs: string;
+    ownerScopeCurrentDir: string;
+    ownerDirectoryAllOption: string;
+    ownerFilterAll: string;
     ownerBridgeOnline: string;
     ownerBridgeOffline: string;
+    ownerBridgeInstancesSuffix: string;
     ownerDiscoveredSessionsLabel: string;
     ownerLoadingSessions: string;
     ownerNoDiscoveredSessions: string;
     ownerSameCwdBadge: string;
+    ownerEmptyDetailHint: string;
+    ownerDetailProjectLabel: string;
+    ownerDetailCwdLabel: string;
+    ownerDetailHostLabel: string;
+    ownerDetailReachabilityLabel: string;
+    ownerDetailModelLabel: string;
+    ownerDetailSessionIdLabel: string;
+    ownerDetailSafetyLabel: string;
+    ownerDetailSafetyValue: string;
+    ownerReachabilityConfirmed: string;
+    ownerReachabilityUnverified: string;
+    ownerReachabilityOffline: string;
+    ownerPreviewFirstPrompt: string;
+    ownerPreviewLastReply: string;
+    ownerPreviewOnDemandTag: string;
+    ownerPreviewLoading: string;
+    ownerPreviewUnavailable: string;
+    ownerPreviewError: string;
+    ownerHostReadErrorHint: string;
+    ownerCountUnit: string;
+    ownerTurnsUnit: string;
+    ownerOtherDirectoryGroup: string;
+    ownerSelectedHint: string;
     ownerManualSectionTitle: string;
     ownerHostLabel: string;
     ownerSessionIdLabel: string;
@@ -973,6 +1009,13 @@ const ZH_CN: PlexusMessages = {
     holeDecisionSent: "已推送至主会话，等待继续执行。",
     providerPausedTitle: "工作流已自动暂停（额度耗尽 / 网络中断 / 上游模型暂不可用）",
     resumeRetryBtn: "恢复并重试",
+    sessionNotFoundPausedTitle: "子代理原生会话已失效，已安全暂停以保护已结算进度",
+    sessionNotFoundPausedDesc:
+      "该子代理的底层原生会话已不存在或跨目录迁移不可用，不能通过常规重试恢复。点击下方按钮将基于已结算检查点重建干净原生会话并继续执行。",
+    sessionNotFoundResetBtn: "重置原生会话并从检查点重建",
+    sessionNotFoundResettingBtn: "正在重建检查点...",
+    sessionNotFoundCheckpointReadyTitle: "检查点已就绪，点击「恢复并重试」继续执行",
+    sessionNotFoundResetSuccessNotice: "已基于已结算检查点重建子代理原生会话",
     escalationTitle: "待确认",
     escalationPlaceholder: "输入回复...",
     replyEscalationBtn: "回复",
@@ -1060,13 +1103,43 @@ const ZH_CN: PlexusMessages = {
     ownerUnboundLabel: "未绑定",
     ownerSwitchBtn: "切换主会话",
     ownerModalTitle: "切换工作流主会话",
+    ownerModalSubtitle: "直接读取在线宿主桥与本机只读历史目录，不启动 Agent，也不会修改原始会话文件。",
     ownerRefreshBtn: "刷新会话",
+    ownerSearchPlaceholder: "搜索会话标题、项目、模型或工作目录...",
+    ownerScopeAllDirs: "全部目录",
+    ownerScopeCurrentDir: "仅当前目录",
+    ownerDirectoryAllOption: "所有项目目录",
+    ownerFilterAll: "全部",
     ownerBridgeOnline: "在线",
     ownerBridgeOffline: "离线",
+    ownerBridgeInstancesSuffix: "{count} 实例",
     ownerDiscoveredSessionsLabel: "已发现的宿主会话",
-    ownerLoadingSessions: "正在获取在线宿主会话...",
-    ownerNoDiscoveredSessions: "暂未发现在线宿主会话，可在下方手动填写目标宿主与会话 ID。",
+    ownerLoadingSessions: "正在获取宿主会话...",
+    ownerNoDiscoveredSessions: "当前筛选条件下暂无宿主会话，可放宽筛选或在右侧手动指定目标。",
     ownerSameCwdBadge: "同目录",
+    ownerEmptyDetailHint: "在左侧选择一个会话以查看归属目录、唤醒通路与按需预览。",
+    ownerDetailProjectLabel: "归属项目",
+    ownerDetailCwdLabel: "执行目录",
+    ownerDetailHostLabel: "宿主运行时",
+    ownerDetailReachabilityLabel: "唤醒通路",
+    ownerDetailModelLabel: "模型与轮次",
+    ownerDetailSessionIdLabel: "会话标识",
+    ownerDetailSafetyLabel: "安全边界",
+    ownerDetailSafetyValue: "只读扫描，不修改原始会话文件",
+    ownerReachabilityConfirmed: "在线 · 可直接唤醒",
+    ownerReachabilityUnverified: "本地发现 · 通路待确认",
+    ownerReachabilityOffline: "离线 · 仅记录绑定",
+    ownerPreviewFirstPrompt: "首条提问",
+    ownerPreviewLastReply: "最近回复摘要",
+    ownerPreviewOnDemandTag: "按需读取 · 不落盘",
+    ownerPreviewLoading: "正在按需读取会话预览...",
+    ownerPreviewUnavailable: "该会话暂无可读取的正文预览。",
+    ownerPreviewError: "预览读取失败：{error}",
+    ownerHostReadErrorHint: "{host} 读取异常：{error}",
+    ownerCountUnit: "条",
+    ownerTurnsUnit: "{count} 轮",
+    ownerOtherDirectoryGroup: "未标记目录",
+    ownerSelectedHint: "选中左侧会话后确认，立即切换工作流主会话",
     ownerManualSectionTitle: "手动指定 / 离线目标",
     ownerHostLabel: "宿主运行时",
     ownerSessionIdLabel: "主会话 ID",
@@ -1785,6 +1858,13 @@ const EN: PlexusMessages = {
     holeDecisionSent: "Sent to main session.",
     providerPausedTitle: "Workflow auto-paused (quota exhausted / network disconnect / upstream unavailable)",
     resumeRetryBtn: "Resume & Retry",
+    sessionNotFoundPausedTitle: "Subagent native session missing — paused safely to protect settled history",
+    sessionNotFoundPausedDesc:
+      "The underlying native session no longer exists and cannot recover via normal retry. Reset the actor's native session to rebuild cleanly from settled checkpoint history and continue.",
+    sessionNotFoundResetBtn: "Reset Native Session & Rebuild from Checkpoint",
+    sessionNotFoundResettingBtn: "Rebuilding Checkpoint...",
+    sessionNotFoundCheckpointReadyTitle: "Checkpoint ready — click Resume & Retry to continue",
+    sessionNotFoundResetSuccessNotice: "Actor native session reset and rebuilt from checkpoint",
     escalationTitle: "Needs Input",
     escalationPlaceholder: "Type reply...",
     replyEscalationBtn: "Reply",
@@ -1913,13 +1993,43 @@ const EN: PlexusMessages = {
     ownerUnboundLabel: "Unbound",
     ownerSwitchBtn: "Switch Lead",
     ownerModalTitle: "Rebind Workflow Lead Session",
+    ownerModalSubtitle: "Reads online host bridges and local history read-only without launching agents or modifying source files.",
     ownerRefreshBtn: "Refresh",
+    ownerSearchPlaceholder: "Search session title, project, model, or directory...",
+    ownerScopeAllDirs: "All Directories",
+    ownerScopeCurrentDir: "Current Directory",
+    ownerDirectoryAllOption: "All Project Directories",
+    ownerFilterAll: "All",
     ownerBridgeOnline: "online",
     ownerBridgeOffline: "offline",
+    ownerBridgeInstancesSuffix: "{count} instances",
     ownerDiscoveredSessionsLabel: "Discovered Host Sessions",
-    ownerLoadingSessions: "Loading online host sessions...",
-    ownerNoDiscoveredSessions: "No live host sessions discovered yet. Enter a host and session ID manually below.",
+    ownerLoadingSessions: "Loading host sessions...",
+    ownerNoDiscoveredSessions: "No matching host sessions found. Broaden filters or specify a target manually.",
     ownerSameCwdBadge: "Same cwd",
+    ownerEmptyDetailHint: "Select a session on the left to inspect its project, wakeup path, and on-demand preview.",
+    ownerDetailProjectLabel: "Project",
+    ownerDetailCwdLabel: "Directory",
+    ownerDetailHostLabel: "Host Runtime",
+    ownerDetailReachabilityLabel: "Wakeup Path",
+    ownerDetailModelLabel: "Model & Turns",
+    ownerDetailSessionIdLabel: "Session ID",
+    ownerDetailSafetyLabel: "Safety",
+    ownerDetailSafetyValue: "Read-only scan; source files untouched",
+    ownerReachabilityConfirmed: "Online · Direct Wakeup",
+    ownerReachabilityUnverified: "Discovered · Bridge Unverified",
+    ownerReachabilityOffline: "Offline · Queued in Outbox",
+    ownerPreviewFirstPrompt: "First Prompt",
+    ownerPreviewLastReply: "Latest Reply",
+    ownerPreviewOnDemandTag: "On-demand · Not persisted",
+    ownerPreviewLoading: "Loading preview on demand...",
+    ownerPreviewUnavailable: "No readable text preview is available for this session.",
+    ownerPreviewError: "Preview failed: {error}",
+    ownerHostReadErrorHint: "{host} read error: {error}",
+    ownerCountUnit: "",
+    ownerTurnsUnit: "{count} turns",
+    ownerOtherDirectoryGroup: "Unspecified Directory",
+    ownerSelectedHint: "Select a session on the left, then confirm to switch lead ownership",
     ownerManualSectionTitle: "Manual / Offline Target",
     ownerHostLabel: "Host Runtime",
     ownerSessionIdLabel: "Lead Session ID",

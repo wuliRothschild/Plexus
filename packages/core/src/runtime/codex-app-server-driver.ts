@@ -4,7 +4,9 @@ import { createInterface } from "node:readline";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import {
   classifyRuntimeError,
+  detectProviderErrorBannerInText,
   extractStructuredJson,
+  isSessionNotFoundError,
   type AdapterCapabilities,
   type ForkSessionInput,
   type HarnessAdapter,
@@ -16,6 +18,7 @@ import {
   type ResumeSessionInput,
   type RuntimeCatalogModel,
   type RuntimeDriver,
+  type RuntimeError,
   type RuntimeEvent,
   type RuntimePermissionDecision,
   type RuntimePermissionRequest,
@@ -89,9 +92,18 @@ interface ActiveCodexSession {
   pendingRpc: Map<number, PendingRpc>;
   pendingApprovals: Map<string, AbortController>;
   stderrTail: string[];
+  retiredTurnIds?: string[];
   activeTurn?: {
     turnId?: string;
     text: string;
+    finalAgentText?: string;
+    latchedBannerError?: RuntimeError;
+    pendingNotifications?: Array<{
+      method: string;
+      params: Record<string, unknown>;
+      turnId?: string;
+    }>;
+    cleanup?: () => void;
     onEvent?: (event: RuntimeEvent) => void;
     outputSchema?: Record<string, unknown>;
     resolve: (outcome: TurnOutcome) => void;
@@ -532,6 +544,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       pendingRpc: new Map(),
       pendingApprovals: new Map(),
       stderrTail: [],
+      retiredTurnIds: [],
     };
     this.sessions.set(input.sessionId, state);
 
@@ -566,13 +579,21 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         const turn = state.activeTurn;
         if (turn && !turn.settled) {
           turn.settled = true;
-          state.activeTurn = undefined;
+          if (state.activeTurn === turn) state.activeTurn = undefined;
+          turn.cleanup?.();
+          if (turn.turnId) {
+            const retired = (state.retiredTurnIds ??= []);
+            retired.push(turn.turnId);
+            if (retired.length > 64) retired.shift();
+          }
           const msg = `Codex app-server message handling failed: ${detail}`;
+          const errInfo = classifyRuntimeError(msg);
           turn.resolve({
             status: "failed",
             text: turn.text,
-            error: msg,
-            ...classifyRuntimeError(msg),
+            error: errInfo.message,
+            errorClass: errInfo.kind,
+            runtimeError: errInfo,
           });
         }
       });
@@ -606,14 +627,22 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       const turn = state.activeTurn;
       if (turn && !turn.settled) {
         turn.settled = true;
-        state.activeTurn = undefined;
+        if (state.activeTurn === turn) state.activeTurn = undefined;
+        turn.cleanup?.();
+        if (turn.turnId) {
+          const retired = (state.retiredTurnIds ??= []);
+          retired.push(turn.turnId);
+          if (retired.length > 64) retired.shift();
+        }
         const tail = state.stderrTail.slice(-4).join(" | ");
         const msg = `${reason}${tail ? `: ${tail}` : ""}`;
+        const errInfo = classifyRuntimeError(msg);
         turn.resolve({
           status: "failed",
           text: turn.text,
-          error: msg,
-          ...classifyRuntimeError(msg),
+          error: errInfo.message,
+          errorClass: errInfo.kind,
+          runtimeError: errInfo,
         });
       }
     };
@@ -791,7 +820,40 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     }
 
     const turn = state.activeTurn;
-    if (!turn) return;
+    if (!turn || turn.settled) return;
+
+    const extractIncomingTurnId = (p: Record<string, unknown>): string | undefined => {
+      const turnObj = asObj(p.turn);
+      if (typeof turnObj?.id === "string" && turnObj.id.trim()) return turnObj.id.trim();
+      if (typeof p.turnId === "string" && p.turnId.trim()) return p.turnId.trim();
+      if (typeof p.turn_id === "string" && p.turn_id.trim()) return p.turn_id.trim();
+      return undefined;
+    };
+
+    const incomingTurnId = extractIncomingTurnId(params);
+    if (incomingTurnId) {
+      if (state.retiredTurnIds?.includes(incomingTurnId)) {
+        return;
+      }
+      if (turn.turnId && incomingTurnId !== turn.turnId) {
+        return;
+      }
+      if (!turn.turnId) {
+        (turn.pendingNotifications ??= []).push({ method, params, turnId: incomingTurnId });
+        return;
+      }
+    }
+
+    this.applyTurnNotification(state, turn, method, params);
+  }
+
+  private applyTurnNotification(
+    state: ActiveCodexSession,
+    turn: NonNullable<ActiveCodexSession["activeTurn"]>,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    if (turn.settled || state.activeTurn !== turn) return;
 
     if (method === "item/agentMessage/delta") {
       const delta = typeof params.delta === "string" ? params.delta : "";
@@ -845,8 +907,16 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
           },
         });
       } else if (itemType === "agentMessage") {
-        if (typeof item.text === "string" && !turn.text) {
-          turn.text = item.text;
+        if (typeof item.text === "string") {
+          // Always preserve final agentMessage text and latch any provider error banner without settling early.
+          turn.finalAgentText = item.text;
+          const latched = detectProviderErrorBannerInText(item.text);
+          if (latched) {
+            turn.latchedBannerError = latched;
+          }
+          if (!turn.text) {
+            turn.text = item.text;
+          }
         }
         const rawQuestions = Array.isArray(item.questions) ? item.questions : [];
         if (rawQuestions.length > 0) {
@@ -916,24 +986,81 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
             ? turnObj.error
             : undefined;
       turn.settled = true;
-      state.activeTurn = undefined;
-      state.record = {
-        ...state.record,
-        status: failed ? "failed" : cancelled ? "cancelled" : "idle",
-        updatedAt: Date.now(),
-      };
-      const structuredResult = turn.outputSchema ? extractStructuredJson(turn.text) : undefined;
+      if (state.activeTurn === turn) state.activeTurn = undefined;
+      turn.cleanup?.();
+      if (turn.turnId) {
+        const retired = (state.retiredTurnIds ??= []);
+        retired.push(turn.turnId);
+        if (retired.length > 64) retired.shift();
+      }
       const totalTokens = turn.inputTokens + turn.outputTokens + turn.cachedReadTokens;
+
+      if (failed) {
+        const classified = classifyRuntimeError(errText || turn.finalAgentText || turn.text || "Codex turn failed");
+        state.record = { ...state.record, status: "failed", updatedAt: Date.now() };
+        turn.resolve({
+          status: "failed",
+          text: turn.text,
+          inputTokens: turn.inputTokens,
+          outputTokens: turn.outputTokens,
+          cachedReadTokens: turn.cachedReadTokens,
+          totalTokens,
+          usageSource: "provider",
+          error: (errText || classified.message).slice(0, 4_096),
+          errorClass: classified.kind,
+          runtimeError: classified,
+        });
+        return;
+      }
+
+      if (cancelled) {
+        state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+        turn.resolve({
+          status: "cancelled",
+          text: turn.text,
+          inputTokens: turn.inputTokens,
+          outputTokens: turn.outputTokens,
+          cachedReadTokens: turn.cachedReadTokens,
+          totalTokens,
+          usageSource: "provider",
+        });
+        return;
+      }
+
+      // Dual-source authoritative banner check strictly BEFORE any JSON extraction.
+      const bannerErr =
+        turn.latchedBannerError ??
+        detectProviderErrorBannerInText(turn.finalAgentText) ??
+        detectProviderErrorBannerInText(turn.text);
+      if (bannerErr) {
+        state.record = { ...state.record, status: "failed", updatedAt: Date.now() };
+        turn.resolve({
+          status: "failed",
+          text: "",
+          inputTokens: turn.inputTokens,
+          outputTokens: turn.outputTokens,
+          cachedReadTokens: turn.cachedReadTokens,
+          totalTokens,
+          usageSource: "provider",
+          error: bannerErr.message.slice(0, 4_096),
+          errorClass: bannerErr.kind,
+          runtimeError: bannerErr,
+        });
+        return;
+      }
+
+      state.record = { ...state.record, status: "idle", updatedAt: Date.now() };
+      const finalText = turn.text || turn.finalAgentText || "";
+      const structuredResult = turn.outputSchema ? extractStructuredJson(finalText) : undefined;
       turn.resolve({
-        status: failed ? "failed" : cancelled ? "cancelled" : "completed",
-        text: turn.text,
+        status: "completed",
+        text: finalText,
         ...(structuredResult !== undefined ? { structuredResult } : {}),
         inputTokens: turn.inputTokens,
         outputTokens: turn.outputTokens,
         cachedReadTokens: turn.cachedReadTokens,
         totalTokens,
         usageSource: "provider",
-        ...(failed && errText ? { error: errText, ...classifyRuntimeError(errText) } : {}),
       });
     }
   }
@@ -1189,8 +1316,9 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     state.record = { ...state.record, status: "running", updatedAt: Date.now() };
 
     return new Promise<TurnOutcome>((resolve, reject) => {
-      state.activeTurn = {
+      const turnRef: NonNullable<ActiveCodexSession["activeTurn"]> = {
         text: "",
+        pendingNotifications: [],
         onEvent,
         outputSchema: input.outputSchema,
         resolve,
@@ -1199,20 +1327,36 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         outputTokens: 0,
         cachedReadTokens: 0,
       };
+      state.activeTurn = turnRef;
+
+      const retireTurnId = (tid?: string) => {
+        if (!tid) return;
+        const retired = (state.retiredTurnIds ??= []);
+        if (!retired.includes(tid)) {
+          retired.push(tid);
+          if (retired.length > 64) retired.shift();
+        }
+      };
 
       const onAbort = () => {
-        const turn = state.activeTurn;
-        if (!turn || turn.settled) return;
-        turn.settled = true;
+        if (turnRef.settled || state.activeTurn !== turnRef) return;
+        turnRef.settled = true;
         state.activeTurn = undefined;
-        if (turn.turnId) {
+        turnRef.cleanup?.();
+        retireTurnId(turnRef.turnId);
+        if (turnRef.turnId) {
           void this.sendRpc(state, "turn/interrupt", {
             threadId: state.threadId,
-            turnId: turn.turnId,
+            turnId: turnRef.turnId,
           }).catch(() => {});
         }
-        resolve({ status: "cancelled", text: turn.text });
+        resolve({ status: "cancelled", text: turnRef.text });
       };
+
+      turnRef.cleanup = () => {
+        input.signal?.removeEventListener("abort", onAbort);
+      };
+
       if (input.signal) {
         if (input.signal.aborted) {
           onAbort();
@@ -1232,27 +1376,37 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
           const obj = asObj(res);
           const turnObj = asObj(obj?.turn);
           const tid =
-            (typeof turnObj?.id === "string" && turnObj.id) ||
-            (typeof obj?.turnId === "string" && obj.turnId) ||
+            (typeof turnObj?.id === "string" && turnObj.id.trim()) ||
+            (typeof obj?.turnId === "string" && obj.turnId.trim()) ||
             undefined;
-          if (state.activeTurn && tid) {
-            state.activeTurn.turnId = tid;
+          if (turnRef.settled || state.activeTurn !== turnRef) {
+            retireTurnId(tid);
+            return;
+          }
+          if (tid) {
+            turnRef.turnId = tid;
+            const queued = turnRef.pendingNotifications?.splice(0) ?? [];
+            for (const item of queued) {
+              if (turnRef.settled || state.activeTurn !== turnRef) break;
+              if (!item.turnId || item.turnId === tid) {
+                this.applyTurnNotification(state, turnRef, item.method, item.params);
+              }
+            }
           }
         })
         .catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          const staleThread = /thread\s+not\s+found/i.test(msg);
-          if (state.activeTurn && !state.activeTurn.settled) {
-            state.activeTurn.settled = true;
-            state.activeTurn = undefined;
-            if (staleThread) {
-              void this.terminateSession(input.sessionId)
-                .catch(() => {})
-                .finally(() => reject(err));
-              return;
-            }
-            reject(err);
+          if (turnRef.settled || state.activeTurn !== turnRef) return;
+          turnRef.settled = true;
+          state.activeTurn = undefined;
+          turnRef.cleanup?.();
+          retireTurnId(turnRef.turnId);
+          if (isSessionNotFoundError(err)) {
+            void this.terminateSession(input.sessionId)
+              .catch(() => {})
+              .finally(() => reject(err));
+            return;
           }
+          reject(err);
         });
     });
   }

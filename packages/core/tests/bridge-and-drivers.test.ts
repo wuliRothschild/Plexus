@@ -367,6 +367,7 @@ const rl = createInterface({ input: process.stdin });
 const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 let steeredClientIds = [];
 let pendingApprovals = new Map();
+let turnSeq = 0;
 
 rl.on("line", (line) => {
   const msg = JSON.parse(line);
@@ -412,11 +413,12 @@ rl.on("line", (line) => {
   }
   if (msg.method === "turn/start") {
     const text = msg.params?.input?.[0]?.text || "";
-    write({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn_1" } } });
+    const turnId = "turn_" + (++turnSeq);
+    write({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId } } });
     if (text.includes("NEED_APPROVAL")) {
       pendingApprovals.set("901", (res) => {
-        write({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { delta: "dec=" + res.decision } });
-        write({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn_1", status: "completed" } } });
+        write({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { turnId, delta: "dec=" + res.decision } });
+        write({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
       });
       write({
         jsonrpc: "2.0",
@@ -430,12 +432,12 @@ rl.on("line", (line) => {
       write({
         jsonrpc: "2.0",
         method: "item/agentMessage/delta",
-        params: { delta: "codex:" + text + "|steered=" + steeredClientIds.length },
+        params: { turnId, delta: "codex:" + text + "|steered=" + steeredClientIds.length },
       });
       write({
         jsonrpc: "2.0",
         method: "turn/completed",
-        params: { turn: { id: "turn_1", status: "completed" } },
+        params: { turn: { id: turnId, status: "completed" } },
       });
     }, 80);
   }

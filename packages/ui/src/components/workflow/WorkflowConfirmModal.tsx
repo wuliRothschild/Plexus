@@ -1,7 +1,6 @@
 import React, { useState } from "react";
 import type {
-  HostBridgeSummary,
-  HostSessionDescriptor,
+  HostSessionPreviewResponse,
   OwnerHostKind,
   RebindWorkflowOwnerRequest,
   RuntimeModelCatalogEntry,
@@ -15,6 +14,8 @@ import {
   WorkflowOwnerRebindModal,
   formatOwnerHostDisplay,
   shortSessionId,
+  type HostSessionsQueryOptions,
+  type HostSessionsResponse,
 } from "./WorkflowOwnerRebindModal.js";
 
 export interface WorkflowApprovalCardProps {
@@ -34,10 +35,12 @@ export interface WorkflowApprovalCardProps {
   availableModels?: string[];
   catalogLoading?: boolean;
   onRefreshCatalog?: () => Promise<void> | void;
-  onLoadHostSessions?: (opts?: {
-    host?: string;
-    cwd?: string;
-  }) => Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  registeredHarnesses?: readonly string[];
+  onLoadHostSessions?: (opts?: HostSessionsQueryOptions) => Promise<HostSessionsResponse>;
+  onLoadHostSessionPreview?: (
+    hostKind: string,
+    sessionId: string,
+  ) => Promise<HostSessionPreviewResponse>;
   onRebindOwner?: (req: RebindWorkflowOwnerRequest) => Promise<void> | void;
   defaultMaxConcurrency?: number;
   variant?: "modal" | "inline";
@@ -70,7 +73,9 @@ export function WorkflowApprovalCard({
   availableModels = [],
   catalogLoading = false,
   onRefreshCatalog,
+  registeredHarnesses,
   onLoadHostSessions,
+  onLoadHostSessionPreview,
   onRebindOwner,
   defaultMaxConcurrency = 4,
   variant = "modal",
@@ -369,7 +374,9 @@ export function WorkflowApprovalCard({
               : undefined
           }
           workflowCwd={cwd}
+          registeredHarnesses={registeredHarnesses}
           onLoadHostSessions={onLoadHostSessions}
+          onLoadHostSessionPreview={onLoadHostSessionPreview}
           onConfirm={onRebindOwner}
           onClose={() => setOwnerModalOpen(false)}
         />

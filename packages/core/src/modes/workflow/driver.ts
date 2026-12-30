@@ -1,11 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import {
   buildContextHandoff,
   classifyRuntimeError,
-  detectProviderErrorBannerInText,
   extractStructuredJson,
   isPausableProviderErrorKind,
+  isSessionResumeUnsupportedError,
+  normalizeTurnOutcome,
   parseModelRef,
   renderContextHandoffPrompt,
   resolveProviderModelConfig,
@@ -50,10 +52,17 @@ import type { ResourcePoolRegistry } from "../../kernel/semaphore.js";
 import type { SessionLaneRegistry } from "../../kernel/session-lane.js";
 import type { OutboxStore } from "../../storage/outbox.js";
 import type { SqliteJournalStore } from "../../storage/sqlite-journal-store.js";
+import { tryMigrateLegacyAntigravityOwnedSession } from "../../runtime/harness-session-isolation.js";
 import { resolveOutcomeTotalTokens } from "../../runtime/usage.js";
 import { recordTurnRuntimeEvent } from "../../runtime/turn-utils.js";
 import { TOPIC_GIT_CHECKPOINT } from "../../workspace/git-checkpoint.js";
 import type { TurnRollbackManager } from "../../workspace/turn-rollback.js";
+import {
+  buildActorCheckpointSeed,
+  isPendingCheckpointSeed,
+  mergePreservedLogicalSessionMetadata,
+  type PendingCheckpointSeed,
+} from "./checkpoint-seed.js";
 import {
   WORKFLOW_ESCALATION_BUDGET_EXHAUSTED_PROMPT,
   WORKFLOW_MAX_ESCALATIONS_PER_ASK,
@@ -107,6 +116,8 @@ export interface WorkflowDriverOptions {
   permissionPolicy?: PermissionPolicy;
   getHandoffPolicy?: () => HandoffPolicy;
   disallowedTools?: readonly string[];
+  harnessStateDir?: string;
+  runInTransaction?: <T>(fn: () => T) => T;
   onEmitEvent?: (event: RunEvent) => void;
 }
 
@@ -127,7 +138,7 @@ interface AskAttemptState {
   actor: ActorRef;
   message: AskMessage;
   abortController: AbortController;
-  verdictWaiter?: (verdict: SubmitVerdict) => void;
+  verdictWaiter?: (verdict: SubmitVerdict | { kind: "cancelled" }) => void;
   pendingModelSwitch?: PendingActorModelSwitch;
   pausedOnProvider?: {
     errKind: RuntimeErrorKind;
@@ -135,6 +146,7 @@ interface AskAttemptState {
     stopErr: WorkflowError;
   };
   activeEscalationQid?: string;
+  retriedSessionNotFound?: boolean;
   mutated?: boolean;
   settled?: boolean;
 }
@@ -172,7 +184,14 @@ function parseCanonicalModelString(
 
 function toProviderStopReason(
   kind: RuntimeErrorKind,
-): "auth" | "invalid_request" | "not_configured" | "model_unavailable" | "quota" | "other" {
+):
+  | "auth"
+  | "invalid_request"
+  | "not_configured"
+  | "model_unavailable"
+  | "quota"
+  | "session_not_found"
+  | "other" {
   switch (kind) {
     case "usage_limit":
       return "quota";
@@ -182,6 +201,8 @@ function toProviderStopReason(
       return "model_unavailable";
     case "invalid_request":
       return "invalid_request";
+    case "session_not_found":
+      return "session_not_found";
     default:
       return "other";
   }
@@ -501,6 +522,7 @@ interface DriverSessionEntry {
   actorName?: string;
   actorSystemPrompt: string;
   actorSkills?: string[];
+  seed?: ActorSessionSeed;
   canonicalModel: string;
   resolvedTarget: ModelTarget;
   runtimeSessionId: string;
@@ -509,6 +531,7 @@ interface DriverSessionEntry {
   messageCount: number;
   completedTurns: number;
   resumedNativeSession?: boolean;
+  runtimeGeneration: number;
 }
 
 export class PlexusWorkflowDriver implements WorkflowDriver {
@@ -656,6 +679,805 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     return { candidate, pinnedModel };
   }
 
+  /**
+   * Single source of truth for whether an actor has settled history that must be preserved.
+   * Counts ONLY journal `completed` asks for `(actor.siteId, actor.ordinal)` plus valid
+   * predecessor `ActorSessionSeed.messageCount > 0`. Cancelled/failed/running asks never count.
+   */
+  private inspectActorSettledHistory(
+    actor: ActorRef,
+    seed?: ActorSessionSeed,
+  ): {
+    hasSettledHistory: boolean;
+    settledAskCount: number;
+    seededMessageCount: number;
+    consumedBoundary?: number;
+  } {
+    const settledAsks = this.opts.journal
+      .listNodes(this.opts.runId, { kinds: ["ask"], withResult: false })
+      .filter(
+        (n) =>
+          n.actorSiteId === actor.siteId &&
+          n.actorOrdinal === actor.ordinal &&
+          n.status === "completed",
+      );
+    const settledAskCount = settledAsks.length;
+    const seededMessageCount =
+      seed && Number.isSafeInteger(seed.messageCount) && seed.messageCount > 0
+        ? seed.messageCount
+        : 0;
+
+    let consumedBoundary: number | undefined = seededMessageCount > 0 ? seededMessageCount : undefined;
+    for (const node of settledAsks) {
+      if (
+        typeof node.messageBoundary === "number" &&
+        Number.isSafeInteger(node.messageBoundary) &&
+        node.messageBoundary > 0
+      ) {
+        consumedBoundary =
+          consumedBoundary === undefined
+            ? node.messageBoundary
+            : Math.max(consumedBoundary, node.messageBoundary);
+      }
+    }
+
+    return {
+      hasSettledHistory: settledAskCount > 0 || seededMessageCount > 0,
+      settledAskCount,
+      seededMessageCount,
+      ...(consumedBoundary !== undefined ? { consumedBoundary } : {}),
+    };
+  }
+
+  private makeSessionNotFoundStop(
+    actor: ActorRef,
+    actorName: string | undefined,
+    canonicalModel: string,
+    modelId: string | undefined,
+    message: string,
+    opts?: { sessionId?: string; nativeSessionId?: string; rawMessage?: string },
+  ): WorkflowError {
+    return new WorkflowError("ProviderStop", message, {
+      providerStop: {
+        kind: "session_not_found",
+        reason: "session_not_found",
+        providerId: canonicalModel,
+        ...(modelId ? { modelId } : {}),
+        subagent: refToString(actor),
+        ...(actorName ? { subagentName: actorName } : {}),
+        ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+        ...(opts?.nativeSessionId ? { nativeSessionId: opts.nativeSessionId } : {}),
+        stopToken: randomUUID(),
+        ...(opts?.rawMessage ? { rawMessage: opts.rawMessage.slice(0, 600) } : {}),
+      },
+    });
+  }
+
+  private appendStaleNativeResetNotice(
+    sessionId: string,
+    previousNativeSessionId: string | undefined,
+    reason: string,
+    turnIndex?: number,
+  ): void {
+    this.opts.transcripts?.append(
+      {
+        sessionId,
+        ...(turnIndex !== undefined ? { turnIndex } : {}),
+        timestamp: Date.now(),
+        kind: "system_notice",
+        code: "session_reset_stale_native",
+        message: previousNativeSessionId
+          ? `Cleared stale native session "${previousNativeSessionId}" (${reason}) and spawned a fresh runtime session.`
+          : `Spawned a fresh runtime session after stale native state (${reason}).`,
+        metadata: {
+          reason,
+          ...(previousNativeSessionId ? { previousNativeSessionId } : {}),
+        },
+      },
+      { scopeId: `run:${this.opts.runId}` },
+    );
+  }
+
+  /**
+   * Unified actor runtime session acquisition state machine shared by BOTH
+   * `createActorSession()` and `rebuildActorRuntimeSession()`, enforcing States 1–4
+   * and Sources A1/A2/A3/B without dual-path drift.
+   */
+  private async acquireActorRuntimeSession(params: {
+    actor: ActorRef;
+    actorName?: string;
+    actorSystemPrompt: string;
+    adapter: HarnessAdapter;
+    target: ModelTarget;
+    canonicalModel: string;
+    seed?: ActorSessionSeed;
+    mode: "create" | "rebuild";
+    explicitSessionId?: string;
+    forceResetStaleWhenUnsettled?: boolean;
+    inFlightSessionNotFound?: boolean;
+    turnIndex?: number;
+  }): Promise<{
+    spawned: SessionRecord;
+    resumedNativeSession: boolean;
+    extraMetadata?: Record<string, unknown>;
+    plexusOwnedNativeSession: boolean;
+  }> {
+    const {
+      actor,
+      actorName,
+      actorSystemPrompt,
+      adapter,
+      target,
+      canonicalModel,
+      seed,
+      explicitSessionId,
+    } = params;
+    const effectivePermission =
+      this.opts.permissionPolicy === "full-auto" ? "workspace-exec" : "workspace-write";
+    const actorRecord = this.opts.journal.getActor(this.opts.runId, actor.siteId, actor.ordinal);
+    const existingDriverSession = this.opts.journal.getDriverSession(
+      this.opts.runId,
+      actor.siteId,
+      actor.ordinal,
+    );
+    const pendingAuth = this.opts.journal.getPendingActorResetAuthorization(
+      this.opts.runId,
+      actor.siteId,
+      actor.ordinal,
+    );
+    const freshRunSessionId = `wf_${this.opts.runId}_${actor.siteId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${actor.ordinal}`;
+    const candidateSessionId =
+      explicitSessionId ??
+      pendingAuth?.sessionId ??
+      existingDriverSession?.sessionId ??
+      actorRecord?.sessionId ??
+      freshRunSessionId;
+
+    const isOwnDriverSession = Boolean(
+      existingDriverSession ||
+        (actorRecord?.sessionId && actorRecord.sessionId.startsWith(`wf_${this.opts.runId}_`)),
+    );
+    const persistedWithMeta = this.opts.sessions.getWithMetadata(candidateSessionId);
+    const persistedSession = persistedWithMeta?.session;
+    const persistedMeta = persistedWithMeta?.metadata;
+    const pendingSeed = isPendingCheckpointSeed(persistedMeta?.pendingCheckpointSeed)
+      ? persistedMeta.pendingCheckpointSeed
+      : undefined;
+    const history = this.inspectActorSettledHistory(actor, seed);
+
+    const spawnFresh = async (sessionId: string): Promise<SessionRecord> =>
+      adapter.runtime.spawnSession({
+        sessionId,
+        cwd: this.opts.cwd,
+        modelTarget: target,
+        systemPrompt: actorSystemPrompt,
+        permission: effectivePermission,
+        ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
+        disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
+        parentSessionId: this.opts.runId,
+        role: actorName,
+      });
+
+    const tryResume = async (
+      sessionId: string,
+      session: SessionRecord,
+      meta: Record<string, unknown> | undefined,
+    ): Promise<
+      | { ok: true; spawned: SessionRecord }
+      | { ok: false; kind: RuntimeErrorKind; message: string; code?: string }
+    > => {
+      if (!session.nativeSessionId) {
+        return {
+          ok: false,
+          kind: "session_not_found",
+          message: `Persisted session "${sessionId}" has no nativeSessionId`,
+        };
+      }
+      if (!adapter.runtime.resumeSession) {
+        return {
+          ok: false,
+          kind: "session_not_found",
+          code: "session_resume_unsupported",
+          message: `Harness "${adapter.runtime.harnessId}" does not support resuming persisted native session "${session.nativeSessionId}"`,
+        };
+      }
+      const isAntigravityHarness =
+        adapter.runtime.harnessId === "antigravity" ||
+        adapter.runtime.harnessId.startsWith("antigravity-");
+      const isPlexusOwned = meta?.plexusOwnedNativeSession === true;
+      const nativeIsolatedOnly = isAntigravityHarness && isPlexusOwned;
+      const callResume = () =>
+        adapter.runtime.resumeSession!({
+          sessionId,
+          nativeSessionId: session.nativeSessionId!,
+          cwd: this.opts.cwd,
+          modelTarget: target,
+          permission: effectivePermission,
+          ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
+          parentSessionId: this.opts.runId,
+          role: actorName,
+          ...(nativeIsolatedOnly ? { nativeIsolatedOnly: true } : {}),
+        });
+
+      // When triggered by an in-flight `sendTurn()` `session_not_found`, a lazy adapter's
+      // `resumeSession()` may not inspect disk until the next turn. Attempt eligible
+      // Antigravity legacy migration FIRST; if no new migration occurs, do not re-enter
+      // with a known-dead handle.
+      if (params.inFlightSessionNotFound) {
+        if (nativeIsolatedOnly && this.opts.harnessStateDir) {
+          const migrated = await tryMigrateLegacyAntigravityOwnedSession({
+            nativeSessionId: session.nativeSessionId,
+            plexusOwnedNativeSession: true,
+            harnessStateDir: this.opts.harnessStateDir,
+            harnessId: adapter.runtime.harnessId,
+          });
+          if (migrated.migrated) {
+            try {
+              const retried = await callResume();
+              return {
+                ok: true,
+                spawned: {
+                  ...retried,
+                  nativeSessionId: retried.nativeSessionId ?? session.nativeSessionId,
+                  createdAt: session.createdAt,
+                },
+              };
+            } catch (retryErr) {
+              const retryClassified = classifyRuntimeError(retryErr);
+              return {
+                ok: false,
+                kind: retryClassified.kind,
+                message: retryClassified.message,
+                ...(retryClassified.code ? { code: retryClassified.code } : {}),
+              };
+            }
+          }
+        }
+        return {
+          ok: false,
+          kind: "session_not_found",
+          message: `In-flight turn reported missing native session "${session.nativeSessionId}" on "${adapter.runtime.harnessId}" and no lossless legacy migration was available`,
+        };
+      }
+
+      try {
+        const resumed = await callResume();
+        return {
+          ok: true,
+          spawned: {
+            ...resumed,
+            nativeSessionId: resumed.nativeSessionId ?? session.nativeSessionId,
+            createdAt: session.createdAt,
+          },
+        };
+      } catch (resumeErr) {
+        const classified = classifyRuntimeError(resumeErr);
+        const resumeUnsupported = isSessionResumeUnsupportedError(resumeErr);
+        if (
+          classified.kind === "session_not_found" &&
+          !resumeUnsupported &&
+          nativeIsolatedOnly &&
+          this.opts.harnessStateDir
+        ) {
+          const migrated = await tryMigrateLegacyAntigravityOwnedSession({
+            nativeSessionId: session.nativeSessionId,
+            plexusOwnedNativeSession: true,
+            harnessStateDir: this.opts.harnessStateDir,
+            harnessId: adapter.runtime.harnessId,
+          });
+          if (migrated.migrated) {
+            try {
+              const retried = await callResume();
+              return {
+                ok: true,
+                spawned: {
+                  ...retried,
+                  nativeSessionId: retried.nativeSessionId ?? session.nativeSessionId,
+                  createdAt: session.createdAt,
+                },
+              };
+            } catch (retryErr) {
+              const retryClassified = classifyRuntimeError(retryErr);
+              return {
+                ok: false,
+                kind: retryClassified.kind,
+                message: retryClassified.message,
+                ...(retryClassified.code ? { code: retryClassified.code } : {}),
+              };
+            }
+          }
+        }
+        return {
+          ok: false,
+          kind: classified.kind,
+          message: classified.message,
+          ...(resumeUnsupported
+            ? { code: "session_resume_unsupported" }
+            : classified.code
+              ? { code: classified.code }
+              : {}),
+        };
+      }
+    };
+
+    const makeTransientStop = (
+      kind: RuntimeErrorKind,
+      message: string,
+      sessionId: string,
+      nativeSessionId?: string,
+    ): WorkflowError => {
+      const normalizedKind: RuntimeErrorKind = kind === "fatal" ? "unavailable" : kind;
+      return new WorkflowError("ProviderStop", message, {
+        providerStop: {
+          kind: toProviderStopReason(normalizedKind),
+          reason: normalizedKind,
+          providerId: canonicalModel,
+          modelId: target.modelId,
+          subagent: refToString(actor),
+          ...(actorName ? { subagentName: actorName } : {}),
+          sessionId,
+          ...(nativeSessionId ? { nativeSessionId } : {}),
+          rawMessage: message.slice(0, 600),
+        },
+      });
+    };
+
+    // Priority 0 (R7-02 / R8-02): A durable `session-reset-authorized` event that has NOT yet
+    // been paired with `session-reset-applied` overrides automatic A1/A2/A3 initialization.
+    // If its logical session or matching checkpoint seed was deleted/corrupted, fail loud with
+    // `session_not_found` instead of silently bypassing explicit checkpoint recovery.
+    if (pendingAuth) {
+      const seedMatchesAuth = Boolean(
+        persistedSession &&
+          pendingSeed &&
+          pendingSeed.checkpointDigest === pendingAuth.checkpointDigest &&
+          (!pendingSeed.stopToken || pendingSeed.stopToken === pendingAuth.stopToken),
+      );
+      if (!seedMatchesAuth) {
+        throw this.makeSessionNotFoundStop(
+          actor,
+          actorName,
+          canonicalModel,
+          target.modelId,
+          `Authorized checkpoint reset for actor "${actorName ?? actor.siteId}" is missing its logical session or checkpoint seed (expected session "${pendingAuth.sessionId}"). Re-authorize checkpoint reset to continue.`,
+          {
+            sessionId: pendingAuth.sessionId,
+            nativeSessionId: persistedSession?.nativeSessionId,
+          },
+        );
+      }
+    }
+
+    // State 1 & State 2: Authorized `pendingCheckpointSeed` present on `persistedSession`.
+    if (persistedSession && pendingSeed) {
+      if (!persistedSession.nativeSessionId) {
+        const spawned = await spawnFresh(candidateSessionId);
+        return {
+          spawned,
+          resumedNativeSession: false,
+          plexusOwnedNativeSession: true,
+          extraMetadata: { pendingCheckpointSeed: pendingSeed },
+        };
+      }
+      if (
+        params.inFlightSessionNotFound === true ||
+        persistedSession.harnessId !== adapter.runtime.harnessId
+      ) {
+        this.opts.sessions.clearNativeSession(candidateSessionId);
+        this.appendStaleNativeResetNotice(
+          candidateSessionId,
+          persistedSession.nativeSessionId,
+          params.inFlightSessionNotFound === true
+            ? "pending_checkpoint_inflight_native_missing"
+            : "pending_checkpoint_harness_changed",
+          params.turnIndex,
+        );
+        const spawned = await spawnFresh(candidateSessionId);
+        return {
+          spawned,
+          resumedNativeSession: false,
+          plexusOwnedNativeSession: true,
+          extraMetadata: { pendingCheckpointSeed: pendingSeed },
+        };
+      }
+      const res = await tryResume(candidateSessionId, persistedSession, persistedMeta);
+      if (res.ok) {
+        return {
+          spawned: res.spawned,
+          resumedNativeSession: true,
+          plexusOwnedNativeSession: persistedMeta?.plexusOwnedNativeSession === true,
+          extraMetadata: { pendingCheckpointSeed: pendingSeed },
+        };
+      }
+      if (res.kind === "session_not_found") {
+        // Checkpoint has not been consumed yet, so re-spawning loses zero new work.
+        this.opts.sessions.clearNativeSession(candidateSessionId);
+        this.appendStaleNativeResetNotice(
+          candidateSessionId,
+          persistedSession.nativeSessionId,
+          "pending_checkpoint_native_missing",
+          params.turnIndex,
+        );
+        const spawned = await spawnFresh(candidateSessionId);
+        return {
+          spawned,
+          resumedNativeSession: false,
+          plexusOwnedNativeSession: true,
+          extraMetadata: { pendingCheckpointSeed: pendingSeed },
+        };
+      }
+      throw makeTransientStop(
+        res.kind,
+        `Failed to resume native session "${persistedSession.nativeSessionId}" on "${adapter.runtime.harnessId}": ${res.message}. Original session preserved.`,
+        candidateSessionId,
+        persistedSession.nativeSessionId,
+      );
+    }
+
+    // State 3: No settled history (`!history.hasSettledHistory`) — auto-clear stale
+    // `cancelled`/`failed` sessions, harness changes, forced resets, or missing resume
+    // capability; for paused (`waiting`/`idle`) sessions try lossless resume first and
+    // auto-clear cleanly on `session_not_found` / dynamic `session_resume_unsupported`.
+    if (!history.hasSettledHistory) {
+      if (persistedSession?.nativeSessionId) {
+        const shouldAutoClear =
+          params.forceResetStaleWhenUnsettled === true ||
+          params.inFlightSessionNotFound === true ||
+          persistedSession.status === "cancelled" ||
+          persistedSession.status === "failed" ||
+          persistedSession.harnessId !== adapter.runtime.harnessId ||
+          !adapter.runtime.resumeSession;
+        if (shouldAutoClear) {
+          this.opts.sessions.clearNativeSession(candidateSessionId);
+          this.appendStaleNativeResetNotice(
+            candidateSessionId,
+            persistedSession.nativeSessionId,
+            params.forceResetStaleWhenUnsettled || params.inFlightSessionNotFound
+              ? "session_not_found"
+              : persistedSession.status === "cancelled"
+                ? "cancelled_unsettled"
+                : persistedSession.status === "failed"
+                  ? "failed_unsettled"
+                  : persistedSession.harnessId !== adapter.runtime.harnessId
+                    ? "harness_changed"
+                    : "resume_unsupported",
+            params.turnIndex,
+          );
+          const spawned = await spawnFresh(candidateSessionId);
+          return {
+            spawned,
+            resumedNativeSession: false,
+            plexusOwnedNativeSession: true,
+          };
+        }
+        const res = await tryResume(candidateSessionId, persistedSession, persistedMeta);
+        if (res.ok) {
+          return {
+            spawned: res.spawned,
+            resumedNativeSession: true,
+            plexusOwnedNativeSession: persistedMeta?.plexusOwnedNativeSession === true,
+          };
+        }
+        if (res.kind === "session_not_found") {
+          this.opts.sessions.clearNativeSession(candidateSessionId);
+          this.appendStaleNativeResetNotice(
+            candidateSessionId,
+            persistedSession.nativeSessionId,
+            res.code === "session_resume_unsupported" ? "resume_unsupported" : "session_not_found",
+            params.turnIndex,
+          );
+          const spawned = await spawnFresh(candidateSessionId);
+          return {
+            spawned,
+            resumedNativeSession: false,
+            plexusOwnedNativeSession: true,
+          };
+        }
+        throw makeTransientStop(
+          res.kind,
+          `Failed to resume native session "${persistedSession.nativeSessionId}" on "${adapter.runtime.harnessId}": ${res.message}. Original session preserved.`,
+          candidateSessionId,
+          persistedSession.nativeSessionId,
+        );
+      }
+      const spawned = await spawnFresh(candidateSessionId);
+      return {
+        spawned,
+        resumedNativeSession: false,
+        plexusOwnedNativeSession: true,
+      };
+    }
+
+    // State 4: Actor HAS settled history (`history.hasSettledHistory === true`).
+    if (!isOwnDriverSession) {
+      // Source A1: Amend-resume with active predecessor seed and no own/transferred session yet.
+      // Per WorkflowDriver contract, idempotently copy the strictly bounded predecessor prefix
+      // `[0, expectedTurns)` into `freshRunSessionId`, attempt exact native fork when same-harness
+      // & exact-prefix-matched, and otherwise attach a bounded recovery checkpoint seed so the
+      // new harness's first prompt genuinely inherits the settled prefix without suffix leakage.
+      if (!persistedSession && seed !== undefined) {
+        const integrity = this.opts.transcripts?.verifyTranscriptPrefixIntegrity(
+          seed.sourceSessionId,
+          seed.messageCount,
+        );
+        if (
+          this.opts.transcripts &&
+          integrity?.prefixAnchorIntact &&
+          integrity.expectedTurns !== undefined &&
+          integrity.expectedTurns > 0 &&
+          this.opts.transcripts.list(freshRunSessionId, { limit: 1 }).length === 0
+        ) {
+          this.opts.transcripts.copyTranscript(seed.sourceSessionId, freshRunSessionId, {
+            upToTurnIndex: integrity.expectedTurns - 1,
+            scopeId: `run:${this.opts.runId}`,
+            publish: false,
+          });
+        }
+
+        const sourceSession = this.opts.sessions.get(seed.sourceSessionId);
+        const canTryNativeFork = Boolean(
+          sourceSession &&
+            sourceSession.harnessId === adapter.runtime.harnessId &&
+            sourceSession.nativeSessionId &&
+            integrity?.exactPrefixBoundaryMatches &&
+            adapter.runtime.forkSession,
+        );
+        if (canTryNativeFork && sourceSession?.nativeSessionId && adapter.runtime.forkSession) {
+          try {
+            const forked = await adapter.runtime.forkSession({
+              sourceSessionId: seed.sourceSessionId,
+              sourceNativeSessionId: sourceSession.nativeSessionId,
+              newSessionId: freshRunSessionId,
+              cwd: this.opts.cwd,
+              modelTarget: target,
+              permission: effectivePermission,
+              ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
+              parentSessionId: this.opts.runId,
+              role: actorName,
+            });
+            return {
+              spawned: forked,
+              resumedNativeSession: true,
+              plexusOwnedNativeSession: true,
+            };
+          } catch {
+            // Fall through cleanly to bounded recovery checkpoint seed + fresh spawn.
+          }
+        }
+
+        const built = buildActorCheckpointSeed({
+          journal: this.opts.journal,
+          transcripts: this.opts.transcripts,
+          runId: this.opts.runId,
+          actor,
+          actorName,
+          sourceSessionId: seed.sourceSessionId,
+          allowTranscriptSlice: Boolean(integrity?.prefixAnchorIntact),
+          maxTurnIndexExclusive: integrity?.expectedTurns,
+        });
+        if (!built.ok) {
+          throw this.makeSessionNotFoundStop(
+            actor,
+            actorName,
+            canonicalModel,
+            target.modelId,
+            `Actor "${actorName ?? actor.siteId}" has ${built.totalSettledAsks} settled ask(s) from predecessor seed "${seed.sourceSessionId}", but zero result digests and zero verified transcript turns are available to seed the new session.`,
+            { sessionId: freshRunSessionId },
+          );
+        }
+        const spawned = await spawnFresh(freshRunSessionId);
+        return {
+          spawned,
+          resumedNativeSession: false,
+          plexusOwnedNativeSession: true,
+          ...(built.hasPayload ? { extraMetadata: { pendingCheckpointSeed: built.seed } } : {}),
+        };
+      }
+
+      // Source A2: Settled history exists, no persisted session, and predecessor seed absent
+      // (e.g., predecessor deleted without transferring session). Build bounded partial checkpoint.
+      if (!persistedSession && seed === undefined) {
+        const built = buildActorCheckpointSeed({
+          journal: this.opts.journal,
+          runId: this.opts.runId,
+          actor,
+          actorName,
+          allowTranscriptSlice: false,
+        });
+        if (!built.ok) {
+          throw this.makeSessionNotFoundStop(
+            actor,
+            actorName,
+            canonicalModel,
+            target.modelId,
+            `Actor "${actorName ?? actor.siteId}" has ${built.totalSettledAsks} settled ask(s), but its original session was removed and no checkpoint evidence is available.`,
+            { sessionId: freshRunSessionId },
+          );
+        }
+        const spawned = await spawnFresh(freshRunSessionId);
+        return {
+          spawned,
+          resumedNativeSession: false,
+          plexusOwnedNativeSession: true,
+          extraMetadata: { pendingCheckpointSeed: built.seed },
+        };
+      }
+
+      // Source A3: Inherited / transferred `persistedSession` without an own `dwf_driver_session`.
+      if (persistedSession) {
+        const isCrossRun = persistedWithMeta?.scopeId !== `run:${this.opts.runId}`;
+        const isCrossHarness = persistedSession.harnessId !== adapter.runtime.harnessId;
+        const integrity = this.opts.transcripts?.verifyTranscriptPrefixIntegrity(
+          persistedSession.sessionId,
+          history.consumedBoundary,
+        );
+        const canInPlaceResume =
+          !isCrossRun && !isCrossHarness && Boolean(integrity?.exactPrefixBoundaryMatches);
+
+        if (!canInPlaceResume) {
+          // NEVER mutate or overwrite an inherited/cross-run/cross-harness/divergent-suffix session!
+          const targetSessionId =
+            freshRunSessionId !== persistedSession.sessionId
+              ? freshRunSessionId
+              : `${freshRunSessionId}_ckpt`;
+          const built = buildActorCheckpointSeed({
+            journal: this.opts.journal,
+            transcripts: this.opts.transcripts,
+            runId: this.opts.runId,
+            actor,
+            actorName,
+            sourceSessionId: persistedSession.sessionId,
+            allowTranscriptSlice: Boolean(integrity?.prefixAnchorIntact),
+            maxTurnIndexExclusive: integrity?.expectedTurns,
+          });
+          if (!built.ok) {
+            throw this.makeSessionNotFoundStop(
+              actor,
+              actorName,
+              canonicalModel,
+              target.modelId,
+              `Inherited session "${persistedSession.sessionId}" for actor "${actorName ?? actor.siteId}" cannot be resumed in-place and has no recoverable checkpoint evidence.`,
+              {
+                sessionId: persistedSession.sessionId,
+                nativeSessionId: persistedSession.nativeSessionId,
+              },
+            );
+          }
+          const spawned = await spawnFresh(targetSessionId);
+          return {
+            spawned,
+            resumedNativeSession: false,
+            plexusOwnedNativeSession: true,
+            extraMetadata: {
+              pendingCheckpointSeed: built.seed,
+              ...(typeof persistedMeta?.actorSiteId === "string"
+                ? {
+                    inheritedFromActorSiteId:
+                      (persistedMeta.inheritedFromActorSiteId as string | undefined) ??
+                      persistedMeta.actorSiteId,
+                  }
+                : {}),
+              ...(typeof persistedMeta?.actorOrdinal === "number"
+                ? {
+                    inheritedFromActorOrdinal:
+                      (persistedMeta.inheritedFromActorOrdinal as number | undefined) ??
+                      persistedMeta.actorOrdinal,
+                  }
+                : {}),
+            },
+          };
+        }
+
+        // Sole-owner, same-harness, exact zero-based prefix match: safe to resume in-place!
+        if (!persistedSession.nativeSessionId) {
+          throw this.makeSessionNotFoundStop(
+            actor,
+            actorName,
+            canonicalModel,
+            target.modelId,
+            `Inherited session "${persistedSession.sessionId}" for actor "${actorName ?? actor.siteId}" has no nativeSessionId. Reset actor session to rebuild from checkpoint.`,
+            { sessionId: persistedSession.sessionId },
+          );
+        }
+        const res = await tryResume(persistedSession.sessionId, persistedSession, persistedMeta);
+        if (res.ok) {
+          return {
+            spawned: res.spawned,
+            resumedNativeSession: true,
+            plexusOwnedNativeSession: persistedMeta?.plexusOwnedNativeSession === true,
+            extraMetadata: {
+              ...(typeof persistedMeta?.actorSiteId === "string" &&
+              persistedMeta.actorSiteId !== actor.siteId
+                ? {
+                    inheritedFromActorSiteId:
+                      (persistedMeta.inheritedFromActorSiteId as string | undefined) ??
+                      persistedMeta.actorSiteId,
+                  }
+                : {}),
+              ...(typeof persistedMeta?.actorOrdinal === "number" &&
+              persistedMeta.actorOrdinal !== actor.ordinal
+                ? {
+                    inheritedFromActorOrdinal:
+                      (persistedMeta.inheritedFromActorOrdinal as number | undefined) ??
+                      persistedMeta.actorOrdinal,
+                  }
+                : {}),
+            },
+          };
+        }
+        if (res.kind === "session_not_found") {
+          throw this.makeSessionNotFoundStop(
+            actor,
+            actorName,
+            canonicalModel,
+            target.modelId,
+            `Inherited native session "${persistedSession.nativeSessionId}" for actor "${actorName ?? actor.siteId}" no longer exists on "${adapter.runtime.harnessId}". Reset actor session to rebuild from checkpoint.`,
+            {
+              sessionId: persistedSession.sessionId,
+              nativeSessionId: persistedSession.nativeSessionId,
+              rawMessage: res.message,
+            },
+          );
+        }
+        throw makeTransientStop(
+          res.kind,
+          `Failed to resume inherited native session "${persistedSession.nativeSessionId}" on "${adapter.runtime.harnessId}": ${res.message}. Original session preserved.`,
+          persistedSession.sessionId,
+          persistedSession.nativeSessionId,
+        );
+      }
+    }
+
+    // Source B: This run's own driver session with settled history.
+    if (
+      !persistedSession ||
+      !persistedSession.nativeSessionId ||
+      persistedSession.harnessId !== adapter.runtime.harnessId ||
+      !adapter.runtime.resumeSession
+    ) {
+      throw this.makeSessionNotFoundStop(
+        actor,
+        actorName,
+        canonicalModel,
+        target.modelId,
+        `Native session for actor "${actorName ?? actor.siteId}" is missing or cannot be resumed on "${adapter.runtime.harnessId}". Reset actor session to rebuild from checkpoint.`,
+        {
+          sessionId: candidateSessionId,
+          nativeSessionId: persistedSession?.nativeSessionId,
+        },
+      );
+    }
+
+    const res = await tryResume(candidateSessionId, persistedSession, persistedMeta);
+    if (res.ok) {
+      return {
+        spawned: res.spawned,
+        resumedNativeSession: true,
+        plexusOwnedNativeSession: persistedMeta?.plexusOwnedNativeSession === true,
+      };
+    }
+    if (res.kind === "session_not_found") {
+      throw this.makeSessionNotFoundStop(
+        actor,
+        actorName,
+        canonicalModel,
+        target.modelId,
+        `Native session "${persistedSession.nativeSessionId}" for actor "${actorName ?? actor.siteId}" no longer exists on "${adapter.runtime.harnessId}". Reset actor session to rebuild from checkpoint.`,
+        {
+          sessionId: candidateSessionId,
+          nativeSessionId: persistedSession.nativeSessionId,
+          rawMessage: res.message,
+        },
+      );
+    }
+    throw makeTransientStop(
+      res.kind,
+      `Failed to resume native session "${persistedSession.nativeSessionId}" on "${adapter.runtime.harnessId}": ${res.message}. Original session preserved.`,
+      candidateSessionId,
+      persistedSession.nativeSessionId,
+    );
+  }
+
   async createActorSession(
     actor: ActorRef,
     persona: PersonaSpec,
@@ -670,26 +1492,11 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     this.pendingEnsures += 1;
     try {
       const actorRecord = this.opts.journal.getActor(this.opts.runId, actor.siteId, actor.ordinal);
-      const existingDriverSession = this.opts.journal.getDriverSession(
-        this.opts.runId,
-        actor.siteId,
-        actor.ordinal,
-      );
-
       const { candidate, pinnedModel } = this.resolveActorModelSelection(
         persona,
         actorRecord?.resolvedModel,
         seed?.resolvedModel,
       );
-
-      const deterministicSessionId =
-        actorRecord?.sessionId ??
-        existingDriverSession?.sessionId ??
-        `wf_${this.opts.runId}_${actor.siteId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${actor.ordinal}`;
-
-      // Idempotent seed prefix tracking for amend-resume transcript fidelity.
-      const existingCount = this.sessionHistoryCounts.get(deterministicSessionId) ?? 0;
-      const seededCount = seed && existingCount === 0 ? seed.messageCount : existingCount;
 
       const actorName = persona.name ?? actorRecord?.name;
       const resolvedSkills =
@@ -709,6 +1516,8 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       let canonicalModel: string;
       let spawned: SessionRecord;
       let resumedNativeSession = false;
+      let extraMetadata: Record<string, unknown> | undefined;
+      let plexusOwnedNativeSession = true;
       try {
         const resolved = await resolveOwningAdapterAndTarget({
           candidateModel: candidate,
@@ -723,73 +1532,25 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         if (this.disposing) {
           throw new WorkflowError(
             "Interrupted",
-            `Workflow driver disposed before starting session "${deterministicSessionId}"`,
+            `Workflow driver disposed before starting actor "${actor.siteId}@${actor.ordinal}"`,
           );
         }
 
-        const persistedSession = this.opts.sessions.get(deterministicSessionId);
-        const effectivePermission =
-          this.opts.permissionPolicy === "full-auto" ? "workspace-exec" : "workspace-write";
-        if (persistedSession?.nativeSessionId && persistedSession.harnessId === adapter.runtime.harnessId) {
-          if (!adapter.runtime.resumeSession) {
-            throw new WorkflowError(
-              "ProviderStop",
-              `Harness "${adapter.runtime.harnessId}" does not support resuming persisted native session "${persistedSession.nativeSessionId}" for actor "${actorName ?? actor.siteId}". Original session preserved.`,
-              {
-                providerStop: {
-                  kind: toProviderStopReason("unavailable"),
-                  reason: "unavailable",
-                  providerId: canonicalModel,
-                },
-              },
-            );
-          }
-          try {
-            const resumed = await adapter.runtime.resumeSession({
-              sessionId: deterministicSessionId,
-              nativeSessionId: persistedSession.nativeSessionId,
-              cwd: this.opts.cwd,
-              modelTarget: target,
-              permission: effectivePermission,
-              ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
-              parentSessionId: this.opts.runId,
-              role: actorName,
-            });
-            spawned = {
-              ...resumed,
-              nativeSessionId: resumed.nativeSessionId ?? persistedSession.nativeSessionId,
-              createdAt: persistedSession.createdAt,
-            };
-            resumedNativeSession = true;
-          } catch (resumeErr) {
-            const classified = classifyRuntimeError(resumeErr);
-            const stopKind: RuntimeErrorKind =
-              classified.kind === "fatal" ? "unavailable" : classified.kind;
-            throw new WorkflowError(
-              "ProviderStop",
-              `Failed to resume native session "${persistedSession.nativeSessionId}" on "${adapter.runtime.harnessId}": ${classified.message}. Original session preserved.`,
-              {
-                providerStop: {
-                  kind: toProviderStopReason(stopKind),
-                  reason: stopKind,
-                  providerId: canonicalModel,
-                },
-              },
-            );
-          }
-        } else {
-          spawned = await adapter.runtime.spawnSession({
-            sessionId: deterministicSessionId,
-            cwd: this.opts.cwd,
-            modelTarget: target,
-            systemPrompt: actorSystemPrompt,
-            permission: effectivePermission,
-            ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
-            disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
-            parentSessionId: this.opts.runId,
-            role: actorName,
-          });
-        }
+        const acquired = await this.acquireActorRuntimeSession({
+          actor,
+          actorName,
+          actorSystemPrompt,
+          adapter,
+          target,
+          canonicalModel,
+          seed,
+          mode: "create",
+        });
+        spawned = acquired.spawned;
+        resumedNativeSession = acquired.resumedNativeSession;
+        extraMetadata = acquired.extraMetadata;
+        plexusOwnedNativeSession = acquired.plexusOwnedNativeSession;
+
         if (this.disposing) {
           if (adapter.runtime.terminateSession) {
             await Promise.resolve(adapter.runtime.terminateSession(spawned.sessionId)).catch(() => {});
@@ -813,6 +1574,18 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           throw err;
         }
         const classified = classifyRuntimeError(err);
+        if (classified.kind === "session_not_found") {
+          const stopErr = this.makeSessionNotFoundStop(
+            actor,
+            actorName,
+            candidate ?? "unknown",
+            undefined,
+            classified.message,
+            { rawMessage: classified.message },
+          );
+          this.opts.sink.stopRun(stopErr);
+          throw stopErr;
+        }
         if (isPausableProviderErrorKind(classified.kind)) {
           const stopErr = new WorkflowError("ProviderStop", classified.message, {
             providerStop: {
@@ -827,6 +1600,8 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         throw err;
       }
 
+      const existingCount = this.sessionHistoryCounts.get(spawned.sessionId) ?? 0;
+      const seededCount = seed && existingCount === 0 ? seed.messageCount : existingCount;
       this.sessionHistoryCounts.set(spawned.sessionId, seededCount);
       this.sessionAdapters.set(spawned.sessionId, {
         adapter,
@@ -834,6 +1609,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         actorName,
         actorSystemPrompt,
         actorSkills: resolvedSkills.map((s) => s.name),
+        ...(seed ? { seed } : {}),
         canonicalModel,
         resolvedTarget: target,
         runtimeSessionId: spawned.sessionId,
@@ -842,6 +1618,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         messageCount: seededCount,
         completedTurns: 0,
         resumedNativeSession,
+        runtimeGeneration: 0,
       });
 
       this.opts.journal.upsertDriverSession({
@@ -855,19 +1632,19 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         updatedAt: Date.now(),
       });
 
-      const prevMeta = this.opts.sessions.getWithMetadata(deterministicSessionId)?.metadata;
-      const plexusOwnedNativeSession =
-        !resumedNativeSession || prevMeta?.plexusOwnedNativeSession === true;
+      const prevMeta = this.opts.sessions.getWithMetadata(spawned.sessionId)?.metadata;
+      const mergedMeta = mergePreservedLogicalSessionMetadata(prevMeta, {
+        actorSiteId: actor.siteId,
+        actorOrdinal: actor.ordinal,
+        plexusOwnedNativeSession,
+        ...(seed ? { seedSourceSessionId: seed.sourceSessionId, seedMessageCount: seed.messageCount } : {}),
+        ...(extraMetadata ?? {}),
+      });
 
       this.opts.sessions.upsert(spawned, {
         mode: "workflow",
         scopeId: `run:${this.opts.runId}`,
-        metadata: {
-          actorSiteId: actor.siteId,
-          actorOrdinal: actor.ordinal,
-          plexusOwnedNativeSession,
-          ...(seed ? { seedSourceSessionId: seed.sourceSessionId, seedMessageCount: seed.messageCount } : {}),
-        },
+        metadata: mergedMeta,
       });
       this.opts.bus.publish({
         scope: `run:${this.opts.runId}`,
@@ -947,7 +1724,9 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     this.dismissActiveEscalation(state, "Ask cancelled");
     state.abortController.abort();
     if (state.verdictWaiter) {
-      state.verdictWaiter({ kind: "accept" });
+      const resolve = state.verdictWaiter;
+      state.verdictWaiter = undefined;
+      resolve({ kind: "cancelled" });
     }
     const info = this.sessionAdapters.get(state.session.id);
     if (info) {
@@ -1039,6 +1818,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         info.resolvedTarget = next.target;
         info.resumedNativeSession = false;
         info.completedTurns = 0;
+        info.runtimeGeneration += 1;
         info.triedModels.add(next.canonicalModel);
       }
       if (sessionMeta) {
@@ -1128,6 +1908,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     info.resolvedTarget = req.target;
     info.resumedNativeSession = false;
     info.completedTurns = 0;
+    info.runtimeGeneration += 1;
     info.triedModels.add(req.canonicalModel);
     this.opts.turnRollback?.registerAlias(spawned.sessionId, state.session.id);
 
@@ -1139,12 +1920,12 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     this.opts.sessions.upsert(activeSpawned, {
       mode: "workflow",
       scopeId: `run:${this.opts.runId}`,
-      metadata: {
+      metadata: mergePreservedLogicalSessionMetadata(prevMeta?.metadata, {
         actorSiteId: info.actor.siteId,
         actorOrdinal: info.actor.ordinal,
         plexusOwnedNativeSession: true,
         switchedFromModel: prevCanonical,
-      },
+      }),
     });
     this.opts.journal.upsertDriverSession({
       runId: this.opts.runId,
@@ -1196,10 +1977,9 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
   }
 
   /**
-   * Tears down a crippled underlying runtime process (e.g., after cold-start `loadCodeAssist: EOF`
-   * left an empty model table in memory) and rebuilds a fresh runtime session before retrying.
-   * Preserves native history via `resumeSession` when the actor already has persisted turns;
-   * spawns a clean fresh session when no turns have completed yet.
+   * Tears down a crippled underlying runtime process and rebuilds it via the unified
+   * `acquireActorRuntimeSession()` state machine, preserving settled history invariants
+   * and unconsumed checkpoint seeds identically to `createActorSession()`.
    */
   private async rebuildActorRuntimeSession(
     state: AskAttemptState,
@@ -1207,72 +1987,28 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     activeTurnIndex: number,
     reason: string,
   ): Promise<void> {
-    const prevMeta = this.opts.sessions.getWithMetadata(state.session.id);
     if (info.adapter.runtime.terminateSession) {
       await Promise.resolve(info.adapter.runtime.terminateSession(info.runtimeSessionId)).catch(
         () => {},
       );
     }
 
-    const effectivePermission =
-      this.opts.permissionPolicy === "full-auto" ? "workspace-exec" : "workspace-write";
-    const hasPriorHistory = Boolean(
-      info.completedTurns > 0 || info.messageCount > 0 || info.resumedNativeSession,
-    );
-    const nativeSessionId = prevMeta?.session.nativeSessionId;
-    let rebuilt: SessionRecord;
-    let resumedNative = false;
-
-    if (hasPriorHistory && nativeSessionId && info.adapter.runtime.resumeSession) {
-      try {
-        const resumed = await info.adapter.runtime.resumeSession({
-          sessionId: state.session.id,
-          nativeSessionId,
-          cwd: this.opts.cwd,
-          modelTarget: info.resolvedTarget,
-          permission: effectivePermission,
-          ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
-          parentSessionId: this.opts.runId,
-          role: info.actorName,
-        });
-        rebuilt = {
-          ...resumed,
-          nativeSessionId: resumed.nativeSessionId ?? nativeSessionId,
-          createdAt: prevMeta?.session.createdAt ?? resumed.createdAt,
-        };
-        resumedNative = true;
-      } catch (resumeErr) {
-        if (info.completedTurns === 0 && info.messageCount === 0) {
-          this.opts.sessions.clearNativeSession(state.session.id);
-          rebuilt = await info.adapter.runtime.spawnSession({
-            sessionId: state.session.id,
-            cwd: this.opts.cwd,
-            modelTarget: info.resolvedTarget,
-            systemPrompt: info.actorSystemPrompt,
-            permission: effectivePermission,
-            ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
-            disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
-            parentSessionId: this.opts.runId,
-            role: info.actorName,
-          });
-        } else {
-          throw resumeErr;
-        }
-      }
-    } else {
-      this.opts.sessions.clearNativeSession(state.session.id);
-      rebuilt = await info.adapter.runtime.spawnSession({
-        sessionId: state.session.id,
-        cwd: this.opts.cwd,
-        modelTarget: info.resolvedTarget,
-        systemPrompt: info.actorSystemPrompt,
-        permission: effectivePermission,
-        ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
-        disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
-        parentSessionId: this.opts.runId,
-        role: info.actorName,
-      });
-    }
+    const acquired = await this.acquireActorRuntimeSession({
+      actor: info.actor,
+      actorName: info.actorName,
+      actorSystemPrompt: info.actorSystemPrompt,
+      adapter: info.adapter,
+      target: info.resolvedTarget,
+      canonicalModel: info.canonicalModel,
+      seed: info.seed,
+      mode: "rebuild",
+      explicitSessionId: state.session.id,
+      forceResetStaleWhenUnsettled: reason === "session_not_found",
+      inFlightSessionNotFound: reason === "session_not_found",
+      turnIndex: activeTurnIndex,
+    });
+    const rebuilt = acquired.spawned;
+    const resumedNative = acquired.resumedNativeSession;
 
     if (this.disposing || state.settled) {
       if (info.adapter.runtime.terminateSession) {
@@ -1285,8 +2021,10 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
 
     info.runtimeSessionId = rebuilt.sessionId;
     info.resumedNativeSession = resumedNative;
+    info.runtimeGeneration += 1;
     this.opts.turnRollback?.registerAlias(rebuilt.sessionId, state.session.id);
 
+    const prevMeta = this.opts.sessions.getWithMetadata(state.session.id)?.metadata;
     const activeRecord: SessionRecord = {
       ...rebuilt,
       status: "running",
@@ -1295,13 +2033,12 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     this.opts.sessions.upsert(activeRecord, {
       mode: "workflow",
       scopeId: `run:${this.opts.runId}`,
-      metadata: {
-        ...(prevMeta?.metadata ?? {}),
+      metadata: mergePreservedLogicalSessionMetadata(prevMeta, {
         actorSiteId: info.actor.siteId,
         actorOrdinal: info.actor.ordinal,
-        plexusOwnedNativeSession:
-          !resumedNative || prevMeta?.metadata.plexusOwnedNativeSession === true,
-      },
+        plexusOwnedNativeSession: acquired.plexusOwnedNativeSession,
+        ...(acquired.extraMetadata ?? {}),
+      }),
     });
     this.opts.journal.upsertDriverSession({
       runId: this.opts.runId,
@@ -1613,6 +2350,47 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     let sameLoopAttempt = 0;
     let transcriptTurnIdx = this.opts.transcripts?.nextTurnIndex(state.session.id) ?? 0;
     let pendingSwitchFailure: TurnOutcome | undefined;
+    let inProcessInjectedSeedDigest: string | undefined;
+    let inProcessInjectedRuntimeGen: number | undefined;
+
+    const commitConsumedCheckpointSeed = (digest: string | undefined): void => {
+      if (!digest) return;
+      const consumeSeed = (): RunEvent | undefined => {
+        const current = this.opts.sessions.getWithMetadata(state.session.id);
+        if (!current) return undefined;
+        const currentSeed = isPendingCheckpointSeed(current.metadata.pendingCheckpointSeed)
+          ? current.metadata.pendingCheckpointSeed
+          : undefined;
+        if (!currentSeed || currentSeed.checkpointDigest !== digest) {
+          return undefined;
+        }
+        const nextMeta = { ...current.metadata };
+        delete nextMeta.pendingCheckpointSeed;
+        this.opts.sessions.upsert(current.session, {
+          mode: current.mode,
+          scopeId: current.scopeId,
+          metadata: nextMeta,
+        });
+        if (currentSeed.stopToken) {
+          const appliedEvent: RunEvent = {
+            type: "session-reset-applied",
+            actor: info.actor,
+            sessionId: state.session.id,
+            stopToken: currentSeed.stopToken,
+            checkpointDigest: currentSeed.checkpointDigest,
+          };
+          this.opts.journal.appendEvent(this.opts.runId, appliedEvent);
+          return appliedEvent;
+        }
+        return undefined;
+      };
+      const appliedEvent = this.opts.runInTransaction
+        ? this.opts.runInTransaction(consumeSeed)
+        : consumeSeed();
+      if (appliedEvent) {
+        this.emit(appliedEvent);
+      }
+    };
 
     const tryApplyPendingModelSwitch = async (turnIndex: number): Promise<boolean> => {
       if (!state.pendingModelSwitch || this.disposing || state.settled) {
@@ -1662,17 +2440,41 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           );
         },
       });
-      const hasLiveNativeSession = Boolean(
-        this.opts.sessions.get(state.session.id)?.nativeSessionId,
+      const persistedWithMetaNow = this.opts.sessions.getWithMetadata(state.session.id);
+      const hasLiveNativeSession = Boolean(persistedWithMetaNow?.session.nativeSessionId);
+      const activePendingSeed: PendingCheckpointSeed | undefined = isPendingCheckpointSeed(
+        persistedWithMetaNow?.metadata.pendingCheckpointSeed,
+      )
+        ? persistedWithMetaNow.metadata.pendingCheckpointSeed
+        : undefined;
+      const alreadyInjectedInCurrentRuntime = Boolean(
+        activePendingSeed &&
+          inProcessInjectedSeedDigest === activePendingSeed.checkpointDigest &&
+          inProcessInjectedRuntimeGen === info.runtimeGeneration,
       );
+      const shouldInjectCheckpointSeed = Boolean(
+        activePendingSeed && !alreadyInjectedInCurrentRuntime,
+      );
+      // While an unconsumed checkpoint seed has not yet been injected into the current live
+      // runtime process, NEVER collapse into compact retry: the fresh native session must
+      // receive the full checkpoint + task prompt.
       const useCompactRetry = Boolean(
-        retried &&
+        !shouldInjectCheckpointSeed &&
+          retried &&
           hasLiveNativeSession &&
           (info.resumedNativeSession || sameLoopAttempt > 0) &&
           (retried.entry.text.startsWith(WORKFLOW_RESUMED_HEADER) ||
             (retried.entry.retryCount ?? 0) >= 2),
       );
-      const wirePrompt = useCompactRetry ? WORKFLOW_COMPACT_RETRY_PROMPT : nextPrompt;
+      const wirePrompt = shouldInjectCheckpointSeed && activePendingSeed
+        ? `${activePendingSeed.seedText}\n\n---\n\nCurrent Task:\n${nextPrompt}`
+        : useCompactRetry
+          ? WORKFLOW_COMPACT_RETRY_PROMPT
+          : nextPrompt;
+      const turnInjectedSeedDigest =
+        shouldInjectCheckpointSeed && activePendingSeed
+          ? activePendingSeed.checkpointDigest
+          : undefined;
 
       let activeTurnIndex: number;
       if (retried) {
@@ -1897,7 +2699,14 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
             }
             return;
           }
-          throw err;
+          const classified = classifyRuntimeError(err);
+          outcome = {
+            status: "failed",
+            text: "",
+            error: classified.message,
+            errorClass: classified.kind,
+            runtimeError: classified,
+          };
         }
         // If the adapter transparently rebuilt the underlying runtime process (e.g., cold-start
         // empty model table recovery), keep persisted nativeSessionId synchronized.
@@ -1944,27 +2753,9 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         return;
       }
 
-      // Some ACP/harness adapters emit plain-text provider error banners (e.g., Antigravity's
-      // "⚠ Individual quota reached..." or "⚠ failed to construct executor: ...") as a
-      // "completed" turn. Promote those into structured pausable provider failures so they never
-      // burn nudges or poison nodes as permanent ResultNotSubmitted failures.
-      if (
-        outcome.status === "completed" &&
-        (turnToolCalls === 0 || /^\s*(?:⚠|⚠️|❌|⛔|🚨)/.test(outcome.text)) &&
-        outcome.structuredResult === undefined &&
-        extractStructuredJson(outcome.text) === undefined
-      ) {
-        const bannerErr = detectProviderErrorBannerInText(outcome.text);
-        if (bannerErr) {
-          outcome = {
-            ...outcome,
-            status: "failed",
-            error: outcome.text.trim(),
-            errorClass: bannerErr.kind,
-            runtimeError: bannerErr,
-          };
-        }
-      }
+      // Turn-level / terminal-level invariant: normalize ALL outcomes unconditionally via
+      // `normalizeTurnOutcome()` regardless of tool-call count or structuredResult presence.
+      outcome = normalizeTurnOutcome(outcome);
 
       if (outcome.status === "failed") {
         this.opts.gateway?.recordHealthFailure(
@@ -1974,7 +2765,16 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           { harnessId: info.adapter.runtime.harnessId },
         );
         flushTurnOutcome(outcome, false);
-        this.setSessionStatus(state.session.id, "failed");
+        const errKind =
+          outcome.errorClass ??
+          outcome.runtimeError?.kind ??
+          classifyRuntimeError(outcome.error ?? "Adapter turn failed").kind;
+        // Pausable provider stops park the session in `"waiting"` (not terminally `"failed"`)
+        // so lossless resume preserves transient provider retries without triggering stale-failed resets.
+        this.setSessionStatus(
+          state.session.id,
+          isPausableProviderErrorKind(errKind) ? "waiting" : "failed",
+        );
         this.opts.transcripts?.append(
           {
             sessionId: state.session.id,
@@ -1987,15 +2787,168 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           },
           { scopeId: `run:${this.opts.runId}` },
         );
-        const errKind =
-          outcome.errorClass ??
-          outcome.runtimeError?.kind ??
-          classifyRuntimeError(outcome.error ?? "Adapter turn failed").kind;
+        const settledHistory = this.inspectActorSettledHistory(info.actor, info.seed);
+
+        if (errKind === "session_not_found") {
+          let finalStopErr: WorkflowError | undefined;
+          if (!state.retriedSessionNotFound) {
+            state.retriedSessionNotFound = true;
+            try {
+              await this.rebuildActorRuntimeSession(
+                state,
+                info,
+                activeTurnIndex,
+                "session_not_found",
+              );
+              if (!info.resumedNativeSession) {
+                // Fresh native runtime has no memory of in-process repair/nudge prompts;
+                // resend the full task prompt (with unconsumed checkpoint if present).
+                nextPrompt = baseTaskPrompt;
+              }
+              continue;
+            } catch (rebuildErr) {
+              if (rebuildErr instanceof WorkflowError && rebuildErr.code === "ProviderStop") {
+                finalStopErr = rebuildErr;
+              } else {
+                const classified = classifyRuntimeError(rebuildErr);
+                if (classified.kind === "cancelled") {
+                  if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+                    continue;
+                  }
+                  if (this.disposing || state.settled || state.abortController.signal.aborted) {
+                    this.setSessionStatus(state.session.id, "cancelled");
+                    return;
+                  }
+                  // Adapter self-aborted during rebuild while the workflow ask is still active:
+                  // never silently exit and strand the scheduler, and never issue a bogus
+                  // `session_not_found` stopToken (preserving any pendingCheckpointSeed) (G2-R3-02).
+                  this.setSessionStatus(state.session.id, "waiting");
+                  finalStopErr = new WorkflowError("ProviderStop", classified.message, {
+                    providerStop: {
+                      kind: "other",
+                      reason: "transient",
+                      providerId: info.canonicalModel,
+                      modelId: info.resolvedTarget.modelId,
+                      subagent: refToString(info.actor),
+                      ...(info.actorName ? { subagentName: info.actorName } : {}),
+                      sessionId: state.session.id,
+                      ...(this.opts.sessions.get(state.session.id)?.nativeSessionId
+                        ? { nativeSessionId: this.opts.sessions.get(state.session.id)?.nativeSessionId }
+                        : {}),
+                      rawMessage: classified.message.slice(0, 600),
+                    },
+                  });
+                } else if (classified.kind === "session_not_found") {
+                  finalStopErr = this.makeSessionNotFoundStop(
+                    info.actor,
+                    info.actorName,
+                    info.canonicalModel,
+                    info.resolvedTarget.modelId,
+                    classified.message,
+                    {
+                      sessionId: state.session.id,
+                      nativeSessionId: this.opts.sessions.get(state.session.id)?.nativeSessionId,
+                      rawMessage: classified.message,
+                    },
+                  );
+                } else {
+                  // Preserve true provider error kind (auth / usage_limit / transient / content_blocked /
+                  // unavailable) without issuing a bogus session_not_found stopToken (G2-R2-05).
+                  const normalizedKind: RuntimeErrorKind =
+                    classified.kind === "fatal" ? "unavailable" : classified.kind;
+                  this.setSessionStatus(
+                    state.session.id,
+                    isPausableProviderErrorKind(normalizedKind) ? "waiting" : "failed",
+                  );
+                  finalStopErr = new WorkflowError("ProviderStop", classified.message, {
+                    providerStop: {
+                      kind: toProviderStopReason(normalizedKind),
+                      reason: normalizedKind,
+                      providerId: info.canonicalModel,
+                      modelId: info.resolvedTarget.modelId,
+                      subagent: refToString(info.actor),
+                      ...(info.actorName ? { subagentName: info.actorName } : {}),
+                      sessionId: state.session.id,
+                      ...(this.opts.sessions.get(state.session.id)?.nativeSessionId
+                        ? { nativeSessionId: this.opts.sessions.get(state.session.id)?.nativeSessionId }
+                        : {}),
+                      rawMessage: classified.message.slice(0, 600),
+                    },
+                  });
+                }
+              }
+            }
+          }
+          const stopErr =
+            finalStopErr ??
+            this.makeSessionNotFoundStop(
+              info.actor,
+              info.actorName,
+              info.canonicalModel,
+              info.resolvedTarget.modelId,
+              outcome.error ??
+                `Native session for actor "${info.actorName ?? info.actor.siteId}" no longer exists. Reset actor session to rebuild from checkpoint.`,
+              {
+                sessionId: state.session.id,
+                nativeSessionId: this.opts.sessions.get(state.session.id)?.nativeSessionId,
+                rawMessage: outcome.error,
+              },
+            );
+          if (!this.hasOtherActiveWork(state)) {
+            this.drainAllPausedToStopRun(stopErr, state);
+            return;
+          }
+          const actorLabel = info.actorName || info.actor.siteId;
+          const parkedKind: RuntimeErrorKind =
+            stopErr.providerStop?.kind === "session_not_found"
+              ? "session_not_found"
+              : ((stopErr.providerStop?.reason as RuntimeErrorKind | undefined) ?? "unavailable");
+          const parkedMessage = stopErr.message || outcome.error || parkedKind;
+          state.pausedOnProvider = {
+            errKind: parkedKind,
+            error: parkedMessage,
+            stopErr,
+          };
+          this.opts.sink.askWaiting(state.instance, { cause: "backoff", reason: parkedKind });
+          this.opts.transcripts?.append(
+            {
+              sessionId: state.session.id,
+              turnIndex: activeTurnIndex,
+              timestamp: Date.now(),
+              kind: "system_notice",
+              code:
+                parkedKind === "session_not_found"
+                  ? "actor_paused_session_not_found"
+                  : "actor_paused_provider",
+              message:
+                parkedKind === "session_not_found"
+                  ? `子代理「${actorLabel}」底层原生会话已失效，已安全暂停以保护已结算历史，其余并行子代理不受影响；全部同级任务完成后可执行「重置原生会话并从检查点重建」。`
+                  : `子代理「${actorLabel}」重建运行时遭遇上游异常（${parkedKind}），已安全暂停，其余并行子代理不受影响。`,
+              metadata: {
+                errKind: parkedKind,
+                model: info.canonicalModel,
+                error: parkedMessage,
+              },
+            },
+            { scopeId: `run:${this.opts.runId}` },
+          );
+          this.scheduleProviderDrainCheck();
+          await waitForAbortSignal(state.abortController.signal);
+          state.pausedOnProvider = undefined;
+          if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+            continue;
+          }
+          return;
+        }
+
+        // Preserve original nativeSessionId when actor already has settled history;
+        // do not silently divert settled actors onto fallback models on provider errors.
         const canTryFallback =
-          errKind === "usage_limit" ||
-          errKind === "content_blocked" ||
-          errKind === "transient" ||
-          errKind === "unavailable";
+          !settledHistory.hasSettledHistory &&
+          (errKind === "usage_limit" ||
+            errKind === "content_blocked" ||
+            errKind === "transient" ||
+            errKind === "unavailable");
         const candidateFallback = canTryFallback
           ? this.opts.fallbackModels?.find((m) => !info.triedModels.has(m.trim()))
           : undefined;
@@ -2200,6 +3153,25 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
                 prevPaused.errKind,
               );
             } catch (rebuildErr) {
+              if (rebuildErr instanceof WorkflowError && rebuildErr.code === "ProviderStop") {
+                if (!this.hasOtherActiveWork(state)) {
+                  this.drainAllPausedToStopRun(rebuildErr, state);
+                  return;
+                }
+                const errReason = rebuildErr.providerStop?.kind ?? "other";
+                state.pausedOnProvider = {
+                  errKind: errReason === "session_not_found" ? "session_not_found" : "unavailable",
+                  error: rebuildErr.message,
+                  stopErr: rebuildErr,
+                };
+                this.scheduleProviderDrainCheck();
+                await waitForAbortSignal(state.abortController.signal);
+                state.pausedOnProvider = undefined;
+                if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+                  continue;
+                }
+                return;
+              }
               const classified = classifyRuntimeError(rebuildErr);
               pendingSwitchFailure = {
                 status: "failed",
@@ -2237,6 +3209,14 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
 
       turns += 1;
       info.completedTurns += 1;
+      // Record in-process checkpoint delivery to avoid duplicate prompt prepending on
+      // same-process schema-repair/nudge/escalation follow-ups, while keeping durable
+      // `pendingCheckpointSeed` & `session-reset-applied` strictly deferred until true
+      // ask settlement acceptance (G2-10).
+      if (turnInjectedSeedDigest) {
+        inProcessInjectedSeedDigest = turnInjectedSeedDigest;
+        inProcessInjectedRuntimeGen = info.runtimeGeneration;
+      }
       this.opts.gateway?.recordHealthSuccess(
         info.resolvedTarget.providerId || info.adapter.runtime.harnessId,
         info.resolvedTarget.modelId || "default",
@@ -2333,7 +3313,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       }
 
       if (state.message.typed) {
-        const verdictPromise = new Promise<SubmitVerdict>((resolve) => {
+        const verdictPromise = new Promise<SubmitVerdict | { kind: "cancelled" }>((resolve) => {
           state.verdictWaiter = resolve;
         });
         const payload = outcome.structuredResult ?? extractStructuredJson(outcome.text);
@@ -2343,7 +3323,21 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           this.opts.sink.askTurnEnded(state.instance, outcome.text);
         }
         const verdict = await verdictPromise;
+        if (verdict.kind === "cancelled") {
+          if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+            continue;
+          }
+          return;
+        }
         if (verdict.kind === "accept") {
+          const settledRec = this.opts.journal.getNode(
+            this.opts.runId,
+            state.instance.siteId,
+            state.instance.ordinal,
+          );
+          if (settledRec && settledRec.status === "completed") {
+            commitConsumedCheckpointSeed(inProcessInjectedSeedDigest);
+          }
           this.backfillMessageBoundary(state.instance, info.messageCount);
           return;
         }
@@ -2357,6 +3351,14 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
 
       // Untyped ask settles synchronously inside askTurnEnded.
       this.opts.sink.askTurnEnded(state.instance, outcome.text);
+      const settledRec = this.opts.journal.getNode(
+        this.opts.runId,
+        state.instance.siteId,
+        state.instance.ordinal,
+      );
+      if (settledRec && settledRec.status === "completed") {
+        commitConsumedCheckpointSeed(inProcessInjectedSeedDigest);
+      }
       this.backfillMessageBoundary(state.instance, info.messageCount);
       return;
     }

@@ -1198,6 +1198,14 @@ export class SqliteJournalStore implements JournalStorePort {
         runId,
         runScope,
       );
+      this.db.run(
+        `DELETE FROM plexus_session_transcript_meta
+         WHERE session_id IN (
+           SELECT session_id FROM plexus_sessions WHERE scope_id = ? OR scope_id = ?
+         )`,
+        runId,
+        runScope,
+      );
 
       const { changes } = this.db.run(`DELETE FROM dwf_run WHERE run_id = ?`, runId);
       if (Number(changes) === 0) return false;
@@ -1224,6 +1232,84 @@ export class SqliteJournalStore implements JournalStorePort {
       }
       return true;
     });
+  }
+
+  /**
+   * Returns the latest pending (not yet applied) `session-reset-authorized` journal event
+   * for `(runId, siteId, ordinal)`. Reduces `session-reset-authorized` and `session-reset-applied`
+   * strictly in ascending `sequence` order so a newer authorization supersedes an older one,
+   * and a matching `session-reset-applied` terminates the pending authorization permanently.
+   */
+  getPendingActorResetAuthorization(
+    runId: string,
+    siteId: string,
+    ordinal: number,
+  ):
+    | {
+        sequence: number;
+        sessionId: string;
+        stopToken: string;
+        checkpointDigest: string;
+        previousNativeSessionId?: string;
+        partialTranscript?: boolean;
+      }
+    | undefined {
+    const events = this.listEvents(runId, {
+      types: ["session-reset-authorized", "session-reset-applied"],
+      reportItems: "all",
+    });
+    let pending:
+      | {
+          sequence: number;
+          sessionId: string;
+          stopToken: string;
+          checkpointDigest: string;
+          previousNativeSessionId?: string;
+          partialTranscript?: boolean;
+        }
+      | undefined;
+
+    for (const stored of events) {
+      const ev = stored.event;
+      if (ev.type === "session-reset-authorized") {
+        if (ev.actor.siteId === siteId && ev.actor.ordinal === ordinal) {
+          pending = {
+            sequence: stored.sequence,
+            sessionId: ev.sessionId,
+            stopToken: ev.stopToken,
+            checkpointDigest: ev.checkpointDigest,
+            ...(ev.previousNativeSessionId
+              ? { previousNativeSessionId: ev.previousNativeSessionId }
+              : {}),
+            ...(ev.partialTranscript !== undefined
+              ? { partialTranscript: ev.partialTranscript }
+              : {}),
+          };
+        }
+      } else if (ev.type === "session-reset-applied") {
+        if (
+          pending &&
+          ev.actor.siteId === siteId &&
+          ev.actor.ordinal === ordinal &&
+          ev.sessionId === pending.sessionId &&
+          ev.stopToken === pending.stopToken &&
+          ev.checkpointDigest === pending.checkpointDigest
+        ) {
+          pending = undefined;
+        }
+      }
+    }
+    return pending;
+  }
+
+  /** Updates `dwf_run.failure_json` (e.g. marking `providerStop.consumedAt`) inside a transaction. */
+  updateRunFailure(runId: string, failure: WorkflowErrorJson | undefined, updatedAt = Date.now()): void {
+    this.db.run(
+      `UPDATE dwf_run SET failure_json = ?, updated_at = ? WHERE run_id = ?`,
+      serializeOptionalJson(failure),
+      updatedAt,
+      runId,
+    );
   }
 
   upsertDriverSession(row: DriverSessionRow): void {

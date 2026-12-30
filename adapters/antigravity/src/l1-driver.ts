@@ -9,24 +9,27 @@ import {
   parseCliTabModelsOutput,
   resolveAntigravityAgentApiExe,
   resolveExecutableCommand,
+  resolveHarnessSessionIsolation,
   type AcpDriverOptions,
   type AntigravityRuntimeContext,
 } from "@plexus/core";
-import type {
-  AdapterCapabilities,
-  ForkSessionInput,
-  HarnessAdapter,
-  HarnessProfile,
-  ModelTarget,
-  ResumeSessionInput,
-  RuntimeCatalogModel,
-  RuntimeDriver,
-  RuntimeEvent,
-  SendTurnInput,
-  SessionRecord,
-  SpawnSessionInput,
-  TurnOutcome,
-  UiSurfacePlugin,
+import {
+  classifyRuntimeError,
+  detectProviderErrorBannerInText,
+  type AdapterCapabilities,
+  type ForkSessionInput,
+  type HarnessAdapter,
+  type HarnessProfile,
+  type ModelTarget,
+  type ResumeSessionInput,
+  type RuntimeCatalogModel,
+  type RuntimeDriver,
+  type RuntimeEvent,
+  type SendTurnInput,
+  type SessionRecord,
+  type SpawnSessionInput,
+  type TurnOutcome,
+  type UiSurfacePlugin,
 } from "@plexus/protocol";
 import { runAntigravityAgentApi } from "./sidecar-bridge.js";
 
@@ -557,6 +560,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
   }
 
   private chooseAcpResumeTransport(input: ResumeSessionInput): "acp-isolated" | "acp-native" {
+    if (input.nativeIsolatedOnly) return "acp-isolated";
     if (input.nativeUnrestricted) return "acp-native";
     const nativeId = input.nativeSessionId?.trim();
     if (nativeId && !/[/\\]|\.\./.test(nativeId)) {
@@ -859,6 +863,11 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
   async resumeSession(input: ResumeSessionInput): Promise<SessionRecord> {
     const existing = this.sessions.get(input.sessionId);
     if (existing) {
+      if (input.nativeIsolatedOnly && existing.transport !== "acp-isolated") {
+        throw new Error(
+          `Antigravity session "${input.sessionId}" is bound to non-isolated transport "${existing.transport}"; refusing nativeIsolatedOnly resume`,
+        );
+      }
       const acpDelegate = this.getAcpDelegateForTransport(existing.transport);
       if (!acpDelegate) {
         return existing.record;
@@ -881,6 +890,29 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       );
     }
 
+    // Strict entry invariant: Plexus-owned workflow sessions (`nativeIsolatedOnly`) MUST use the
+    // isolated ACP overlay and MUST NEVER degrade to desktop Sidecar/Connect/CLI transports.
+    if (input.nativeIsolatedOnly) {
+      if (!this.shouldUseAcp()) {
+        throw new Error(
+          "Antigravity isolated ACP runtime is unavailable; refusing fallback to desktop Antigravity transport for Plexus-owned session",
+        );
+      }
+      if (!this.explicitIsolatedAcp) {
+        const isolation = resolveHarnessSessionIsolation({
+          profile: this.buildAcpProfile(["acp"]),
+          harnessStateDir: this.harnessStateDir,
+          permissionPolicy: input.permissionPolicy ?? "auto-edit",
+          baseEnv: this.env,
+        });
+        if (isolation.kind === "none") {
+          throw new Error(
+            "Antigravity isolated session overlay directory is unavailable; refusing fallback to desktop Antigravity storage",
+          );
+        }
+      }
+    }
+
     // Primary L1 path: Official `agy acp` in-place `session/resume` / `session/load`.
     if (this.shouldUseAcp()) {
       const transport = this.chooseAcpResumeTransport(input);
@@ -893,6 +925,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         ...input,
         modelTarget,
         ...(transport === "acp-native" ? { nativeUnrestricted: true } : {}),
+        ...(input.nativeIsolatedOnly ? { nativeIsolatedOnly: true } : {}),
       });
       const record = withAntigravityDeepLink(rawRecord);
       this.sessions.set(input.sessionId, { record, transport });
@@ -1236,6 +1269,25 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         });
       }
 
+      const bannerErr = detectProviderErrorBannerInText(text);
+      if (bannerErr) {
+        entry.record = { ...entry.record, status: "failed", updatedAt: Date.now() };
+        return {
+          status: "failed",
+          text: "",
+          error: bannerErr.message.slice(0, 4_096),
+          errorClass: bannerErr.kind,
+          runtimeError: bannerErr,
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+          ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+          ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+          ...(totalTokens !== undefined ? { totalTokens } : {}),
+          ...(totalTokens !== undefined ? { usageSource: "provider" as const } : {}),
+        };
+      }
+
       const structuredResult = input.outputSchema ? tryExtractJson(text) : undefined;
       entry.record = { ...entry.record, status: "completed", updatedAt: Date.now() };
       return {
@@ -1252,6 +1304,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       };
     } catch (err) {
       const cancelled = abortController.signal.aborted;
+      const classified = classifyRuntimeError(err, cancelled);
       entry.record = {
         ...entry.record,
         status: cancelled ? "cancelled" : "failed",
@@ -1260,7 +1313,9 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       return {
         status: cancelled ? "cancelled" : "failed",
         text: "",
-        error: err instanceof Error ? err.message : String(err),
+        error: classified.message.slice(0, 4_096),
+        errorClass: classified.kind,
+        runtimeError: classified,
       };
     } finally {
       entry.abortController = undefined;

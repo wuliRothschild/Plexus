@@ -11,14 +11,15 @@ export const WORKFLOW_TOOL_SCHEMA = {
       "amend",
       "fill_hole",
       "set_owner",
+      "reset_actor_session",
       "stop",
       "delete",
       "hub",
     ])
     .describe(
-      "Workflow lifecycle action: prepare -> confirm -> launch, or inspect/resume/amend/fill_hole/set_owner/stop/delete/hub.",
+      "Workflow lifecycle action: prepare -> confirm -> launch, or inspect/resume/amend/fill_hole/set_owner/reset_actor_session/stop/delete/hub.",
     ),
-  runId: z.string().optional().describe("Target workflow run ID (required for status/resume/amend/fill_hole/set_owner/stop/delete)."),
+  runId: z.string().optional().describe("Target workflow run ID (required for status/resume/amend/fill_hole/set_owner/reset_actor_session/stop/delete)."),
   approvalId: z.string().optional().describe("Pending approval ID (optional target for action=set_owner on unlaunched workflows)."),
   cwd: z.string().optional().describe("Workspace directory path where the workflow operates."),
   scriptText: z.string().optional().describe("TypeScript Dynamic Workflow (.dwf.ts) source text for prepare/launch/amend."),
@@ -37,6 +38,11 @@ export const WORKFLOW_TOOL_SCHEMA = {
   notifyNewOwner: z.boolean().optional().describe("On action=set_owner: send a structured <workflow-owner-handoff> summary to the new lead session."),
   replayPending: z.boolean().optional().describe("On action=set_owner: replay open holes, escalations, and decisions to the new lead session (default true)."),
   expectedOwnerVersion: z.number().int().nonnegative().optional().describe("Optional optimistic concurrency guard for action=set_owner."),
+  siteId: z.string().optional().describe("Actor site ID for action=reset_actor_session."),
+  ordinal: z.number().int().nonnegative().optional().describe("Actor ordinal (0-based integer) for action=reset_actor_session."),
+  expectedStopToken: z.string().optional().describe("Mandatory pause generation stopToken from providerStop for action=reset_actor_session."),
+  expectedNativeSessionId: z.string().optional().describe("Optional expected dead nativeSessionId CAS check for action=reset_actor_session."),
+  autoResume: z.boolean().optional().describe("On action=reset_actor_session: automatically resume the workflow after authorizing checkpoint rebuild (default true)."),
   fallbackModels: z.array(z.string()).optional().describe("Ordered fallback model refs if primary subagentModel fails."),
   permissionPolicy: z
     .enum(["ask", "auto-edit", "full-auto", "read-only"])

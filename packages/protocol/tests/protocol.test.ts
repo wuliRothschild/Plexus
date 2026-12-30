@@ -18,7 +18,9 @@ import {
   detectProviderErrorBannerInText,
   formatModelRef,
   isPausableProviderErrorKind,
+  isSessionNotFoundError,
   normalizeModelInputModalities,
+  normalizeTurnOutcome,
   parseModelRef,
   resolveProviderModelConfig,
   resolveReasoningRequestParams,
@@ -493,5 +495,52 @@ describe("@plexus/protocol contracts", () => {
       output_config: { format: "json", effort: "max" },
     });
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it("classifies session_not_found ahead of status/RPC codes without false positives and enforces turn-level tail error banner normalization", () => {
+    // 1. session_not_found precedence over embedded 429/503/-32000/-32602
+    expect(isSessionNotFoundError("Session not found: abc429de-1234")).toBe(true);
+    expect(classifyRuntimeError("Session not found: abc429de-1234").kind).toBe("session_not_found");
+    expect(classifyRuntimeError("RPC -32000: no such session c503abcd").kind).toBe("session_not_found");
+    expect(classifyRuntimeError("JSON-RPC -32602: unknown thread thr_401").kind).toBe("session_not_found");
+    expect(isPausableProviderErrorKind("session_not_found")).toBe(false);
+
+    // 2. Strictly excludes model/binary/file ENOENT errors
+    expect(isSessionNotFoundError("unknown model key MODEL_PLACEHOLDER_M535: model not found")).toBe(false);
+    expect(classifyRuntimeError("unknown model key MODEL_PLACEHOLDER_M535: model not found").kind).toBe(
+      "unavailable",
+    );
+    expect(isSessionNotFoundError("spawn codex ENOENT")).toBe(false);
+
+    // 3. Multi-turn arbitrary-length tail banner detection (repro: 40-turn / 87-tool-call output)
+    const longAnalysis = Array.from({ length: 60 }, (_, i) => `Step ${i + 1}: audited module_${i}.ts cleanly.`).join("\n");
+    const tailBannerText = `${longAnalysis}\n\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h41m26s.`;
+    const detectedTail = detectProviderErrorBannerInText(tailBannerText);
+    expect(detectedTail?.kind).toBe("usage_limit");
+
+    // 4. Fenced code block containing banner & ordinary prose must NOT false-positive
+    const fencedText = `${longAnalysis}\n\n\`\`\`text\n⚠ Individual quota reached. Please upgrade your subscription.\n\`\`\``;
+    expect(detectProviderErrorBannerInText(fencedText)).toBeUndefined();
+    expect(detectProviderErrorBannerInText("Error: disk capacity below 10%.")).toBeUndefined();
+
+    // 5. Bidirectional normalizeTurnOutcome clears structuredResult on completed tail banners
+    const normalizedCompleted = normalizeTurnOutcome({
+      status: "completed",
+      text: `{"summary":"partial"}\n\n⚠ Individual quota reached. Please upgrade your subscription.`,
+      structuredResult: { summary: "partial" },
+    });
+    expect(normalizedCompleted.status).toBe("failed");
+    expect(normalizedCompleted.errorClass).toBe("usage_limit");
+    expect(normalizedCompleted.runtimeError?.kind).toBe("usage_limit");
+    expect(normalizedCompleted.structuredResult).toBeUndefined();
+
+    // 6. Failed turn with empty `error` but quota banner in `text` (HostPull path)
+    const normalizedFailed = normalizeTurnOutcome({
+      status: "failed",
+      text: "⚠ Individual quota reached. Resets in 2h.",
+    });
+    expect(normalizedFailed.status).toBe("failed");
+    expect(normalizedFailed.errorClass).toBe("usage_limit");
+    expect(normalizedFailed.runtimeError?.kind).toBe("usage_limit");
   });
 });

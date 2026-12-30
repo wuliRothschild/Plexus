@@ -118,6 +118,33 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
           : undefined;
       const errMsg = typeof errObj?.message === "string" ? errObj.message : undefined;
       if (stopReason === "provider") {
+        const providerStop =
+          typeof errObj?.providerStop === "object" && errObj.providerStop !== null
+            ? (errObj.providerStop as Record<string, unknown>)
+            : undefined;
+        if (providerStop?.kind === "session_not_found") {
+          const subagent = typeof providerStop.subagent === "string" ? providerStop.subagent : "";
+          const subagentName =
+            typeof providerStop.subagentName === "string" ? providerStop.subagentName : subagent;
+          const stopToken = typeof providerStop.stopToken === "string" ? providerStop.stopToken : "";
+          const nativeId =
+            typeof providerStop.nativeSessionId === "string" ? providerStop.nativeSessionId : "";
+          const atIdx = subagent.lastIndexOf("@");
+          const siteId = atIdx > 0 ? subagent.slice(0, atIdx) : "";
+          const ordinal = atIdx > 0 ? Number(subagent.slice(atIdx + 1)) : NaN;
+          const mcpHint =
+            siteId && Number.isInteger(ordinal) && stopToken
+              ? `plexus_workflow(action: "reset_actor_session", runId: "${runId}", siteId: "${siteId}", ordinal: ${ordinal}, expectedStopToken: "${stopToken}"${nativeId ? `, expectedNativeSessionId: "${nativeId}"` : ""})`
+              : `在 Plexus 界面点击「重置原生会话并从检查点重建」`;
+          return [
+            `<workflow-stopped run_id="${escapeXmlAttr(runId)}" run_name="${escapeXmlAttr(runName)}" reason="provider" kind="session_not_found"${subagent ? ` subagent="${escapeXmlAttr(subagent)}"` : ""}${stopToken ? ` stop_token="${escapeXmlAttr(stopToken)}"` : ""}${sourceAttr}>`,
+            `工作流「${runName}」的子代理「${subagentName || "未知子代理"}」原生会话已永久缺失（已完成阶段结果已保留，非额度或网络问题）：`,
+            ...(sourceLine ? [sourceLine] : []),
+            `原因：${errMsg ?? "原生会话文件或线程已不存在，无法直接恢复"}`,
+            `请告知用户无需检查账户额度，可直接在 Plexus 工作流侧栏点击「重置原生会话并从检查点重建」，或由你经用户确认后调用 ${mcpHint} 从已结算检查点重建继续。`,
+            `</workflow-stopped>`,
+          ].join("\n");
+        }
         return [
           `<workflow-stopped run_id="${escapeXmlAttr(runId)}" run_name="${escapeXmlAttr(runName)}" reason="provider"${sourceAttr}>`,
           `工作流「${runName}」因外部提供方异常已安全自动暂停（已完成阶段结果已保留）：`,

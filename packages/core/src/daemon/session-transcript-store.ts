@@ -182,6 +182,25 @@ function capTranscriptBodyForStorage(
  * Pure SQLite store for ZCode-structured session transcripts (`plexus_session_events`),
  * with read-only fallback synthesis from legacy `plexus_bus_events` rows when needed.
  */
+export interface SessionTranscriptMeta {
+  sessionId: string;
+  firstTurnSeq?: number;
+  maxTurnIndex: number;
+  prunedAt?: number;
+  updatedAt: number;
+}
+
+export interface TranscriptPrefixIntegrityResult {
+  expectedTurns?: number;
+  meta?: SessionTranscriptMeta;
+  /** True iff unpruned original turn 0 anchor is intact and `0..expectedTurns-1` completed contiguously. */
+  prefixAnchorIntact: boolean;
+  /** True iff `prefixAnchorIntact` AND zero turns >= `expectedTurns` were ever allocated or observed. */
+  exactPrefixBoundaryMatches: boolean;
+  completedTurnIndices: ReadonlySet<number>;
+  maxActiveTurnIndex: number;
+}
+
 export class SessionTranscriptStore {
   constructor(
     private readonly db: PlexusDatabase,
@@ -257,7 +276,27 @@ export class SessionTranscriptStore {
         payloadJson,
         timestamp,
       );
-      return Number(res.lastInsertRowid);
+      const insertedSeq = Number(res.lastInsertRowid);
+      if (turnIndex !== null) {
+        this.db.run(
+          `INSERT INTO plexus_session_transcript_meta (
+            session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+          ) VALUES (?, ?, ?, NULL, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            first_turn_seq = CASE
+              WHEN plexus_session_transcript_meta.pruned_at IS NULL
+                THEN COALESCE(plexus_session_transcript_meta.first_turn_seq, excluded.first_turn_seq)
+              ELSE plexus_session_transcript_meta.first_turn_seq
+            END,
+            max_turn_index = MAX(plexus_session_transcript_meta.max_turn_index, excluded.max_turn_index),
+            updated_at = excluded.updated_at`,
+          input.sessionId,
+          insertedSeq,
+          turnIndex,
+          timestamp,
+        );
+      }
+      return insertedSeq;
     });
 
     const entry = SessionTranscriptEntrySchema.parse({
@@ -364,44 +403,242 @@ export class SessionTranscriptStore {
     return Number(row?.max_seq ?? 0);
   }
 
-  nextTurnIndex(sessionId: string): number {
+  getTranscriptMeta(sessionId: string): SessionTranscriptMeta | undefined {
     const row = this.db
       .prepare(
-        `SELECT COALESCE(MAX(turn_index), -1) + 1 AS next_turn
+        `SELECT session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+         FROM plexus_session_transcript_meta
+         WHERE session_id = ?`,
+      )
+      .get(sessionId) as
+      | {
+          session_id: string;
+          first_turn_seq: number | null;
+          max_turn_index: number;
+          pruned_at: number | null;
+          updated_at: number;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      sessionId: row.session_id,
+      ...(row.first_turn_seq !== null ? { firstTurnSeq: Number(row.first_turn_seq) } : {}),
+      maxTurnIndex: Number(row.max_turn_index),
+      ...(row.pruned_at !== null ? { prunedAt: Number(row.pruned_at) } : {}),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  /**
+   * Verifies zero-based transcript prefix integrity against a consumed `messageBoundary`
+   * (2 messages per completed model turn: turn indices `0..expectedTurns-1`).
+   * Requires persisted provenance metadata (`plexus_session_transcript_meta`) to positively prove
+   * that turn 0 was never pruned/re-numbered and that no suffix turns exist past `expectedTurns-1`.
+   */
+  verifyTranscriptPrefixIntegrity(
+    sessionId: string,
+    consumedBoundary: number | undefined,
+  ): TranscriptPrefixIntegrityResult {
+    const expectedTurns =
+      consumedBoundary !== undefined &&
+      Number.isSafeInteger(consumedBoundary) &&
+      consumedBoundary > 0 &&
+      consumedBoundary % 2 === 0
+        ? consumedBoundary / 2
+        : undefined;
+    const meta = this.getTranscriptMeta(sessionId);
+    const entries = this.list(sessionId);
+    const completedTurnIndices = new Set<number>();
+    let maxActiveTurnIndex = -1;
+    let earliestTurnSeq: number | undefined;
+
+    for (const entry of entries) {
+      if (typeof entry.turnIndex === "number" && Number.isSafeInteger(entry.turnIndex) && entry.turnIndex >= 0) {
+        if (earliestTurnSeq === undefined || entry.seq < earliestTurnSeq) {
+          earliestTurnSeq = entry.seq;
+        }
+        if (entry.kind === "turn_status" && entry.status === "completed") {
+          completedTurnIndices.add(entry.turnIndex);
+        }
+        if (entry.kind === "user_message" || entry.kind === "text" || entry.kind === "turn_status") {
+          if (entry.turnIndex > maxActiveTurnIndex) {
+            maxActiveTurnIndex = entry.turnIndex;
+          }
+        }
+      }
+    }
+
+    const contiguousZeroBasedPrefix =
+      expectedTurns !== undefined &&
+      Array.from({ length: expectedTurns }, (_, index) => index).every((index) =>
+        completedTurnIndices.has(index),
+      );
+    const prefixAnchorIntact =
+      expectedTurns !== undefined &&
+      meta !== undefined &&
+      meta.prunedAt === undefined &&
+      meta.firstTurnSeq !== undefined &&
+      earliestTurnSeq === meta.firstTurnSeq &&
+      contiguousZeroBasedPrefix;
+    const exactPrefixBoundaryMatches =
+      prefixAnchorIntact &&
+      expectedTurns !== undefined &&
+      meta !== undefined &&
+      meta.maxTurnIndex === expectedTurns - 1 &&
+      completedTurnIndices.size === expectedTurns &&
+      maxActiveTurnIndex === expectedTurns - 1;
+
+    return {
+      ...(expectedTurns !== undefined ? { expectedTurns } : {}),
+      ...(meta ? { meta } : {}),
+      prefixAnchorIntact,
+      exactPrefixBoundaryMatches,
+      completedTurnIndices,
+      maxActiveTurnIndex,
+    };
+  }
+
+  nextTurnIndex(sessionId: string): number {
+    const liveRow = this.db
+      .prepare(
+        `SELECT COALESCE(MAX(turn_index), -1) AS max_turn
          FROM plexus_session_events WHERE session_id = ?`,
       )
-      .get(sessionId) as { next_turn?: number } | undefined;
-    return Math.max(0, Number(row?.next_turn ?? 0));
+      .get(sessionId) as { max_turn?: number } | undefined;
+    const metaRow = this.db
+      .prepare(
+        `SELECT max_turn_index FROM plexus_session_transcript_meta WHERE session_id = ?`,
+      )
+      .get(sessionId) as { max_turn_index?: number } | undefined;
+    const liveMax = Number(liveRow?.max_turn ?? -1);
+    const metaMax = Number(metaRow?.max_turn_index ?? -1);
+    return Math.max(liveMax, metaMax, -1) + 1;
   }
 
   deleteAfterSeq(sessionId: string, seqInclusive: number): number {
-    const res = this.db.run(
-      `DELETE FROM plexus_session_events WHERE session_id = ? AND seq >= ?`,
-      sessionId,
-      seqInclusive,
-    );
-    return Number(res.changes ?? 0);
+    return this.db.transaction(() => {
+      const affected = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt, MAX(turn_index) AS max_turn
+           FROM plexus_session_events
+           WHERE session_id = ? AND seq >= ? AND turn_index IS NOT NULL`,
+        )
+        .get(sessionId, seqInclusive) as { cnt?: number; max_turn?: number | null } | undefined;
+      const res = this.db.run(
+        `DELETE FROM plexus_session_events WHERE session_id = ? AND seq >= ?`,
+        sessionId,
+        seqInclusive,
+      );
+      if (Number(affected?.cnt ?? 0) > 0) {
+        const now = Date.now();
+        const maxTurn = affected?.max_turn ?? -1;
+        this.db.run(
+          `INSERT INTO plexus_session_transcript_meta (
+            session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+          ) VALUES (?, NULL, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            max_turn_index = MAX(plexus_session_transcript_meta.max_turn_index, excluded.max_turn_index),
+            pruned_at = COALESCE(plexus_session_transcript_meta.pruned_at, excluded.pruned_at),
+            updated_at = excluded.updated_at`,
+          sessionId,
+          Number(maxTurn),
+          now,
+          now,
+        );
+      }
+      return Number(res.changes ?? 0);
+    });
   }
 
   deleteByTurn(sessionId: string, turnIndex: number): number {
-    const res = this.db.run(
-      `DELETE FROM plexus_session_events WHERE session_id = ? AND turn_index = ?`,
-      sessionId,
-      turnIndex,
-    );
-    return Number(res.changes ?? 0);
+    return this.db.transaction(() => {
+      const res = this.db.run(
+        `DELETE FROM plexus_session_events WHERE session_id = ? AND turn_index = ?`,
+        sessionId,
+        turnIndex,
+      );
+      const deleted = Number(res.changes ?? 0);
+      if (deleted > 0) {
+        const now = Date.now();
+        this.db.run(
+          `INSERT INTO plexus_session_transcript_meta (
+            session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+          ) VALUES (?, NULL, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            max_turn_index = MAX(plexus_session_transcript_meta.max_turn_index, excluded.max_turn_index),
+            pruned_at = COALESCE(plexus_session_transcript_meta.pruned_at, excluded.pruned_at),
+            updated_at = excluded.updated_at`,
+          sessionId,
+          turnIndex,
+          now,
+          now,
+        );
+      }
+      return deleted;
+    });
   }
 
   deleteBySession(sessionId: string): number {
-    const res = this.db.run(
-      `DELETE FROM plexus_session_events WHERE session_id = ?`,
-      sessionId,
-    );
-    return Number(res.changes ?? 0);
+    return this.db.transaction(() => {
+      const res = this.db.run(
+        `DELETE FROM plexus_session_events WHERE session_id = ?`,
+        sessionId,
+      );
+      this.db.run(
+        `DELETE FROM plexus_session_transcript_meta WHERE session_id = ?`,
+        sessionId,
+      );
+      return Number(res.changes ?? 0);
+    });
+  }
+
+  /**
+   * Atomically rekeys all transcript events and provenance metadata from `oldSessionId` to
+   * `newSessionId` (preserving exact `seq` ordering and `first_turn_seq` anchors).
+   */
+  rekeySession(oldSessionId: string, newSessionId: string): void {
+    if (!oldSessionId || !newSessionId || oldSessionId === newSessionId) return;
+    this.db.transaction(() => {
+      const oldMeta = this.getTranscriptMeta(oldSessionId);
+      this.db.run(
+        `UPDATE plexus_session_events SET session_id = ? WHERE session_id = ?`,
+        newSessionId,
+        oldSessionId,
+      );
+      this.db.run(
+        `DELETE FROM plexus_session_transcript_meta WHERE session_id = ?`,
+        oldSessionId,
+      );
+      if (oldMeta) {
+        const now = Date.now();
+        this.db.run(
+          `INSERT INTO plexus_session_transcript_meta (
+            session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            first_turn_seq = CASE
+              WHEN plexus_session_transcript_meta.pruned_at IS NULL AND excluded.pruned_at IS NULL
+                THEN COALESCE(plexus_session_transcript_meta.first_turn_seq, excluded.first_turn_seq)
+              ELSE NULL
+            END,
+            max_turn_index = MAX(plexus_session_transcript_meta.max_turn_index, excluded.max_turn_index),
+            pruned_at = COALESCE(plexus_session_transcript_meta.pruned_at, excluded.pruned_at),
+            updated_at = excluded.updated_at`,
+          newSessionId,
+          oldMeta.firstTurnSeq ?? null,
+          oldMeta.maxTurnIndex,
+          oldMeta.prunedAt ?? null,
+          now,
+        );
+      }
+    });
   }
 
   /**
    * Prunes expired or excess rows from `plexus_session_events` for non-running sessions.
+   * Atomically records `max_turn_index` and `pruned_at` in `plexus_session_transcript_meta`
+   * BEFORE deleting rows so turn indices never wrap back to 0 and pruned history is never
+   * mistaken for an intact prefix.
    */
   pruneExpired(opts?: { maxRows?: number; maxAgeDays?: number; now?: number }): number {
     const cfg = this.getRetention?.();
@@ -411,9 +648,38 @@ export class SessionTranscriptStore {
     const now = opts?.now ?? Date.now();
     let deleted = 0;
 
+    const markPrunedSessions = (rows: Array<{ session_id: string; max_turn: number | null }>) => {
+      const stmt = this.db.prepare(
+        `INSERT INTO plexus_session_transcript_meta (
+          session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+        ) VALUES (?, NULL, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          max_turn_index = MAX(plexus_session_transcript_meta.max_turn_index, excluded.max_turn_index),
+          pruned_at = COALESCE(plexus_session_transcript_meta.pruned_at, excluded.pruned_at),
+          updated_at = excluded.updated_at`,
+      );
+      for (const r of rows) {
+        stmt.run(r.session_id, Number(r.max_turn ?? -1), now, now);
+      }
+    };
+
     this.db.transaction(() => {
       if (maxAgeDays > 0) {
         const cutoff = now - maxAgeDays * 86_400_000;
+        const affectedAge = this.db
+          .prepare(
+            `SELECT session_id, MAX(turn_index) AS max_turn
+             FROM plexus_session_events
+             WHERE created_at < ?
+               AND session_id NOT IN (
+                 SELECT session_id FROM plexus_sessions WHERE status = 'running'
+               )
+             GROUP BY session_id`,
+          )
+          .all(cutoff) as Array<{ session_id: string; max_turn: number | null }>;
+        if (affectedAge.length > 0) {
+          markPrunedSessions(affectedAge);
+        }
         const res = this.db.run(
           `DELETE FROM plexus_session_events
            WHERE created_at < ?
@@ -431,6 +697,24 @@ export class SessionTranscriptStore {
         const total = Number(countRow?.cnt ?? 0);
         if (total > maxRows) {
           const excess = total - maxRows;
+          const affectedExcess = this.db
+            .prepare(
+              `SELECT session_id, MAX(turn_index) AS max_turn
+               FROM (
+                 SELECT session_id, turn_index
+                 FROM plexus_session_events
+                 WHERE session_id NOT IN (
+                   SELECT session_id FROM plexus_sessions WHERE status = 'running'
+                 )
+                 ORDER BY seq ASC
+                 LIMIT ?
+               )
+               GROUP BY session_id`,
+            )
+            .all(excess) as Array<{ session_id: string; max_turn: number | null }>;
+          if (affectedExcess.length > 0) {
+            markPrunedSessions(affectedExcess);
+          }
           const res = this.db.run(
             `DELETE FROM plexus_session_events
              WHERE seq IN (
@@ -454,7 +738,7 @@ export class SessionTranscriptStore {
   /**
    * Copies transcript rows from `sourceSessionId` into `targetSessionId`, optionally bounded
    * inclusively by `upToTurnIndex` or `upToSeq`, assigning fresh event IDs while preserving
-   * exact chronological ordering and turn indices.
+   * exact chronological ordering, turn indices, and honest provenance metadata.
    */
   copyTranscript(
     sourceSessionId: string,
@@ -471,17 +755,34 @@ export class SessionTranscriptStore {
       clauses.push("seq <= ?");
       params.push(opts.upToSeq);
     }
-    const rows = this.db
-      .prepare(
-        `SELECT seq, id, session_id, turn_index, kind, payload_json, created_at
-         FROM plexus_session_events
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY seq ASC`,
-      )
-      .all(...params) as unknown as RawTranscriptRow[];
 
     const copied: Array<{ entry: SessionTranscriptEntry; redacted: boolean }> = [];
     this.db.transaction(() => {
+      const sourceMeta = this.getTranscriptMeta(sourceSessionId);
+      let rows = this.db
+        .prepare(
+          `SELECT seq, id, session_id, turn_index, kind, payload_json, created_at
+           FROM plexus_session_events
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY seq ASC`,
+        )
+        .all(...params) as unknown as RawTranscriptRow[];
+
+      if (opts?.upToTurnIndex !== undefined) {
+        let maxTurnedSeq = -1;
+        for (const r of rows) {
+          if (r.turn_index !== null && Number(r.seq) > maxTurnedSeq) {
+            maxTurnedSeq = Number(r.seq);
+          }
+        }
+        // Exclude trailing unturned notices appended after the bounded prefix turns.
+        rows = rows.filter((r) => r.turn_index !== null || (maxTurnedSeq >= 0 && Number(r.seq) <= maxTurnedSeq));
+      }
+
+      let copiedFirstTurnSeq: number | undefined;
+      let copiedMaxTurn = -1;
+      let sourceAnchorCopied = false;
+
       for (const row of rows) {
         const freshId = `tx_${randomUUID().slice(0, 12)}`;
         const res = this.db.run(
@@ -495,6 +796,15 @@ export class SessionTranscriptStore {
           row.payload_json,
           row.created_at,
         );
+        const insertedSeq = Number(res.lastInsertRowid);
+        if (row.turn_index !== null) {
+          const ti = Number(row.turn_index);
+          if (copiedFirstTurnSeq === undefined) copiedFirstTurnSeq = insertedSeq;
+          if (ti > copiedMaxTurn) copiedMaxTurn = ti;
+          if (sourceMeta?.firstTurnSeq !== undefined && Number(row.seq) === sourceMeta.firstTurnSeq) {
+            sourceAnchorCopied = true;
+          }
+        }
         let isPrivateRedacted = false;
         try {
           const parsedRow = JSON.parse(row.payload_json) as { _privateBusRedacted?: unknown };
@@ -505,10 +815,38 @@ export class SessionTranscriptStore {
         const decoded = decodeTranscriptRow({
           ...row,
           id: freshId,
-          seq: Number(res.lastInsertRowid),
+          seq: insertedSeq,
           session_id: targetSessionId,
         });
         if (decoded) copied.push({ entry: decoded, redacted: isPrivateRedacted });
+      }
+
+      if (copiedMaxTurn >= 0 || sourceMeta) {
+        const now = Date.now();
+        const sourceTrusted =
+          sourceMeta !== undefined &&
+          sourceMeta.prunedAt === undefined &&
+          sourceMeta.firstTurnSeq !== undefined &&
+          sourceAnchorCopied;
+        this.db.run(
+          `INSERT INTO plexus_session_transcript_meta (
+            session_id, first_turn_seq, max_turn_index, pruned_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET
+            first_turn_seq = CASE
+              WHEN plexus_session_transcript_meta.pruned_at IS NULL AND excluded.pruned_at IS NULL
+                THEN COALESCE(plexus_session_transcript_meta.first_turn_seq, excluded.first_turn_seq)
+              ELSE NULL
+            END,
+            max_turn_index = MAX(plexus_session_transcript_meta.max_turn_index, excluded.max_turn_index),
+            pruned_at = COALESCE(plexus_session_transcript_meta.pruned_at, excluded.pruned_at),
+            updated_at = excluded.updated_at`,
+          targetSessionId,
+          sourceTrusted ? (copiedFirstTurnSeq ?? null) : null,
+          copiedMaxTurn,
+          sourceTrusted ? null : now,
+          now,
+        );
       }
     });
 

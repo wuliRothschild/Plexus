@@ -18,8 +18,7 @@ import {
   formatUserInputAnswersSummary,
   isInteractionActionableForHuman,
   isTerminalInteractionStatus,
-  type HostBridgeSummary,
-  type HostSessionDescriptor,
+  type HostSessionPreviewResponse,
   type InteractionDecision,
   type InteractionOption,
   type InteractionRequest,
@@ -34,6 +33,10 @@ import { WorkbenchViewHeader } from "../layout/WorkbenchViewHeader.js";
 import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
 import { MarkdownBlocks } from "../sessions/MarkdownBlocks.js";
 import { WorkflowApprovalCard } from "../workflow/WorkflowConfirmModal.js";
+import type {
+  HostSessionsQueryOptions,
+  HostSessionsResponse,
+} from "../workflow/WorkflowOwnerRebindModal.js";
 
 export interface NeedsYouViewProps {
   interactions: InteractionRequest[];
@@ -54,10 +57,12 @@ export interface NeedsYouViewProps {
     opts: { subagentModel?: string; maxConcurrency: number },
   ) => void;
   onRejectWorkflow?: (approval: PendingConfirmWorkflow, reason?: string) => void;
-  onLoadHostSessions?: (opts?: {
-    host?: string;
-    cwd?: string;
-  }) => Promise<{ sessions: HostSessionDescriptor[]; bridges: HostBridgeSummary[] }>;
+  registeredHarnesses?: readonly string[];
+  onLoadHostSessions?: (opts?: HostSessionsQueryOptions) => Promise<HostSessionsResponse>;
+  onLoadHostSessionPreview?: (
+    hostKind: string,
+    sessionId: string,
+  ) => Promise<HostSessionPreviewResponse>;
   onRebindApprovalOwner?: (
     approvalId: string,
     req: RebindWorkflowOwnerRequest,
@@ -253,7 +258,9 @@ export function NeedsYouView({
   onOpenSession,
   onApproveWorkflow,
   onRejectWorkflow,
+  registeredHarnesses,
   onLoadHostSessions,
+  onLoadHostSessionPreview,
   onRebindApprovalOwner,
 }: NeedsYouViewProps) {
   const allMsg = getMessages(locale);
@@ -668,7 +675,9 @@ export function NeedsYouView({
                 availableModels={availableModels}
                 catalogLoading={catalogLoading}
                 onRefreshCatalog={onRefreshCatalog}
+                registeredHarnesses={registeredHarnesses}
                 onLoadHostSessions={onLoadHostSessions}
+                onLoadHostSessionPreview={onLoadHostSessionPreview}
                 onRebindOwner={
                   activeEntry.approval.approvalId && onRebindApprovalOwner
                     ? (req) => onRebindApprovalOwner(activeEntry.approval.approvalId!, req)

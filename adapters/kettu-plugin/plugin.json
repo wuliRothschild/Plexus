@@ -22,6 +22,7 @@
       "permissions": [
         "sessions.summary",
         "sessions.control",
+        "workspace.read",
         "projects.paths",
         "network.listen",
         "network.custom",

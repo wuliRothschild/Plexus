@@ -140,6 +140,7 @@ export {
   WORKFLOW_RUNS_LIMITS,
   canonicalWorkflowRun,
   clampWorkflowRunsForLegacy,
+  readProviderStopDetails,
   reduceWorkflowRunsState,
   workflowRunStepCounts,
   type WorkflowRunActor,

@@ -1,3 +1,5 @@
+import type { ProviderStopDetails } from "../../engine/run-terminal.js";
+
 export const WORKFLOW_RUNS_LIMITS = {
   maxRuns: 50,
   maxActors: 1_024,
@@ -135,6 +137,7 @@ export interface WorkflowRunState {
   status: "pending" | "running" | "completed" | "errored" | "stopped";
   stopReason?: "user" | "model" | "provider" | "interrupted" | "superseded";
   stopSource?: string;
+  providerStop?: ProviderStopDetails;
   resumedFrom?: string;
   supersededBy?: string;
   usage: WorkflowRunUsage;
@@ -171,6 +174,7 @@ export const WORKFLOW_RUN_FIELD_ORDER: readonly (keyof WorkflowRunState)[] = [
   "status",
   "stopReason",
   "stopSource",
+  "providerStop",
   "resumedFrom",
   "supersededBy",
   "usage",

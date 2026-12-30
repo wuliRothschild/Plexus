@@ -13,6 +13,7 @@ import {
   type PermissionPolicy,
   type RebindWorkflowOwnerRequest,
   type ResumeRejectedCode,
+  type SessionRecord,
   type WakeupStatusSummary,
   type WorkflowOwnerView,
 } from "@plexus/protocol";
@@ -48,6 +49,10 @@ import { resolveEffectiveOwnerHost } from "../../daemon/owner-target.js";
 import { holeInteractionId } from "../../bus/interactions.js";
 import { cleanupPlexusOwnedNativeSessionArtifacts } from "../../runtime/model-switch-service.js";
 import type { SqliteJournalStore } from "../../storage/sqlite-journal-store.js";
+import {
+  buildActorCheckpointSeed,
+  mergePreservedLogicalSessionMetadata,
+} from "./checkpoint-seed.js";
 import { compileHolePatch, compileWorkflowOnce, sha256Hex, type CompiledWorkflowArtifact } from "./compile.js";
 import {
   PlexusWorkflowDriver,
@@ -107,6 +112,30 @@ export type UpdateWorkflowSettingsResult =
       projection?: WorkflowRunState;
     }
   | { ok: false; status: 400 | 404 | 409; error: string };
+
+export type ResetActorNativeSessionOutcome =
+  | {
+      ok: true;
+      runId: string;
+      siteId: string;
+      ordinal: number;
+      sessionId: string;
+      previousNativeSessionId?: string;
+      checkpointDigest: string;
+      totalSettledAsks: number;
+      verbatimPromptCount: number;
+      resultDigestCount: number;
+      partialTranscript: boolean;
+      resumed: boolean;
+      resumeError?: string;
+      projection?: WorkflowRunState;
+    }
+  | {
+      ok: false;
+      status: 400 | 404 | 409;
+      code: string;
+      error: string;
+    };
 
 function isRecoverableWorkflowFailureCode(code?: string): boolean {
   return code === "DriverError" || code === "Interrupted" || code === "ProviderStop";
@@ -168,8 +197,11 @@ function isPoisonedStoppedNodeFailure(
     return true;
   }
   const nodeMessage = node.error?.message?.trim() ?? "";
-  if (nodeMessage && isPausableProviderErrorKind(classifyRuntimeError(nodeMessage).kind)) {
-    return true;
+  if (nodeMessage) {
+    const classifiedKind = classifyRuntimeError(nodeMessage).kind;
+    if (isPausableProviderErrorKind(classifiedKind) || classifiedKind === "session_not_found") {
+      return true;
+    }
   }
   const runFailureMessage = run.failure?.message;
   if (
@@ -1970,8 +2002,16 @@ export class WorkflowRunService {
     const live = this.liveProjectionState.runs.find((r) => r.runId === runId);
     if (!live) return undefined;
     if (!this.daemon.db.isOpen) return live;
+    const run = this.daemon.journal.getRun(runId);
+    const authoritativeProviderStop =
+      live.status === "stopped" && live.stopReason === "provider" && run?.failure?.providerStop
+        ? run.failure.providerStop
+        : undefined;
+    const hydrated = authoritativeProviderStop
+      ? { ...live, providerStop: authoritativeProviderStop }
+      : live;
     return overlayActorResolvedModels(
-      live,
+      hydrated,
       this.daemon.journal.listActors(runId, { withPersona: false }),
       this.daemon.journal.listNodes(runId, { kinds: ["ask"], withResult: false }),
       { hasSession: (sid) => Boolean(this.daemon.sessions.get(sid)) },
@@ -2099,6 +2139,465 @@ export class WorkflowRunService {
       },
     });
     return { ...res, ...(projection ? { projection } : {}) };
+  }
+
+  /**
+   * Explicitly authorizes resetting a workflow actor's permanently missing native session
+   * and rebuilding a fresh native session from its settled checkpoint.
+   * Guarded by mandatory `expectedStopToken`, run-side `providerStop.consumedAt` replay protection,
+   * strict ownership & nativeSessionId CAS, and durable `session-reset-authorized` event logging.
+   */
+  async resetActorNativeSession(
+    runId: string,
+    siteId: string,
+    ordinal: number,
+    opts: {
+      expectedStopToken: string;
+      expectedNativeSessionId?: string;
+      autoResume?: boolean;
+    },
+  ): Promise<ResetActorNativeSessionOutcome> {
+    const expectedStopToken = opts.expectedStopToken?.trim() ?? "";
+    if (!expectedStopToken) {
+      return {
+        ok: false,
+        status: 400,
+        code: "stop_token_required",
+        error: "expectedStopToken is required to authorize actor native session reset",
+      };
+    }
+    const expectedNative = opts.expectedNativeSessionId?.trim() || undefined;
+
+    const releasePendingWork = this.beginPendingWork();
+    try {
+      if (this.activeRuns.has(runId) || this.startingRunIds.has(runId)) {
+        return {
+          ok: false,
+          status: 409,
+          code: "run_still_running",
+          error: `Workflow run "${runId}" is still active; stop it before resetting an actor session`,
+        };
+      }
+
+      const txResult = this.daemon.db.transaction<
+        | {
+            ok: true;
+            sessionId: string;
+            previousNativeSessionId?: string;
+            checkpointDigest: string;
+            totalSettledAsks: number;
+            verbatimPromptCount: number;
+            resultDigestCount: number;
+            partialTranscript: boolean;
+            updatedProviderStop: NonNullable<NonNullable<RunRecord["failure"]>["providerStop"]>;
+          }
+        | { ok: false; status: 400 | 404 | 409; code: string; error: string }
+      >(() => {
+        const run = this.daemon.journal.getRun(runId);
+        if (!run) {
+          return { ok: false, status: 404, code: "not_found", error: `Workflow run "${runId}" not found` };
+        }
+        if (run.status === "pending" || run.status === "running") {
+          return {
+            ok: false,
+            status: 409,
+            code: "run_still_running",
+            error: `Workflow run "${runId}" is currently ${run.status}`,
+          };
+        }
+        const stop = run.failure?.providerStop;
+        if (run.status !== "stopped" || run.stopReason !== "provider" || stop?.kind !== "session_not_found") {
+          return {
+            ok: false,
+            status: 409,
+            code: "not_session_not_found_stop",
+            error: `Workflow run "${runId}" is not paused on a session_not_found error`,
+          };
+        }
+        const expectedActorRef = refToString({ siteId, ordinal });
+        if (stop.subagent && stop.subagent !== expectedActorRef) {
+          return {
+            ok: false,
+            status: 409,
+            code: "actor_mismatch",
+            error: `Paused stop belongs to actor "${stop.subagent}", not "${expectedActorRef}"`,
+          };
+        }
+        if (!stop.stopToken || stop.stopToken !== expectedStopToken) {
+          return {
+            ok: false,
+            status: 409,
+            code: "stop_token_mismatch",
+            error: `expectedStopToken does not match the active pause generation for "${runId}"`,
+          };
+        }
+        if (stop.consumedAt !== undefined) {
+          return {
+            ok: false,
+            status: 409,
+            code: "stop_token_already_consumed",
+            error: `Checkpoint reset for stopToken "${expectedStopToken}" was already authorized at ${stop.consumedAt}`,
+          };
+        }
+
+        const actorRecord = this.daemon.journal.getActor(runId, siteId, ordinal);
+        if (!actorRecord) {
+          return {
+            ok: false,
+            status: 404,
+            code: "actor_not_found",
+            error: `Actor "${expectedActorRef}" not found on workflow run "${runId}"`,
+          };
+        }
+
+        const existingDriverSession = this.daemon.journal.getDriverSession(runId, siteId, ordinal);
+        const pendingAuth = this.daemon.journal.getPendingActorResetAuthorization(runId, siteId, ordinal);
+        const fallbackSessionId = `wf_${runId}_${siteId.replace(/[^a-zA-Z0-9_-]/g, "_")}_${ordinal}`;
+        const targetSessionId =
+          stop.sessionId?.trim() ||
+          existingDriverSession?.sessionId ||
+          actorRecord.sessionId ||
+          pendingAuth?.sessionId ||
+          fallbackSessionId;
+        const recordedDeadId = stop.nativeSessionId?.trim() || undefined;
+        const persistedWithMeta = this.daemon.sessions.getWithMetadata(targetSessionId);
+
+        if (persistedWithMeta) {
+          if (persistedWithMeta.scopeId !== `run:${runId}`) {
+            return {
+              ok: false,
+              status: 409,
+              code: "session_scope_mismatch",
+              error: `Session "${targetSessionId}" belongs to scope "${persistedWithMeta.scopeId}", not "run:${runId}"`,
+            };
+          }
+          const meta = persistedWithMeta.metadata;
+          const ownsDirectly = meta.actorSiteId === siteId && meta.actorOrdinal === ordinal;
+          const ownsViaInheritance =
+            actorRecord.sessionId === targetSessionId ||
+            existingDriverSession?.sessionId === targetSessionId ||
+            pendingAuth?.sessionId === targetSessionId;
+          if (!ownsDirectly && !ownsViaInheritance) {
+            return {
+              ok: false,
+              status: 409,
+              code: "session_actor_mismatch",
+              error: `Session "${targetSessionId}" is not owned by actor "${expectedActorRef}"`,
+            };
+          }
+          if (meta.lastConsumedStopToken === expectedStopToken) {
+            return {
+              ok: false,
+              status: 409,
+              code: "stop_token_already_consumed",
+              error: `Stop token "${expectedStopToken}" was already consumed on session "${targetSessionId}"`,
+            };
+          }
+          const currentNative = persistedWithMeta.session.nativeSessionId?.trim() || undefined;
+          if (recordedDeadId) {
+            if (
+              (expectedNative && expectedNative !== recordedDeadId) ||
+              currentNative !== recordedDeadId
+            ) {
+              return {
+                ok: false,
+                status: 409,
+                code: "native_session_mismatch",
+                error: `Native session CAS mismatch for "${targetSessionId}"`,
+              };
+            }
+          } else if (expectedNative || currentNative) {
+            return {
+              ok: false,
+              status: 409,
+              code: "native_session_mismatch",
+              error: `Unexpected nativeSessionId for "${targetSessionId}" where none was recorded on pause`,
+            };
+          }
+        } else {
+          if (recordedDeadId || expectedNative) {
+            return {
+              ok: false,
+              status: 409,
+              code: "native_session_mismatch",
+              error: `Logical session "${targetSessionId}" is missing, cannot match expected nativeSessionId`,
+            };
+          }
+          const matchesRecordedTarget =
+            (stop.sessionId !== undefined &&
+              (existingDriverSession?.sessionId === stop.sessionId ||
+                actorRecord.sessionId === stop.sessionId ||
+                pendingAuth?.sessionId === stop.sessionId)) ||
+            (stop.sessionId === undefined &&
+              (existingDriverSession?.sessionId === targetSessionId ||
+                actorRecord.sessionId === targetSessionId ||
+                pendingAuth?.sessionId === targetSessionId));
+          if (!matchesRecordedTarget) {
+            return {
+              ok: false,
+              status: 409,
+              code: "session_actor_mismatch",
+              error: `Missing session "${targetSessionId}" is not verified for actor "${expectedActorRef}"`,
+            };
+          }
+        }
+
+        // Compute consumed boundary from settled asks for zero-based prefix verification.
+        const settledAsks = this.daemon.journal
+          .listNodes(runId, { kinds: ["ask"], withResult: false })
+          .filter(
+            (n) =>
+              n.actorSiteId === siteId && n.actorOrdinal === ordinal && n.status === "completed",
+          );
+        let consumedBoundary: number | undefined;
+        for (const node of settledAsks) {
+          if (
+            typeof node.messageBoundary === "number" &&
+            Number.isSafeInteger(node.messageBoundary) &&
+            node.messageBoundary > 0
+          ) {
+            consumedBoundary =
+              consumedBoundary === undefined
+                ? node.messageBoundary
+                : Math.max(consumedBoundary, node.messageBoundary);
+          }
+        }
+
+        const integrity = persistedWithMeta
+          ? this.daemon.transcripts.verifyTranscriptPrefixIntegrity(
+              targetSessionId,
+              consumedBoundary,
+            )
+          : undefined;
+        const built = buildActorCheckpointSeed({
+          journal: this.daemon.journal,
+          ...(persistedWithMeta ? { transcripts: this.daemon.transcripts } : {}),
+          runId,
+          actor: { siteId, ordinal },
+          actorName: actorRecord.name,
+          ...(persistedWithMeta ? { sourceSessionId: targetSessionId } : {}),
+          allowTranscriptSlice: Boolean(integrity?.prefixAnchorIntact),
+          maxTurnIndexExclusive: integrity?.expectedTurns,
+          stopToken: expectedStopToken,
+        });
+        if (!built.ok) {
+          return {
+            ok: false,
+            status: 409,
+            code: "empty_checkpoint_evidence",
+            error: `Actor "${actorRecord.name ?? expectedActorRef}" has ${built.totalSettledAsks} settled ask(s), but zero result digests and zero verified transcript turns are available to rebuild a checkpoint.`,
+          };
+        }
+
+        const now = Date.now();
+        if (persistedWithMeta) {
+          const prevMeta = persistedWithMeta.metadata;
+          const prevSite = typeof prevMeta.actorSiteId === "string" ? prevMeta.actorSiteId : undefined;
+          const prevOrd = typeof prevMeta.actorOrdinal === "number" ? prevMeta.actorOrdinal : undefined;
+          const inheritedFromActorSiteId =
+            typeof prevMeta.inheritedFromActorSiteId === "string"
+              ? prevMeta.inheritedFromActorSiteId
+              : prevSite && prevSite !== siteId
+                ? prevSite
+                : undefined;
+          const inheritedFromActorOrdinal =
+            typeof prevMeta.inheritedFromActorOrdinal === "number"
+              ? prevMeta.inheritedFromActorOrdinal
+              : prevOrd !== undefined && prevOrd !== ordinal
+                ? prevOrd
+                : undefined;
+
+          const updatedSession: SessionRecord = {
+            ...persistedWithMeta.session,
+            nativeSessionId: undefined,
+            status: "idle",
+            updatedAt: now,
+          };
+          // Explicitly clear `native_session_id` to SQL NULL before upsert because
+          // `SessionRegistryStore.upsert` uses `COALESCE(excluded.native_session_id, existing)`.
+          this.daemon.sessions.clearNativeSession(targetSessionId);
+          this.daemon.sessions.upsert(updatedSession, {
+            mode: "workflow",
+            scopeId: `run:${runId}`,
+            metadata: mergePreservedLogicalSessionMetadata(prevMeta, {
+              actorSiteId: siteId,
+              actorOrdinal: ordinal,
+              plexusOwnedNativeSession: true,
+              pendingCheckpointSeed: built.seed,
+              lastConsumedStopToken: expectedStopToken,
+              ...(inheritedFromActorSiteId ? { inheritedFromActorSiteId } : {}),
+              ...(inheritedFromActorOrdinal !== undefined ? { inheritedFromActorOrdinal } : {}),
+            }),
+          });
+        } else {
+          // Atomically recreate missing logical session row with cleared nativeSessionId.
+          let harnessId = existingDriverSession?.harnessId ?? "antigravity";
+          let modelTarget = {
+            harnessId,
+            providerId: harnessId,
+            modelId: stop.modelId ?? "default",
+          };
+          const candidateModel =
+            actorRecord.resolvedModel ?? existingDriverSession?.resolvedModel ?? stop.providerId;
+          if (candidateModel) {
+            try {
+              const resolved = resolveOwningAdapterStatic({
+                candidateModel,
+                adapters: this.listRegisteredAdapters(),
+                providers: this.daemon.providers,
+              });
+              harnessId = resolved.adapter.runtime.harnessId;
+              modelTarget = resolved.target;
+            } catch {
+              // Keep safe fallback target derived from persisted metadata.
+            }
+          }
+          const recreated: SessionRecord = {
+            sessionId: targetSessionId,
+            harnessId,
+            runtimeTier: "L1",
+            modelTarget,
+            cwd: run.cwd ?? process.cwd(),
+            workspaceMode: "inherit",
+            status: "idle",
+            parentSessionId: runId,
+            ...(actorRecord.name ? { role: actorRecord.name } : {}),
+            createdAt: now,
+            updatedAt: now,
+          };
+          this.daemon.sessions.upsert(recreated, {
+            mode: "workflow",
+            scopeId: `run:${runId}`,
+            metadata: {
+              actorSiteId: siteId,
+              actorOrdinal: ordinal,
+              plexusOwnedNativeSession: true,
+              pendingCheckpointSeed: built.seed,
+              lastConsumedStopToken: expectedStopToken,
+            },
+          });
+        }
+
+        if (actorRecord.sessionId !== targetSessionId) {
+          this.daemon.journal.putActor({
+            ...actorRecord,
+            sessionId: targetSessionId,
+          });
+        }
+
+        this.daemon.journal.appendEvent(runId, {
+          type: "session-reset-authorized",
+          actor: { siteId, ordinal },
+          sessionId: targetSessionId,
+          stopToken: expectedStopToken,
+          checkpointDigest: built.seed.checkpointDigest,
+          ...(recordedDeadId ? { previousNativeSessionId: recordedDeadId } : {}),
+          partialTranscript: built.seed.partialTranscript,
+        });
+
+        const updatedProviderStop = {
+          ...stop,
+          consumedAt: now,
+        };
+        this.daemon.journal.updateRunFailure(
+          runId,
+          {
+            ...run.failure!,
+            providerStop: updatedProviderStop,
+          },
+          now,
+        );
+
+        return {
+          ok: true,
+          sessionId: targetSessionId,
+          ...(recordedDeadId ? { previousNativeSessionId: recordedDeadId } : {}),
+          checkpointDigest: built.seed.checkpointDigest,
+          totalSettledAsks: built.seed.totalSettledAsks,
+          verbatimPromptCount: built.seed.verbatimPromptCount,
+          resultDigestCount: built.seed.resultDigestCount,
+          partialTranscript: built.seed.partialTranscript,
+          updatedProviderStop,
+        };
+      });
+
+      if (!txResult.ok) {
+        return txResult;
+      }
+
+      // Sync live projection symmetrically with updated `providerStop.consumedAt` before optional resume.
+      if (this.liveProjectionState.runs.some((r) => r.runId === runId)) {
+        this.liveProjectionState = {
+          ...this.liveProjectionState,
+          revision: this.liveProjectionState.revision + 1,
+          runs: this.liveProjectionState.runs.map((r) =>
+            r.runId === runId
+              ? { ...r, providerStop: txResult.updatedProviderStop }
+              : r,
+          ),
+        };
+      }
+
+      if (this.daemon.db.isOpen) {
+        const updatedSession = this.daemon.sessions.get(txResult.sessionId);
+        if (updatedSession) {
+          this.daemon.bus.publish({
+            scope: `run:${runId}`,
+            type: "session.updated",
+            senderId: txResult.sessionId,
+            payload: { session: updatedSession },
+          });
+        }
+        this.daemon.bus.publish({
+          scope: `run:${runId}`,
+          type: "workflow.actor_session_reset",
+          payload: {
+            runId,
+            siteId,
+            ordinal,
+            sessionId: txResult.sessionId,
+            ...(txResult.previousNativeSessionId
+              ? { previousNativeSessionId: txResult.previousNativeSessionId }
+              : {}),
+            checkpointDigest: txResult.checkpointDigest,
+            partialTranscript: txResult.partialTranscript,
+            providerStop: txResult.updatedProviderStop,
+          },
+        });
+      }
+
+      let resumed = false;
+      let resumeError: string | undefined;
+      if (opts.autoResume !== false) {
+        const resumeRes = await this.resume(runId);
+        resumed = resumeRes.ok;
+        if (!resumeRes.ok) {
+          resumeError = resumeRes.message;
+        }
+      }
+
+      const projection = this.getLiveRunState(runId) ?? this.projectColdRunState(runId);
+      return {
+        ok: true,
+        runId,
+        siteId,
+        ordinal,
+        sessionId: txResult.sessionId,
+        ...(txResult.previousNativeSessionId
+          ? { previousNativeSessionId: txResult.previousNativeSessionId }
+          : {}),
+        checkpointDigest: txResult.checkpointDigest,
+        totalSettledAsks: txResult.totalSettledAsks,
+        verbatimPromptCount: txResult.verbatimPromptCount,
+        resultDigestCount: txResult.resultDigestCount,
+        partialTranscript: txResult.partialTranscript,
+        resumed,
+        ...(resumeError ? { resumeError } : {}),
+        ...(projection ? { projection } : {}),
+      };
+    } finally {
+      releasePendingWork();
+    }
   }
 
   private resolveProjectionEscalation(qid: string, answer: string, scope?: string): void {
@@ -2636,6 +3135,8 @@ export class WorkflowRunService {
           enableCheckpoints: params.enableCheckpoints,
           permissionPolicy: params.permissionPolicy,
           getHandoffPolicy: () => this.daemon.settings.get().handoff,
+          harnessStateDir: this.daemon.paths.harnessStateDir,
+          runInTransaction: (fn) => this.daemon.db.transaction(fn),
           onEmitEvent: (event) => {
             const captured = lookupStored(event);
             const emitLive = () => {
