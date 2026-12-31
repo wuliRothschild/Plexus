@@ -107,11 +107,6 @@ export interface GroupViewProps {
 
 type GroupDockTab = "kanban" | "members" | "guard";
 
-function mirrorSessionIdForMember(groupId: string, alias: string): string {
-  const safeAlias = alias.replace(/[^a-zA-Z0-9._-]+/g, "_");
-  return `grp_${groupId}_${safeAlias}`;
-}
-
 function formatTime(ts: number): string {
   try {
     return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -238,8 +233,8 @@ export function GroupView({
   liveStreams = {},
   skills = [],
   board,
-  boardCards,
-  kanbanLeases,
+  boardCards = [],
+  kanbanLeases = {},
   onCreateGroupClick,
   onAddMembersClick,
   onRenameMember,
@@ -327,22 +322,35 @@ export function GroupView({
     [messages, activeChannel],
   );
 
+  const activeMembers = useMemo(
+    () => (group ? group.members.filter((m) => m.state !== "removed") : []),
+    [group],
+  );
+
   const activeStreams = useMemo(
     () =>
-      Object.values(liveStreams).filter(
-        (s) => s.channel === activeChannel && (s.text.length > 0 || s.reasoning.length > 0 || s.tools.length > 0),
-      ),
-    [liveStreams, activeChannel],
+      Object.values(liveStreams).filter((s) => {
+        if (s.channel !== activeChannel) return false;
+        if (s.text.length === 0 && s.reasoning.length === 0 && s.tools.length === 0) return false;
+        if (group) {
+          const member = activeMembers.find((m) => m.alias === s.alias);
+          if (!member) return false;
+          if (
+            s.memberInstanceId &&
+            member.memberInstanceId &&
+            s.memberInstanceId !== member.memberInstanceId
+          ) {
+            return false;
+          }
+        }
+        return true;
+      }),
+    [liveStreams, activeChannel, group, activeMembers],
   );
 
   useEffect(() => {
     timelineEndRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
   }, [channelMessages.length, activeStreams.length]);
-
-  const activeMembers = useMemo(
-    () => (group ? group.members.filter((m) => m.state !== "removed") : []),
-    [group],
-  );
 
   const mentionOptions = useMemo<ComposerMentionOption[]>(() => {
     if (!group) return [];
@@ -526,7 +534,7 @@ export function GroupView({
           badge={`${activeMembers.length} ${msg.membersUnit}`}
           actions={
             <div className="plexus-row-gap" style={{ gap: 6, flexWrap: "wrap" }}>
-              <span className="plexus-badge plexus-group-native-pill" title={msg.nativeOnlyBanner}>
+              <span className="plexus-badge" data-variant="native" title={msg.nativeOnlyBanner}>
                 <Shield size={11} />
                 {msg.unrestrictedBadge}
               </span>
@@ -677,7 +685,10 @@ export function GroupView({
                     type="button"
                     className="plexus-group-member-inspect"
                     title={msg.openSessionBtn}
-                    onClick={() => onOpenSession(mirrorSessionIdForMember(group.id, member.alias))}
+                    disabled={!member.mirrorSessionId}
+                    onClick={() => {
+                      if (member.mirrorSessionId) onOpenSession(member.mirrorSessionId);
+                    }}
                   >
                     <ExternalLink size={10} />
                   </button>
@@ -930,9 +941,10 @@ export function GroupView({
                               <button
                                 type="button"
                                 className="plexus-btn-xs"
-                                onClick={() =>
-                                  onOpenSession(mirrorSessionIdForMember(group.id, m.alias))
-                                }
+                                disabled={!m.mirrorSessionId}
+                                onClick={() => {
+                                  if (m.mirrorSessionId) onOpenSession(m.mirrorSessionId);
+                                }}
                               >
                                 <ExternalLink size={11} />
                                 <span>{msg.openSessionBtn}</span>
@@ -1042,7 +1054,7 @@ export function GroupView({
                           </div>
                         ) : null}
                         <div className="plexus-row-gap" style={{ gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                          <span className="plexus-badge plexus-group-native-pill" style={{ fontSize: 10 }}>
+                          <span className="plexus-badge" data-variant="native" style={{ fontSize: 10 }}>
                             <Shield size={10} />
                             {msg.unrestrictedBadge}
                           </span>

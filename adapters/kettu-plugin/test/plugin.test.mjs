@@ -923,3 +923,198 @@ test("closes P2-02 & G2-R2-N01: per-project × 6-origin sweep independently reco
     "proj-beta bot_main session past global index 200 must be recovered by per-project × origin sweep",
   );
 });
+
+test("v0.1.7 Task 2.4: declares transport caps, enforces 413, preserves delivered mode on replay, pushes lifecycle/turnEnded events, lease-only heartbeat, and resolves queue + SessionBackground runtimeState", async () => {
+  let callbackToken = "";
+  const requests = [];
+  const plugin = loadPlugin(PLUGIN_DIR, {
+    settings: { daemonUrl: "http://127.0.0.1:41777", notifyOnFailure: false },
+    secrets: { daemonToken: "daemon-secret-tok" },
+    sessions: [
+      makeSession({
+        id: "s-idle-sched",
+        state: "ready",
+        doing: null,
+        turnStartedAt: null,
+        waiting: 0,
+        background: {
+          commands: 0,
+          subagents: 0,
+          monitors: 0,
+          workflows: 0,
+          scheduled: 2,
+          other: false,
+          reportsBack: false,
+        },
+        lastTurn: { outcome: "end_turn", endedAt: 1700001111, durationMs: 4200, changedFiles: 1 },
+      }),
+      makeSession({
+        id: "s-busy-reportback",
+        state: "ready",
+        doing: null,
+        turnStartedAt: null,
+        waiting: 0,
+        background: {
+          commands: 0,
+          subagents: 1,
+          monitors: 0,
+          workflows: 0,
+          scheduled: 0,
+          other: false,
+          reportsBack: true,
+        },
+      }),
+      makeSession({
+        id: "s-auth-unknown",
+        state: "auth_required",
+        doing: null,
+        turnStartedAt: null,
+        waiting: 0,
+        background: null,
+      }),
+    ],
+    sessionQueues: {
+      "s-idle-sched": [
+        { id: "q1", at: 1700002222, from: "plugin", own: true, text: "queued msg" },
+      ],
+    },
+    sessionsSend: async ({ id }) => ({ id, delivered: "queued" }),
+    fetch: async (req) => {
+      requests.push(req);
+      if (req.url.endsWith("/register")) {
+        callbackToken = req.body.callbackToken;
+        return { status: 200, body: { ok: true, catalogVersion: 3, bridge: { epoch: 1, catalogVersion: 3 } } };
+      }
+      return { status: 200, body: { ok: true, catalogVersion: 4, bridge: { epoch: 1, catalogVersion: 4 } } };
+    },
+  });
+
+  await plugin.advance(10);
+
+  // 1. Capabilities declare exact physical limits
+  const regReq = requests.find((r) => r.url.endsWith("/register"));
+  assert.equal(regReq.body.capabilities.maxMessageChars, 100_000);
+  assert.equal(regReq.body.capabilities.maxBodyBytes, 262_144);
+
+  // 2. Deterministic 413 on >100,000 char message
+  const tooLong = await plugin.request("plexus-wakeup", {
+    method: "POST",
+    path: "/plexus/wakeup",
+    headers: { authorization: `Bearer ${callbackToken}` },
+    body: {
+      wakeId: "wake-100001",
+      ownerHost: "kettu",
+      sessionId: "s-idle-sched",
+      message: "a".repeat(100_001),
+    },
+  });
+  assert.equal(tooLong.status, 413);
+  assert.equal(JSON.parse(tooLong.body).code, "payload_too_large");
+
+  // 3. wakeId replay retains original `delivered: "queued"` mode
+  const w1 = await plugin.request("plexus-wakeup", {
+    method: "POST",
+    path: "/plexus/wakeup",
+    headers: { authorization: `Bearer ${callbackToken}` },
+    body: {
+      wakeId: "wake-queued-mode",
+      ownerHost: "kettu",
+      sessionId: "s-idle-sched",
+      message: "hello queued",
+    },
+  });
+  assert.equal(w1.status, 200);
+  assert.equal(JSON.parse(w1.body).delivered, "queued");
+  const w1Replay = await plugin.request("plexus-wakeup", {
+    method: "POST",
+    path: "/plexus/wakeup",
+    headers: { authorization: `Bearer ${callbackToken}` },
+    body: {
+      wakeId: "wake-queued-mode",
+      ownerHost: "kettu",
+      sessionId: "s-idle-sched",
+      message: "hello queued",
+    },
+  });
+  assert.equal(w1Replay.status, 200);
+  assert.equal(JSON.parse(w1Replay.body).deduplicated, true);
+  assert.equal(JSON.parse(w1Replay.body).delivered, "queued");
+
+  // 4. 410 includes monotonic sourceSeq
+  const miss410 = await plugin.request("plexus-wakeup", {
+    method: "POST",
+    path: "/plexus/wakeup",
+    headers: { authorization: `Bearer ${callbackToken}` },
+    body: {
+      wakeId: "wake-410-seq",
+      ownerHost: "kettu",
+      sessionId: "non-existent-sid",
+      message: "ping",
+    },
+  });
+  assert.equal(miss410.status, 410);
+  assert.ok(typeof JSON.parse(miss410.body).sourceSeq === "number");
+
+  // 5. /plexus/resolve-sessions derives runtimeState per SessionBackground + queue metadata
+  const resLive = await plugin.request("plexus-wakeup", {
+    method: "POST",
+    path: "/plexus/resolve-sessions",
+    headers: { authorization: `Bearer ${callbackToken}` },
+    body: { sessionIds: ["s-idle-sched", "s-busy-reportback", "s-auth-unknown"] },
+  });
+  assert.equal(resLive.status, 200);
+  const liveById = Object.fromEntries(JSON.parse(resLive.body).sessions.map((s) => [s.sessionId, s]));
+  assert.equal(liveById["s-idle-sched"].runtimeState, "idle");
+  assert.equal(liveById["s-idle-sched"].lastTurnOutcome, "end_turn");
+  assert.equal(liveById["s-idle-sched"].lastTurnEndedAt, 1700001111);
+  assert.equal(liveById["s-idle-sched"].queueState, "has_items");
+  assert.equal(liveById["s-idle-sched"].ownQueuedCount, 1);
+  assert.equal(liveById["s-idle-sched"].ownQueuedOldestAt, 1700002222);
+  assert.equal(liveById["s-busy-reportback"].runtimeState, "busy");
+  assert.equal(liveById["s-busy-reportback"].queueState, "empty");
+  assert.equal(liveById["s-auth-unknown"].runtimeState, "unknown");
+
+  // 6. Lease-only heartbeat + staged `/sessions` sync
+  const countBefore = requests.length;
+  await plugin.emit("background.wake", { name: "default", due: Date.now(), missed: 0 });
+  const afterWake = requests.slice(countBefore);
+  const hb = afterWake.find((r) => r.url.includes("/heartbeat"));
+  assert.ok(hb, "heartbeat must be sent");
+  assert.equal(hb.body.sessions, undefined, "heartbeat must be lease-only (no sessions)");
+  const staged = afterWake.find((r) => r.url.includes("/sessions"));
+  assert.ok(staged, "staged /sessions batch must follow");
+  assert.equal(staged.body.updateKind, "catalog_batch");
+  assert.equal(staged.body.final, true);
+  assert.ok(typeof staged.body.syncBatchId === "string");
+  assert.ok(typeof staged.body.baseCatalogVersion === "number");
+  assert.ok(typeof staged.body.sourceSeq === "number");
+
+  // 7. Immediate lifecycle_event push on archived & unarchived + turnEnded push to /events
+  const countBeforeEvt = requests.length;
+  await plugin.emit("session.archived", { session: makeSession({ id: "s-idle-sched", archived: true }) });
+  await plugin.emit("session.unarchived", { session: makeSession({ id: "s-idle-sched", archived: false }) });
+  await plugin.emit("session.turnEnded", {
+    session: makeSession({
+      id: "s-idle-sched",
+      lastTurn: { outcome: "end_turn", endedAt: 1700009999, durationMs: 1200, changedFiles: 0 },
+    }),
+    outcome: "end_turn",
+    durationMs: 1200,
+  });
+  await plugin.advance(10);
+  const evtReqs = requests.slice(countBeforeEvt);
+  const archPush = evtReqs.find(
+    (r) => r.url.includes("/sessions") && r.body.updateKind === "lifecycle_event" && r.body.sessions?.[0]?.archived === true,
+  );
+  const unarchPush = evtReqs.find(
+    (r) => r.url.includes("/sessions") && r.body.updateKind === "lifecycle_event" && r.body.sessions?.[0]?.archived === false,
+  );
+  const turnEndPush = evtReqs.find((r) => r.url.includes("/events"));
+  assert.ok(archPush && typeof archPush.body.sourceSeq === "number");
+  assert.ok(unarchPush && unarchPush.body.sourceSeq > archPush.body.sourceSeq);
+  assert.ok(turnEndPush);
+  assert.equal(turnEndPush.body.type, "session.turnEnded");
+  assert.equal(turnEndPush.body.hostSessionId, "s-idle-sched");
+  assert.equal(turnEndPush.body.outcome, "end_turn");
+  assert.equal(turnEndPush.body.endedAt, 1700009999);
+});

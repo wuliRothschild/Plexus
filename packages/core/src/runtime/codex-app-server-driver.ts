@@ -44,6 +44,7 @@ import {
   spawnIsolatedProcess,
   terminateIsolatedProcessTree,
 } from "./process-isolation.js";
+import { RuntimeProcessSupervisor } from "./process-supervisor.js";
 import { resolveHarnessSessionIsolation } from "./harness-session-isolation.js";
 import {
   buildElicitationContentFromAnswers,
@@ -69,7 +70,19 @@ export interface CodexAppServerDriverOptions {
     signal: AbortSignal,
   ) => Promise<RuntimeUserInputResponse>;
   onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
-  onSessionClosed?: (sessionId: string) => void;
+  isAcquisitionAuthoritative?: AcpDriverOptions["isAcquisitionAuthoritative"];
+  onRuntimeInstanceBound?: (sessionId: string, runtimeInstanceId: string) => boolean;
+  onRuntimeInstanceReplaced?: (
+    sessionId: string,
+    expectedPreviousInstanceId: string,
+    nextInstanceId: string,
+  ) => boolean;
+  onNativeSessionIdBound?: (
+    sessionId: string,
+    nativeSessionId: string,
+    runtimeInstanceId: string,
+  ) => void;
+  onSessionClosed?: (sessionId: string, runtimeInstanceId: string) => void;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -79,6 +92,7 @@ interface PendingRpc {
 }
 
 interface ActiveCodexSession {
+  readonly runtimeInstanceId: string;
   record: SessionRecord;
   child: ChildProcessWithoutNullStreams;
   threadId: string;
@@ -88,6 +102,12 @@ interface ActiveCodexSession {
   gatewayToken?: string;
   mcpCleanup?: () => void;
   closed: boolean;
+  closing?: boolean;
+  closingPromise?: Promise<void>;
+  boundNotified?: boolean;
+  closedNotified: boolean;
+  suppressClosedHook?: boolean;
+  finalize?: (reason: string) => void;
   nextRpcId: number;
   pendingRpc: Map<number, PendingRpc>;
   pendingApprovals: Map<string, AbortController>;
@@ -108,6 +128,7 @@ interface ActiveCodexSession {
     outputSchema?: Record<string, unknown>;
     resolve: (outcome: TurnOutcome) => void;
     settled: boolean;
+    onSettledCallbacks?: Array<() => void>;
     inputTokens: number;
     outputTokens: number;
     cachedReadTokens: number;
@@ -251,9 +272,14 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
   private readonly onPermissionRequest?: CodexAppServerDriverOptions["onPermissionRequest"];
   private readonly onUserInputRequest?: CodexAppServerDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: CodexAppServerDriverOptions["onBeforeFileWrite"];
+  private readonly isAcquisitionAuthoritative?: CodexAppServerDriverOptions["isAcquisitionAuthoritative"];
+  private readonly onRuntimeInstanceBound?: CodexAppServerDriverOptions["onRuntimeInstanceBound"];
+  private readonly onRuntimeInstanceReplaced?: CodexAppServerDriverOptions["onRuntimeInstanceReplaced"];
+  private readonly onNativeSessionIdBound?: CodexAppServerDriverOptions["onNativeSessionIdBound"];
   private readonly onSessionClosed?: CodexAppServerDriverOptions["onSessionClosed"];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly sessions = new Map<string, ActiveCodexSession>();
+  private readonly processSupervisor = new RuntimeProcessSupervisor<ActiveCodexSession>();
   private cachedModels: RuntimeCatalogModel[] = [];
 
   readonly runtime: RuntimeDriver;
@@ -268,8 +294,14 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     this.onPermissionRequest = opts.onPermissionRequest;
     this.onUserInputRequest = opts.onUserInputRequest;
     this.onBeforeFileWrite = opts.onBeforeFileWrite;
+    this.isAcquisitionAuthoritative = opts.isAcquisitionAuthoritative;
+    this.onRuntimeInstanceBound = opts.onRuntimeInstanceBound;
+    this.onRuntimeInstanceReplaced = opts.onRuntimeInstanceReplaced;
+    this.onNativeSessionIdBound = opts.onNativeSessionIdBound;
     this.onSessionClosed = opts.onSessionClosed;
     this.baseEnv = opts.env ?? process.env;
+    (this as unknown as Record<symbol, boolean>)[Symbol.for("plexus.preRpcAcquisitionFenced")] =
+      Boolean(opts.isAcquisitionAuthoritative);
 
     this.runtime = {
       harnessId: this.profile.id,
@@ -315,17 +347,61 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     };
   }
 
-  private sendRpc(state: ActiveCodexSession, method: string, params: Record<string, unknown>): Promise<unknown> {
+  private sendRpc(
+    state: ActiveCodexSession,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<unknown> {
     const id = state.nextRpcId++;
     return new Promise<unknown>((resolve, reject) => {
-      state.pendingRpc.set(id, { resolve, reject });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const clearTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (!state.pendingRpc.has(id)) return;
+          state.pendingRpc.delete(id);
+          reject(new Error(`Codex RPC "${method}" timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        timer.unref?.();
+      }
+      state.pendingRpc.set(id, {
+        resolve: (val) => {
+          clearTimer();
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimer();
+          reject(err);
+        },
+      });
       try {
         writeJsonRpc(state.child, { jsonrpc: "2.0", id, method, params });
       } catch (err) {
+        clearTimer();
         state.pendingRpc.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  private notifyTurnSettled(turn: ActiveCodexSession["activeTurn"]): void {
+    const cbs = turn?.onSettledCallbacks;
+    if (!cbs || cbs.length === 0) return;
+    turn!.onSettledCallbacks = undefined;
+    for (const cb of cbs) {
+      try {
+        cb();
+      } catch {
+        // Ignore observer errors.
+      }
+    }
   }
 
   private async listModelsImpl(opts?: { refresh?: boolean }): Promise<RuntimeCatalogModel[]> {
@@ -424,7 +500,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       return [...this.cachedModels];
     } finally {
       rl.close();
-      await terminateIsolatedProcessTree(child, 1_000);
+      await terminateIsolatedProcessTree(child, 1_000).catch(() => {});
     }
   }
 
@@ -463,8 +539,43 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
           baseEnv: this.baseEnv,
         });
 
+    // Capture BOTH the same-session predecessor AND any pre-existing idle cross-session writers
+    // for `resumeThreadId` BEFORE any async `getMcpServers()` boundary so a stale G1 acquisition
+    // can NEVER terminate a newer G2 owner under the same or different logical session ID.
+    const priorBoundBeforeSpawn = this.sessions.get(input.sessionId);
+    const priorThreadOwnersBeforeSpawn = new Set<ActiveCodexSession>();
+    if (resumeThreadId) {
+      for (const [existingId, existingState] of this.sessions.entries()) {
+        if (
+          existingId !== input.sessionId &&
+          existingState.threadId === resumeThreadId &&
+          !existingState.activeTurn
+        ) {
+          priorThreadOwnersBeforeSpawn.add(existingState);
+        }
+      }
+    }
+
     let mcpCleanup: (() => void) | undefined;
     let mcpCliArgs: string[] = [];
+    let gatewayToken: string | undefined;
+    const assertAcquisitionStillAuthoritative = (): void => {
+      if (this.isAcquisitionAuthoritative && !this.isAcquisitionAuthoritative(input.sessionId)) {
+        if (gatewayToken) {
+          this.gateway.revokeSessionToken(gatewayToken);
+          gatewayToken = undefined;
+        }
+        mcpCleanup?.();
+        mcpCleanup = undefined;
+        const err = new Error(
+          `Codex app-server acquisition invalidated for session "${input.sessionId}"`,
+        ) as Error & { code?: string };
+        err.code = "runtime_instance_rejected";
+        throw err;
+      }
+    };
+
+    assertAcquisitionStillAuthoritative();
     if (this.profile.injectPlexusMcp !== false && this.getMcpServers) {
       const mcpResolved = await this.getMcpServers({
         sessionId: input.sessionId,
@@ -478,8 +589,9 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       }
       mcpCliArgs = buildCodexMcpCliArgs(servers);
     }
+    assertAcquisitionStillAuthoritative();
 
-    const { env, gatewayToken } = injectModelGatewayEnv({
+    const envInjected = injectModelGatewayEnv({
       baseEnv: this.baseEnv,
       profile: this.profile,
       providers: this.providers,
@@ -492,20 +604,93 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         ...(input.envOverrides ?? {}),
       },
     });
+    const env = envInjected.env;
+    gatewayToken = envInjected.gatewayToken;
 
-    // If another idle Plexus session already holds a writer handle for this exact native thread,
-    // release it first so `thread/resume` never collides with our own previous handle.
-    if (resumeThreadId) {
-      for (const [existingId, existingState] of [...this.sessions.entries()]) {
+    // If a newer cross-session writer appeared OR a pre-await captured idle writer became active
+    // across any async boundary (`getMcpServers`, predecessor teardown, `initialize`), abort THIS
+    // stale acquisition instead of competing for or terminating the active writer!
+    const assertResumeThreadUncontested = (
+      allowCapturedIdlePredecessors: boolean,
+      selfState?: ActiveCodexSession,
+    ): void => {
+      if (!resumeThreadId) return;
+      const sameState = this.sessions.get(input.sessionId);
+      if (sameState && sameState === priorBoundBeforeSpawn && sameState.activeTurn) {
+        if (gatewayToken) this.gateway.revokeSessionToken(gatewayToken);
+        mcpCleanup?.();
+        const err = new Error(
+          `Codex thread "${resumeThreadId}" is actively running in session "${input.sessionId}"`,
+        ) as Error & { code?: string };
+        err.code = "runtime_instance_rejected";
+        throw err;
+      }
+      for (const [existingId, existingState] of this.sessions.entries()) {
+        if (existingId === input.sessionId || existingState.threadId !== resumeThreadId) continue;
+        const isCapturedPredecessor = priorThreadOwnersBeforeSpawn.has(existingState);
+        if (!allowCapturedIdlePredecessors || !isCapturedPredecessor || existingState.activeTurn) {
+          if (gatewayToken) this.gateway.revokeSessionToken(gatewayToken);
+          mcpCleanup?.();
+          const err = new Error(
+            existingState.activeTurn
+              ? `Codex thread "${resumeThreadId}" is actively running in session "${existingId}"`
+              : `Codex thread "${resumeThreadId}" is now owned by newer session "${existingId}"`,
+          ) as Error & { code?: string };
+          err.code = "runtime_instance_rejected";
+          throw err;
+        }
+      }
+      for (const [pendingId, pendingSet] of this.processSupervisor.entriesPendingSpawns()) {
+        for (const pendingState of pendingSet) {
+          if (pendingState === selfState || pendingState.closed) continue;
+          if (pendingState.threadId !== resumeThreadId) continue;
+          if (gatewayToken) this.gateway.revokeSessionToken(gatewayToken);
+          mcpCleanup?.();
+          const err = new Error(
+            `Codex thread "${resumeThreadId}" is currently initializing in session "${pendingId}"`,
+          ) as Error & { code?: string };
+          err.code = "runtime_instance_rejected";
+          throw err;
+        }
+      }
+    };
+
+    assertResumeThreadUncontested(true);
+
+    // Only retire the pre-await same-session predecessor by object identity when resuming the
+    // identical thread (writer-lock release). Fresh spawns rely solely on post-bind object replacement.
+    if (
+      resumeThreadId &&
+      priorBoundBeforeSpawn &&
+      this.sessions.get(input.sessionId) === priorBoundBeforeSpawn &&
+      priorBoundBeforeSpawn.threadId === resumeThreadId &&
+      !priorBoundBeforeSpawn.activeTurn
+    ) {
+      await this.terminateSpecificState(
+        priorBoundBeforeSpawn,
+        `Releasing prior Codex handle for thread "${resumeThreadId}" before resume`,
+      ).catch(() => {});
+    }
+
+    // Retire ONLY pre-await captured idle cross-session writers by exact object identity.
+    if (resumeThreadId && priorThreadOwnersBeforeSpawn.size > 0) {
+      for (const prevState of priorThreadOwnersBeforeSpawn) {
         if (
-          existingId !== input.sessionId &&
-          existingState.threadId === resumeThreadId &&
-          !existingState.activeTurn
+          this.sessions.get(prevState.record.sessionId) === prevState &&
+          prevState.threadId === resumeThreadId &&
+          !prevState.activeTurn
         ) {
-          await this.terminateSession(existingId).catch(() => {});
+          await this.terminateSpecificState(
+            prevState,
+            `Releasing prior idle Codex writer for thread "${resumeThreadId}" before resume`,
+          ).catch(() => {});
         }
       }
     }
+
+    // Re-check authority and exclusivity after async teardown before spawning.
+    assertAcquisitionStillAuthoritative();
+    assertResumeThreadUncontested(false);
 
     const baseArgs = isolation.args.length > 0 ? [...isolation.args] : ["app-server"];
     const args = [...mcpCliArgs, ...baseArgs];
@@ -531,6 +716,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     };
 
     const state: ActiveCodexSession = {
+      runtimeInstanceId: `rt_${randomUUID()}`,
       record,
       child,
       threadId: resumeThreadId ?? "",
@@ -540,13 +726,16 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       gatewayToken,
       mcpCleanup,
       closed: false,
+      closedNotified: false,
       nextRpcId: 1,
       pendingRpc: new Map(),
       pendingApprovals: new Map(),
       stderrTail: [],
       retiredTurnIds: [],
     };
-    this.sessions.set(input.sessionId, state);
+    // Track initializing states separately from bound `this.sessions` so a rejected or failing
+    // spawn never overwrites or terminates a newer bound session handle.
+    this.processSupervisor.trackPendingSpawn(input.sessionId, state);
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
@@ -579,6 +768,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         const turn = state.activeTurn;
         if (turn && !turn.settled) {
           turn.settled = true;
+          this.notifyTurnSettled(turn);
           if (state.activeTurn === turn) state.activeTurn = undefined;
           turn.cleanup?.();
           if (turn.turnId) {
@@ -607,8 +797,13 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       } catch {
         // Ignore readline close errors.
       }
+      this.processSupervisor.untrackPendingSpawn(input.sessionId, state);
       if (this.sessions.get(input.sessionId) === state) {
         this.sessions.delete(input.sessionId);
+      }
+      if (state.gatewayToken) {
+        this.gateway.revokeSessionToken(state.gatewayToken);
+        state.gatewayToken = undefined;
       }
       if (state.mcpCleanup) {
         try {
@@ -624,9 +819,11 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       state.pendingRpc.clear();
       for (const ac of state.pendingApprovals.values()) ac.abort();
       state.pendingApprovals.clear();
+      this.emitSessionClosedOnce(state);
       const turn = state.activeTurn;
       if (turn && !turn.settled) {
         turn.settled = true;
+        this.notifyTurnSettled(turn);
         if (state.activeTurn === turn) state.activeTurn = undefined;
         turn.cleanup?.();
         if (turn.turnId) {
@@ -646,6 +843,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         });
       }
     };
+    state.finalize = finalizeClosedState;
 
     child.once("error", (err) => {
       finalizeClosedState(`Codex app-server process error: ${err.message}`);
@@ -675,6 +873,14 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         const retryDelays = [350, 750, 1_500];
         let lastErr: unknown;
         for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+          if (state.closed) {
+            throw new Error(
+              `Codex app-server session "${input.sessionId}" was terminated during initialization`,
+            );
+          }
+          // Final authority & writer-exclusivity check immediately before each `thread/resume` RPC.
+          assertAcquisitionStillAuthoritative();
+          assertResumeThreadUncontested(false, state);
           try {
             return await this.sendRpc(state, "thread/resume", {
               threadId: resumeThreadId,
@@ -695,6 +901,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         throw lastErr;
       };
 
+      assertAcquisitionStillAuthoritative();
       const threadRes = asObj(
         forkOpts
           ? await this.sendRpc(state, "thread/fork", {
@@ -725,11 +932,45 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
 
       state.threadId = threadId;
       state.record = { ...state.record, nativeSessionId: threadId, updatedAt: Date.now() };
+      if (state.closed) {
+        throw new Error(`Codex app-server session "${input.sessionId}" was terminated during initialization`);
+      }
+      if (
+        this.onRuntimeInstanceBound &&
+        !this.onRuntimeInstanceBound(input.sessionId, state.runtimeInstanceId)
+      ) {
+        state.suppressClosedHook = true;
+        await this.terminateSpecificState(state, `Codex app-server runtime instance binding rejected for session "${input.sessionId}"`);
+        const err = new Error(
+          `Codex app-server runtime instance binding rejected for session "${input.sessionId}"`,
+        ) as Error & { code?: string };
+        err.code = "runtime_instance_rejected";
+        throw err;
+      }
+      this.processSupervisor.untrackPendingSpawn(input.sessionId, state);
+      const prevBound = this.sessions.get(input.sessionId);
+      this.sessions.set(input.sessionId, state);
+      if (prevBound && prevBound !== state) {
+        prevBound.suppressClosedHook = true;
+        void this.terminateSpecificState(prevBound, "Replaced by newer Codex session instance").catch(() => {});
+      }
+      state.boundNotified = true;
+      if (threadId && this.onNativeSessionIdBound) {
+        try {
+          this.onNativeSessionIdBound(input.sessionId, threadId, state.runtimeInstanceId);
+        } catch {
+          // Ignore callback error.
+        }
+      }
       return state.record;
     } catch (err) {
-      // Atomic teardown on initialize or thread/resume failure: never leave an unloaded
-      // handle or orphaned app-server process in `this.sessions`.
-      await this.terminateSession(input.sessionId).catch(() => {});
+      // Atomic object-identity teardown on initialize or thread/resume failure: never leave an
+      // orphaned app-server process AND never terminate a newer bound session handle.
+      state.suppressClosedHook = true;
+      await this.terminateSpecificState(
+        state,
+        err instanceof Error ? err.message : String(err),
+      ).catch(() => {});
       throw err;
     }
   }
@@ -986,6 +1227,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
             ? turnObj.error
             : undefined;
       turn.settled = true;
+      this.notifyTurnSettled(turn);
       if (state.activeTurn === turn) state.activeTurn = undefined;
       turn.cleanup?.();
       if (turn.turnId) {
@@ -1305,8 +1547,12 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     onEvent?: (event: RuntimeEvent) => void,
   ): Promise<TurnOutcome> {
     const state = this.sessions.get(input.sessionId);
-    if (!state || state.closed) {
+    if (!state || state.closed || state.closing) {
       throw new Error(`Codex app-server session "${input.sessionId}" is not active`);
+    }
+    // Never mutate `state.record` or overwrite `state.activeTurn` if caller signal already aborted.
+    if (input.signal?.aborted) {
+      return { status: "cancelled", text: "" };
     }
 
     let prompt = buildTurnPromptWithFiles([input.prompt], input.files);
@@ -1341,14 +1587,20 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       const onAbort = () => {
         if (turnRef.settled || state.activeTurn !== turnRef) return;
         turnRef.settled = true;
+        this.notifyTurnSettled(turnRef);
         state.activeTurn = undefined;
         turnRef.cleanup?.();
         retireTurnId(turnRef.turnId);
         if (turnRef.turnId) {
-          void this.sendRpc(state, "turn/interrupt", {
-            threadId: state.threadId,
-            turnId: turnRef.turnId,
-          }).catch(() => {});
+          void this.sendRpc(
+            state,
+            "turn/interrupt",
+            {
+              threadId: state.threadId,
+              turnId: turnRef.turnId,
+            },
+            1_000,
+          ).catch(() => {});
         }
         resolve({ status: "cancelled", text: turnRef.text });
       };
@@ -1397,6 +1649,7 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
         .catch((err) => {
           if (turnRef.settled || state.activeTurn !== turnRef) return;
           turnRef.settled = true;
+          this.notifyTurnSettled(turnRef);
           state.activeTurn = undefined;
           turnRef.cleanup?.();
           retireTurnId(turnRef.turnId);
@@ -1411,10 +1664,20 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
     });
   }
 
-  private async steerTurnImpl(sessionId: string, prompt: string): Promise<void> {
+  private emitSessionClosedOnce(state: ActiveCodexSession): void {
+    if (state.closedNotified || state.suppressClosedHook || !state.boundNotified) return;
+    state.closedNotified = true;
+    try {
+      this.onSessionClosed?.(state.record.sessionId, state.runtimeInstanceId);
+    } catch {
+      // Ignore session closed hook errors.
+    }
+  }
+
+  private async steerTurnImpl(sessionId: string, prompt: string): Promise<boolean> {
     const state = this.sessions.get(sessionId);
-    if (!state || state.closed || !state.threadId) {
-      throw new Error(`Cannot steer closed Codex app-server session "${sessionId}"`);
+    if (!state || state.closed || state.closing || !state.threadId || !state.activeTurn) {
+      return false;
     }
     await this.sendRpc(state, "turn/steer", {
       threadId: state.threadId,
@@ -1422,49 +1685,132 @@ export class CodexAppServerHarnessAdapter implements HarnessAdapter {
       input: [{ type: "text", text: prompt }],
       clientUserMessageId: `plexus:${randomUUID().replace(/-/g, "").slice(0, 12)}`,
     });
+    return true;
+  }
+
+  private terminateSpecificState(
+    state: ActiveCodexSession,
+    reason: string,
+    opts?: {
+      interruptTurnId?: string;
+      interruptTimeoutMs?: number;
+      targetTurn?: ActiveCodexSession["activeTurn"];
+    },
+  ): Promise<void> {
+    if (state.closingPromise) {
+      return state.closingPromise;
+    }
+    // Synchronously mark `closing` and detach from `this.sessions` before any await so no
+    // successor turn binds onto this state and late interrupts never hit a replacement.
+    state.closing = true;
+    if (this.sessions.get(state.record.sessionId) === state) {
+      this.sessions.delete(state.record.sessionId);
+    }
+    return this.processSupervisor.closeState(state, async () => {
+      if (
+        opts?.interruptTurnId &&
+        !state.closed &&
+        (!opts.targetTurn || !opts.targetTurn.settled) &&
+        state.child.exitCode === null &&
+        state.child.signalCode === null
+      ) {
+        let onTurnSettled: (() => void) | undefined;
+        let onChildClose: (() => void) | undefined;
+        const interruptRace = new Promise<void>((resolveRace) => {
+          onTurnSettled = () => resolveRace();
+          onChildClose = () => resolveRace();
+          state.child.once("close", onChildClose);
+          if (opts.targetTurn) {
+            if (opts.targetTurn.settled) {
+              resolveRace();
+              return;
+            }
+            (opts.targetTurn.onSettledCallbacks ??= []).push(onTurnSettled);
+          }
+          void this.sendRpc(
+            state,
+            "turn/interrupt",
+            { threadId: state.threadId, turnId: opts.interruptTurnId },
+            opts.interruptTimeoutMs ?? 1_000,
+          )
+            .catch(() => {})
+            .finally(() => resolveRace());
+        });
+        try {
+          await interruptRace;
+        } finally {
+          if (onChildClose) state.child.removeListener("close", onChildClose);
+          if (opts.targetTurn?.onSettledCallbacks && onTurnSettled) {
+            opts.targetTurn.onSettledCallbacks = opts.targetTurn.onSettledCallbacks.filter(
+              (cb) => cb !== onTurnSettled,
+            );
+          }
+        }
+      }
+      const wasClosed = state.closed;
+      if (state.finalize) {
+        // Idempotently reject pending RPCs, settle outstanding turns, clear maps, revoke tokens,
+        // and emit close before awaiting child process exit so cancellation never hangs.
+        state.finalize(reason);
+      } else if (!state.closed) {
+        state.closed = true;
+        if (this.sessions.get(state.record.sessionId) === state) {
+          this.sessions.delete(state.record.sessionId);
+        }
+        for (const entry of state.pendingRpc.values()) {
+          entry.reject(new Error(reason));
+        }
+        state.pendingRpc.clear();
+        for (const ac of state.pendingApprovals.values()) ac.abort();
+        state.pendingApprovals.clear();
+        this.emitSessionClosedOnce(state);
+      }
+      if (!wasClosed || (state.child.exitCode === null && state.child.signalCode === null)) {
+        await terminateIsolatedProcessTree(state.child, 1_500);
+      }
+    });
   }
 
   async terminateSession(sessionId: string): Promise<void> {
-    const state = this.sessions.get(sessionId);
-    if (!state) return;
-    this.sessions.delete(sessionId);
-    if (state.gatewayToken) {
-      this.gateway.revokeSessionToken(state.gatewayToken);
-      state.gatewayToken = undefined;
-    }
-    if (state.mcpCleanup) {
-      try {
-        state.mcpCleanup();
-      } catch {
-        // Ignore MCP token cleanup errors.
-      }
-      state.mcpCleanup = undefined;
-    }
-    for (const ac of state.pendingApprovals.values()) ac.abort();
-    state.pendingApprovals.clear();
-    if (!state.closed) {
-      state.closed = true;
-      await terminateIsolatedProcessTree(state.child, 1_500);
-    }
-    this.onSessionClosed?.(sessionId);
+    const bound = this.sessions.get(sessionId);
+    await this.processSupervisor.closeSessionTargets(
+      sessionId,
+      bound ? [bound] : [],
+      (s) => this.terminateSpecificState(s, `Codex session "${sessionId}" terminated`),
+    );
   }
 
   private async cancelSessionImpl(sessionId: string): Promise<void> {
-    const state = this.sessions.get(sessionId);
-    if (!state) return;
-    if (state.activeTurn?.turnId && !state.closed) {
-      await this.sendRpc(state, "turn/interrupt", {
-        threadId: state.threadId,
-        turnId: state.activeTurn.turnId,
-      }).catch(() => {});
+    // Synchronously snapshot target state and turn so delayed interrupts never touch a successor.
+    const targetState = this.sessions.get(sessionId);
+    const targetTurn = targetState?.activeTurn;
+    const interruptTurnId = targetTurn?.turnId;
+    try {
+      await this.processSupervisor.closeSessionTargets(
+        sessionId,
+        targetState ? [targetState] : [],
+        (s) =>
+          this.terminateSpecificState(
+            s,
+            `Codex session "${sessionId}" cancelled`,
+            s === targetState
+              ? { interruptTurnId, interruptTimeoutMs: 1_000, targetTurn }
+              : undefined,
+          ),
+      );
+    } finally {
+      if (targetState) {
+        targetState.record = { ...targetState.record, status: "cancelled", updatedAt: Date.now() };
+      }
     }
-    await this.terminateSession(sessionId);
-    state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
   }
 
   async dispose(): Promise<void> {
-    const ids = [...this.sessions.keys()];
-    await Promise.all(ids.map((id) => this.terminateSession(id)));
+    const activeStates = [...this.sessions.values()];
+    this.sessions.clear();
+    await this.processSupervisor.disposeAll(activeStates, (s) =>
+      this.terminateSpecificState(s, `Codex driver disposed`),
+    );
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

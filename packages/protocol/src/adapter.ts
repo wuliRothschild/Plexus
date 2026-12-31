@@ -106,6 +106,39 @@ export type PermissionCeiling = z.infer<typeof PermissionCeilingSchema>;
 export const PermissionPolicySchema = z.enum(["ask", "auto-edit", "full-auto", "read-only"]);
 export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>;
 
+/** Authoritative total order for runtime permission delegation: `read-only < ask < auto-edit < full-auto`. */
+export const PERMISSION_POLICY_RANK: Readonly<Record<PermissionPolicy, number>> = {
+  "read-only": 0,
+  ask: 1,
+  "auto-edit": 2,
+  "full-auto": 3,
+};
+
+/** Enforces monotonic permission delegation strictly on `PermissionPolicy` (`child <= parent`). */
+export function canDelegatePermissionPolicy(
+  parentPolicy: PermissionPolicy,
+  childPolicy: PermissionPolicy,
+): boolean {
+  return PERMISSION_POLICY_RANK[childPolicy] <= PERMISSION_POLICY_RANK[parentPolicy];
+}
+
+/** Clamps a requested permission policy so it never exceeds `ceiling`. */
+export function clampPermissionPolicy(
+  requested: PermissionPolicy,
+  ceiling: PermissionPolicy,
+): PermissionPolicy {
+  return PERMISSION_POLICY_RANK[requested] <= PERMISSION_POLICY_RANK[ceiling]
+    ? requested
+    : ceiling;
+}
+
+/** Maps a `PermissionPolicy` onto its runtime `PermissionCeiling`. */
+export function permissionPolicyToCeiling(policy: PermissionPolicy): PermissionCeiling {
+  if (policy === "read-only") return "read-only";
+  if (policy === "full-auto") return "workspace-exec";
+  return "workspace-write";
+}
+
 export const HarnessTransportSchema = z.enum([
   "acp-stdio",
   "zcode-app-server",
@@ -130,6 +163,7 @@ export const SessionRecordSchema = z
     mode: z.string().max(64).optional(),
     scopeId: z.string().max(256).optional(),
     parentSessionId: z.string().max(256).optional(),
+    bridgeTaskId: z.string().max(128).optional(),
     role: z.string().max(128).optional(),
     createdAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
@@ -145,6 +179,11 @@ export interface AdapterCapabilities {
   readonly nativeUiPushAvailable: boolean;
   readonly supportsNativeDeepLink: boolean;
   readonly ownedModelPrefixes: readonly string[];
+  /**
+   * Optional marker for adapters that own no long-lived local process or in-memory cached OAuth token
+   * (so `usage_limit`/`auth` failures do not require process teardown before credential refresh).
+   */
+  readonly statelessRuntime?: boolean;
 }
 
 export interface SpawnSessionInput {
@@ -173,9 +212,10 @@ export interface ResumeSessionInput {
   /** Additional sanitized environment variables injected into the resumed child process. */
   envOverrides?: Record<string, string>;
   /**
-   * When true (strictly for native Agent Harness sessions participating in `plexus-group`),
-   * the adapter MUST skip Plexus session isolation and MUST NOT impose any permission policy,
-   * sandbox downgrade, or tool denylist onto the native session.
+   * When true (strictly for native Agent Harness sessions participating in `plexus-group` or
+   * attached non-destructively via `plexus-bridge` `attached_native`), the adapter MUST skip
+   * Plexus session isolation and MUST NOT impose any permission policy, sandbox downgrade, or
+   * tool denylist onto the native session.
    */
   nativeUnrestricted?: boolean;
   /**
@@ -291,6 +331,7 @@ export type RuntimeEvent =
 export interface TurnOutcome {
   status: "completed" | "failed" | "cancelled";
   text: string;
+  nativeSessionId?: string;
   lastReasoning?: string;
   stopReason?: string;
   toolCallCount?: number;
@@ -366,7 +407,12 @@ export interface RuntimeDriver {
     input: SendTurnInput,
     onEvent?: (event: RuntimeEvent) => void,
   ): Promise<TurnOutcome>;
-  steerTurn?(sessionId: string, prompt: string): Promise<void>;
+  /**
+   * Optional live mid-turn steering hook. Returning `false` explicitly indicates steering is
+   * unsupported or no steerable active turn exists, allowing callers to fall back cleanly to
+   * serialized queueing or generation-guarded preemption without dropping messages.
+   */
+  steerTurn?(sessionId: string, prompt: string): Promise<boolean | void>;
   respondRequest?(requestId: string, decision: RuntimePermissionDecision): Promise<void>;
   cancelSession(sessionId: string): Promise<void>;
   terminateSession?(sessionId: string): Promise<void>;

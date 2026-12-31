@@ -1,13 +1,11 @@
 ---
 name: plexus-bridge
-description: Delegate single or parallel subagent tasks over the local Plexus daemon with optional detached Git worktree isolation, unified batch wait, and atomic diff merge.
+description: Delegate, attach, and asynchronously coordinate subagent tasks over the local Plexus daemon with automatic reply push, immutable reply pagination, in-place agent switching, optional detached Git worktree isolation, and atomic diff merge.
 ---
 
-Use `plexus_bridge` with `prompt` and your active workspace `cwd`:
+Use `plexus_bridge` with `prompt` and active workspace `cwd` (omit `harnessId`/`model` only when `plexus_default`/`plexus_only` routing is active; call `models` to inspect runtimes/models):
 
-- **One-shot task**: call `action: "run"` to spawn, wait for completion, and return the settled result (and worktree diff if `workspaceMode: "worktree"`).
-- **Parallel batch**: call `action: "spawn"` per worker (`workspaceMode: "worktree"` for concurrent code edits), call `action: "wait"` with `waitAll: true, includeResults: true, consumeInbox: true`, then review/apply changes with `action: "merge"` (`dryRun: true`, apply, or `discard: true`).
-- **Interactive control**: use `action: "send"` (live steer/resume), `action: "fork"` (native fork fast-path or lossless cross-harness branch), `action: "wake"` (resume/nudge idle or waiting tasks), `action: "reply"` (`qid` + `answer` or structured `answers` for blocking/async questions), and `action: "approve"` / `"deny"` for single-use tool approvals.
-- **Target selection**: pass explicit `harnessId` or `model` when routing mode is `native` or a specific runtime/model is requested; omit them only when `plexus_default` or `plexus_only` routing is active. Call `action: "models"` for available runtimes, models, and live gateway health.
+- **Async delegation (default)**: `spawn` (`report: true`, `replyDelivery: "inline"`) pushes settled replies automatically up to host transport limits; paginate truncated replies with `get` (`eventSeq`, `replyOffset`, `replyLimit`). Use `run` for one-shot spawn+wait, or `spawn` (`workspaceMode: "worktree"`) + `wait` (`waitAll: true, includeResults: true, consumeInbox: true`) + `merge` (`dryRun`, apply, or `discard`) for parallel edits.
+- **Control, attach & history**: `send` queues while busy by default (`now: false`; set `now: true` to steer/preempt, supports `report`/`replyDelivery`/`maxInlineChars`/idle policy updates); `get`/`history` inspect status, immutable replies, and turns (`beforeTurn`/`limit`); `switch_agent`/`fork` switch or branch with handoff; `attach`/`detach` non-destructively bind/release existing Plexus (`sessionId`) or native (`harnessId`+`nativeSessionId`) sessions; `stop` (`cascade: true`, alias `cancel`), `wake`, `reply`, and `approve`/`deny` control active tasks.
 
 Before your first `plexus` bridge CLI command in a session, run `plexus guide --host <your host>`.

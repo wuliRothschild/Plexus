@@ -127,6 +127,7 @@ export const SessionTranscriptUserMessageSchema = SessionTranscriptBaseSchema.ex
   kind: z.literal("user_message"),
   text: z.string(),
   retryCount: z.number().int().positive().optional(),
+  awaitingFullPromptDelivery: z.boolean().optional(),
   skills: z.array(z.string()).optional(),
   images: z.array(PersistedAttachmentImageSchema).optional(),
   files: z.array(PersistedAttachmentFileSchema).optional(),

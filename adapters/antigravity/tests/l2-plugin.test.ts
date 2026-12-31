@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { PlexusDaemon, resolvePlexusPaths } from "@plexus/core";
 import { PLEXUS_VERSION } from "@plexus/protocol";
@@ -717,5 +718,277 @@ describe("Antigravity L2 Plugin Bundle & Sidecar Bridge", () => {
     expect(mmWakeMsg).toContain("read_file");
 
     await sidecar.stop();
+  });
+
+  it("v0.1.7 Task 2.4: declares OS argv caps, returns 413 on pre-exec argv overflow, coalesces in-flight wakeIds, syncs conversation_summaries.db read-only, and resolves unknown runtimeState honestly", async () => {
+    const root = mkdtempSync(join(tmpdir(), "plexus-l2-v017-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const plexusHome = join(root, ".plexus");
+    const agyDir = join(root, "agy-data");
+    mkdirSync(plexusHome, { recursive: true });
+    mkdirSync(agyDir, { recursive: true });
+
+    const dbPath = join(agyDir, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        killed INTEGER
+      );
+      INSERT INTO conversation_summaries VALUES
+        ('conv-db-idle', 'DB Idle Conv', '2026-12-30T10:00:00Z', '["file:///C:/repo/demo"]', 'CASCADE_RUN_STATUS_IDLE', 'proj-db', '', 0),
+        ('conv-db-killed', 'Killed Conv', '2026-12-30T10:01:00Z', '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-db', '', 1);
+    `);
+    db.close();
+
+    const daemon = new PlexusDaemon({
+      paths: resolvePlexusPaths({ plexusHome }),
+      port: 0,
+      enableLock: false,
+    });
+    const conn = await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    let wakeExecutions = 0;
+    let releaseFirstWake!: () => void;
+    const firstWakeGate = new Promise<void>((r) => {
+      releaseFirstWake = r;
+    });
+    let firstWakeEntered!: () => void;
+    const firstWakeStarted = new Promise<void>((r) => {
+      firstWakeEntered = r;
+    });
+
+    const sidecar = await startPlexusSidecarServer({
+      port: 0,
+      platform: "win32",
+      env: { PLEXUS_HOME: plexusHome, ANTIGRAVITY_APP_DATA_DIR: agyDir },
+      conversationSummariesDbPath: dbPath,
+      getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
+      onWakeConversation: async (target) => {
+        if (target.conversationId === "conv-missing-410") {
+          throw new Error("Session not found: conv-missing-410");
+        }
+        wakeExecutions += 1;
+        firstWakeEntered();
+        await firstWakeGate;
+      },
+    });
+    cleanups.push(() => sidecar.stop());
+
+    const activeBridge = daemon.bridges.getActiveBridgeForHost("antigravity")!;
+    expect(activeBridge).toBeDefined();
+    expect(activeBridge.capabilities?.argvEncoding).toBe("win32_createprocess");
+    expect(activeBridge.capabilities?.maxArgvChars).toBeGreaterThan(2_000);
+    expect(activeBridge.capabilities?.resolveSessions).toBe(true);
+    expect(daemon.bridges.hasSessionOnHost("antigravity", "conv-db-idle")).toBe(true);
+    expect(daemon.bridges.hasSessionOnHost("antigravity", "conv-db-killed")).toBe(false);
+
+    // 1. Pre-exec argv overflow returns deterministic HTTP 413 argv_too_long BEFORE calling wakeHandler
+    const overRes = await fetch(activeBridge.callbackUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeBridge.callbackToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        wakeId: "wake-too-big",
+        ownerHost: "antigravity",
+        sessionId: "conv-db-idle",
+        message: "x".repeat(33_000),
+      }),
+    });
+    expect(overRes.status).toBe(413);
+    const overBody = (await overRes.json()) as { code?: string; maxContentChars?: number };
+    expect(overBody.code).toBe("argv_too_long");
+    expect(typeof overBody.maxContentChars).toBe("number");
+    expect(wakeExecutions).toBe(0);
+
+    // 2. Synchronous in-flight wakeId coalescing (using body.wakeId with Unicode characters — no header!)
+    const unicodeWakeId = "wake:1:antigravity:会话-并发";
+    const p1 = fetch(activeBridge.callbackUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeBridge.callbackToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        wakeId: unicodeWakeId,
+        ownerHost: "antigravity",
+        sessionId: "conv-db-idle",
+        message: "concurrent wakeup",
+      }),
+    });
+    await firstWakeStarted;
+    const p2 = fetch(activeBridge.callbackUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeBridge.callbackToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        wakeId: unicodeWakeId,
+        ownerHost: "antigravity",
+        sessionId: "conv-db-idle",
+        message: "concurrent wakeup",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    releaseFirstWake();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(wakeExecutions).toBe(1);
+    expect(((await r2.json()) as { deduplicated?: boolean }).deduplicated).toBe(true);
+
+    // 3. 410 includes monotonic sourceSeq
+    const res410 = await fetch(activeBridge.callbackUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeBridge.callbackToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        wakeId: "wake-miss-seq",
+        ownerHost: "antigravity",
+        sessionId: "conv-missing-410",
+        message: "ping",
+      }),
+    });
+    expect(res410.status).toBe(410);
+    const body410 = (await res410.json()) as { code?: string; sourceSeq?: number };
+    expect(body410.code).toBe("session_not_found");
+    expect(typeof body410.sourceSeq).toBe("number");
+
+    // 4. Forced-live resolveLiveSessionRuntime returns "unknown" (NEVER forges "idle" from disk summary!)
+    const live = await daemon.bridges.resolveLiveSessionRuntime("antigravity", "conv-db-idle");
+    expect(live.status).toBe("found");
+    if (live.status === "found") {
+      expect(live.session.runtimeState).toBe("unknown");
+      expect(live.session.projectId).toBe("proj-db");
+    }
+
+    // 5. G2-R3-14: Unreadable/corrupted/locked conversation_summaries.db MUST return HTTP 503
+    // (indeterminate) and resolveLiveSessionRuntime -> "unknown", NEVER establishing permanent absence!
+    const brokenDbPath = join(agyDir, "broken_summaries.db");
+    writeFileSync(brokenDbPath, "not-a-valid-sqlite-database-simulating-lock-or-schema-err", "utf8");
+    const sidecarBroken = await startPlexusSidecarServer({
+      port: 0,
+      platform: "win32",
+      env: { PLEXUS_HOME: plexusHome, ANTIGRAVITY_APP_DATA_DIR: agyDir },
+      conversationSummariesDbPath: brokenDbPath,
+      getDaemonEndpoint: () => ({ url: conn.url, token: conn.token }),
+      onWakeConversation: async () => {},
+    });
+    cleanups.push(() => sidecarBroken.stop());
+
+    const brokenBridge = daemon.bridges
+      .listActiveBridgesForHost("antigravity")
+      .find((b) => b.callbackUrl.startsWith(sidecarBroken.url))!;
+    expect(brokenBridge).toBeDefined();
+    const resolveBrokenRes = await fetch(brokenBridge.resolveSessionsUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${brokenBridge.callbackToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ sessionIds: ["conv-only-in-locked-db"] }),
+    });
+    expect(resolveBrokenRes.status).toBe(503);
+    expect(((await resolveBrokenRes.json()) as { code?: string }).code).toBe("summaries_db_unavailable");
+
+    // Verify end-to-end through Core Bridge + ExternalDispatchController that an unreadable
+    // Antigravity summaries DB paired with a clean transcript read NEVER transitions an active
+    // dispatch to permanent missing!
+    const liveBroken = await daemon.bridges.resolveSessionDetailOnBridge(
+      brokenBridge,
+      "conv-only-in-locked-db",
+      fetch,
+      { bypassCache: true },
+    );
+    expect(liveBroken.status).toBe("error");
+
+    await sidecar.stop();
+    const lockedDaemon = new PlexusDaemon({
+      paths: resolvePlexusPaths({ plexusHome: join(root, ".plexus-locked") }),
+      port: 0,
+      enableLock: false,
+      bridgeServiceOptions: {
+        externalDispatchOptions: {
+          readTranscriptOverride: () => ({
+            available: true,
+            entries: [],
+            totalUserCount: 0,
+            maxPos: 0,
+          }),
+          fastPathRetryDelaysMs: [0],
+          basePollDelayMs: 60_000,
+          confirmProbeDelayMs: 60_000,
+        },
+      },
+    });
+    const lockedConn = await lockedDaemon.start();
+    cleanups.push(() => lockedDaemon.stop());
+    const switchDbPath = join(agyDir, "switch_summaries.db");
+    writeFileSync(switchDbPath, "not-a-valid-sqlite-database-simulating-lock-or-schema-err", "utf8");
+    const sidecarLockedOnly = await startPlexusSidecarServer({
+      port: 0,
+      platform: "win32",
+      env: { PLEXUS_HOME: join(root, ".plexus-locked"), ANTIGRAVITY_APP_DATA_DIR: agyDir },
+      conversationSummariesDbPath: switchDbPath,
+      getDaemonEndpoint: () => ({ url: lockedConn.url, token: lockedConn.token }),
+      onWakeConversation: async () => {},
+    });
+    cleanups.push(() => sidecarLockedOnly.stop());
+    const agyTask = (
+      await lockedDaemon.bridge.attach({
+        harnessId: "antigravity",
+        nativeSessionId: "conv-only-in-locked-db",
+        cwd: root,
+      })
+    ).task;
+    // G2-R6-05: A brand-new dispatch while summaries DB is unreadable (503) MUST fail closed
+    // without inserting a blind pending_send row.
+    await expect(
+      lockedDaemon.bridge.send(agyTask.taskId, { prompt: "must reject while summaries db unavailable" }),
+    ).rejects.toMatchObject({ status: 503, code: "external_host_bridge_unavailable" });
+    expect(lockedDaemon.bridge.externalDispatches.getActiveDispatchForTask(agyTask.taskId)).toBeUndefined();
+
+    // Now restore a valid summaries DB containing the session so initial send confirms ownership,
+    // then corrupt it mid-flight to verify the active dispatch NEVER transitions to permanent missing.
+    const switchDb = new DatabaseSync(switchDbPath.replace(/switch_summaries\.db$/, "switch_seed.db"));
+    switchDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        killed INTEGER
+      );
+      INSERT INTO conversation_summaries VALUES
+        ('conv-only-in-locked-db', 'Switch Conv', '2026-12-30T10:02:00Z', '[]', 'CASCADE_RUN_STATUS_IDLE', 'proj-db', '', 0);
+    `);
+    switchDb.close();
+    const { copyFileSync } = await import("node:fs");
+    copyFileSync(switchDbPath.replace(/switch_summaries\.db$/, "switch_seed.db"), switchDbPath);
+
+    await lockedDaemon.bridge.send(agyTask.taskId, { prompt: "verify locked summaries db" });
+    writeFileSync(switchDbPath, "not-a-valid-sqlite-database-simulating-lock-or-schema-err", "utf8");
+    await lockedDaemon.bridge.runExternalDispatchVerificationOnce();
+    const agyDisp = lockedDaemon.bridge.externalDispatches.getActiveDispatchForTask(agyTask.taskId);
+    expect(agyDisp).toBeDefined();
+    expect(lockedDaemon.bridge.resolveTask(agyTask.taskId)?.status).toBe("running");
+
+    await sidecarLockedOnly.stop();
+    await sidecarBroken.stop();
   });
 });

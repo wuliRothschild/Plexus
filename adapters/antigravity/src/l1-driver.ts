@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -69,6 +70,10 @@ export interface AntigravityL1Options {
   onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
+  onRuntimeInstanceBound?: AcpDriverOptions["onRuntimeInstanceBound"];
+  onRuntimeInstanceReplaced?: AcpDriverOptions["onRuntimeInstanceReplaced"];
+  onNativeSessionIdBound?: AcpDriverOptions["onNativeSessionIdBound"];
+  onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   cliRunner?: CliCommandRunner;
   agentApiRunner?: AgentApiCommandRunner;
   fetchImpl?: typeof fetch;
@@ -84,6 +89,8 @@ type AntigravityTransport = "acp-isolated" | "acp-native" | "sidecar" | "connect
 interface TrackedAntigravitySession {
   record: SessionRecord;
   transport: AntigravityTransport;
+  runtimeInstanceId?: string;
+  closedNotified?: boolean;
   abortController?: AbortController;
 }
 
@@ -372,6 +379,10 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   private readonly onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
+  private readonly onRuntimeInstanceBound?: AcpDriverOptions["onRuntimeInstanceBound"];
+  private readonly onRuntimeInstanceReplaced?: AcpDriverOptions["onRuntimeInstanceReplaced"];
+  private readonly onNativeSessionIdBound?: AcpDriverOptions["onNativeSessionIdBound"];
+  private readonly onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   private readonly getRuntimeContext?: () => AntigravityRuntimeContext | undefined;
   private readonly cliRunner: CliCommandRunner;
   private readonly hasExplicitCliRunner: boolean;
@@ -403,6 +414,10 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     this.onPermissionRequest = options.onPermissionRequest;
     this.onUserInputRequest = options.onUserInputRequest;
     this.onBeforeFileWrite = options.onBeforeFileWrite;
+    this.onRuntimeInstanceBound = options.onRuntimeInstanceBound;
+    this.onRuntimeInstanceReplaced = options.onRuntimeInstanceReplaced;
+    this.onNativeSessionIdBound = options.onNativeSessionIdBound;
+    this.onSessionClosed = options.onSessionClosed;
     this.getRuntimeContext = options.getRuntimeContext;
     this.hasExplicitCliRunner = options.cliRunner !== undefined;
     this.hasExplicitFetch = options.fetchImpl !== undefined;
@@ -532,6 +547,10 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         onPermissionRequest: this.onPermissionRequest,
         onUserInputRequest: this.onUserInputRequest,
         onBeforeFileWrite: this.onBeforeFileWrite,
+        onRuntimeInstanceBound: this.onRuntimeInstanceBound,
+        onRuntimeInstanceReplaced: this.onRuntimeInstanceReplaced,
+        onNativeSessionIdBound: this.onNativeSessionIdBound,
+        onSessionClosed: this.onSessionClosed,
         env: this.env,
       });
     }
@@ -547,10 +566,58 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         onPermissionRequest: this.onPermissionRequest,
         onUserInputRequest: this.onUserInputRequest,
         onBeforeFileWrite: this.onBeforeFileWrite,
+        onRuntimeInstanceBound: this.onRuntimeInstanceBound,
+        onRuntimeInstanceReplaced: this.onRuntimeInstanceReplaced,
+        onNativeSessionIdBound: this.onNativeSessionIdBound,
+        onSessionClosed: this.onSessionClosed,
         env: this.env,
       });
     }
     return this.nativeAcpDelegate;
+  }
+
+  private commitNonAcpSession(
+    sessionId: string,
+    record: SessionRecord,
+    transport: Exclude<AntigravityTransport, "acp-isolated" | "acp-native">,
+  ): SessionRecord {
+    const runtimeInstanceId = `rt_${randomUUID()}`;
+    if (
+      this.onRuntimeInstanceBound &&
+      !this.onRuntimeInstanceBound(sessionId, runtimeInstanceId)
+    ) {
+      const err = new Error(
+        `Antigravity runtime instance binding rejected for session "${sessionId}"`,
+      ) as Error & { code?: string };
+      err.code = "runtime_instance_rejected";
+      throw err;
+    }
+    this.sessions.set(sessionId, {
+      record,
+      transport,
+      runtimeInstanceId,
+      closedNotified: false,
+    });
+    if (record.nativeSessionId && this.onNativeSessionIdBound) {
+      try {
+        this.onNativeSessionIdBound(sessionId, record.nativeSessionId, runtimeInstanceId);
+      } catch {
+        // Ignore callback error.
+      }
+    }
+    return record;
+  }
+
+  private emitNonAcpClosedOnce(entry: TrackedAntigravitySession): void {
+    if (!entry.runtimeInstanceId || entry.closedNotified) return;
+    entry.closedNotified = true;
+    if (this.onSessionClosed) {
+      try {
+        this.onSessionClosed(entry.record.sessionId, entry.runtimeInstanceId);
+      } catch {
+        // Ignore callback error.
+      }
+    }
   }
 
   private getAcpDelegateForTransport(transport: AntigravityTransport): HarnessAdapter | undefined {
@@ -807,8 +874,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         createdAt: now,
         updatedAt: now,
       };
-      this.sessions.set(input.sessionId, { record, transport: "connect" });
-      return record;
+      return this.commitNonAcpSession(input.sessionId, record, "connect");
     }
 
     if (await this.hasAgyCli()) {
@@ -851,8 +917,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
         createdAt: now,
         updatedAt: now,
       };
-      this.sessions.set(input.sessionId, { record, transport: "agy-cli" });
-      return record;
+      return this.commitNonAcpSession(input.sessionId, record, "agy-cli");
     }
 
     throw new Error(
@@ -870,12 +935,17 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       }
       const acpDelegate = this.getAcpDelegateForTransport(existing.transport);
       if (!acpDelegate) {
-        return existing.record;
-      }
-      const live = await acpDelegate.runtime.getSessionStatus(input.sessionId);
-      if (live && live.status !== "failed" && live.status !== "cancelled") {
-        existing.record = withAntigravityDeepLink(live);
-        return existing.record;
+        if (existing.record.status !== "failed" && existing.record.status !== "cancelled") {
+          return existing.record;
+        }
+        await this.terminateSession(input.sessionId);
+      } else {
+        const live = await acpDelegate.runtime.getSessionStatus(input.sessionId);
+        if (live && live.status !== "failed" && live.status !== "cancelled") {
+          existing.record = withAntigravityDeepLink(live);
+          return existing.record;
+        }
+        await this.terminateSession(input.sessionId);
       }
     }
 
@@ -963,8 +1033,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       createdAt: now,
       updatedAt: now,
     };
-    this.sessions.set(input.sessionId, { record, transport });
-    return record;
+    return this.commitNonAcpSession(input.sessionId, record, transport);
   }
 
   async forkSession(input: ForkSessionInput): Promise<SessionRecord> {
@@ -1322,13 +1391,15 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
     }
   }
 
-  async steerTurn(sessionId: string, prompt: string): Promise<void> {
+  async steerTurn(sessionId: string, prompt: string): Promise<boolean> {
     const entry = this.sessions.get(sessionId);
-    if (!entry) return;
+    if (!entry) return false;
     const acpDelegate = this.getAcpDelegateForTransport(entry.transport);
     if (acpDelegate?.runtime.steerTurn) {
-      await acpDelegate.runtime.steerTurn(sessionId, prompt);
+      const steered = await acpDelegate.runtime.steerTurn(sessionId, prompt);
+      return steered !== false;
     }
+    return false;
   }
 
   async cancelSession(sessionId: string): Promise<void> {
@@ -1362,6 +1433,7 @@ export class AntigravityL1RuntimeDriver implements RuntimeDriver {
       await acpDelegate.runtime.terminateSession(sessionId);
     } else {
       await this.cancelSession(sessionId);
+      this.emitNonAcpClosedOnce(entry);
     }
     this.sessions.delete(sessionId);
   }

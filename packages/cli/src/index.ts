@@ -718,7 +718,8 @@ export async function runCli(
       staticUiDir,
       inheritHostPermissions: true,
     });
-    daemon.registerBuiltinAdapter(
+    let antigravityWrapped: ReturnType<typeof daemon.registerBuiltinAdapter> | undefined;
+    antigravityWrapped = daemon.registerBuiltinAdapter(
       new AntigravityHarnessAdapter({
         getRuntimeContext: () => daemon.getAntigravityRuntimeContext(),
         harnessStateDir: daemon.paths.harnessStateDir,
@@ -727,6 +728,7 @@ export async function runCli(
         },
         onPermissionRequest: (req, signal) => daemon.routeRuntimePermissionRequest(req, signal),
         onUserInputRequest: (req, signal) => daemon.routeRuntimeUserInputRequest(req, signal),
+        ...daemon.createRuntimeLifecycleHooks(() => antigravityWrapped),
       }),
       "antigravity",
     );
@@ -810,6 +812,12 @@ export async function runCli(
     "run",
     "spawn",
     "send",
+    "get",
+    "history",
+    "switch-agent",
+    "stop",
+    "attach",
+    "detach",
     "fork",
     "branch",
     "wake",
@@ -830,7 +838,20 @@ export async function runCli(
 
   if (BRIDGE_COMMANDS.has(group)) {
     const caller = resolveCallerFromEnv(env, flagStr(flags, "caller")).raw;
-    const callerHeaders = { "X-Plexus-Caller": caller };
+    const nativeHint = !env.PLEXUS_BRIDGE_TASK_ID?.trim()
+      ? (env.ANTIGRAVITY_CONVERSATION_ID?.trim() ||
+          env.CODEX_THREAD_ID?.trim() ||
+          env.CLAUDE_CODE_SESSION_ID?.trim() ||
+          env.ZCODE_SESSION_ID?.trim() ||
+          env.DSH_SESSION_ID?.trim() ||
+          env.KIMI_SESSION_ID?.trim() ||
+          env.OPENCODE_SESSION_ID?.trim() ||
+          undefined)
+      : undefined;
+    const callerHeaders: Record<string, string> = {
+      "X-Plexus-Caller": caller,
+      ...(nativeHint ? { "X-Plexus-Native-Session-Id": nativeHint } : {}),
+    };
 
     if (group === "gc" && env.PLEXUS_BRIDGE_TASK_ID?.trim()) {
       throw new Error("Bridged subagents are not permitted to run gc");
@@ -901,18 +922,26 @@ export async function runCli(
         const waitTimeoutMs = parseDurationMs(flagStr(flags, "wait-timeout"));
         const workspaceModeRaw =
           flagStr(flags, "workspace-mode") ?? (flags.worktree === true ? "worktree" : undefined);
+        const explicitCwd = flagStr(flags, "cwd");
+        const maxInlineRaw = flagStr(flags, "max-inline-chars");
         const payload = {
           ...(harnessId ? { harnessId } : {}),
           prompt,
-          cwd: resolve(flagStr(flags, "cwd") ?? process.cwd()),
+          ...(explicitCwd ? { cwd: resolve(explicitCwd) } : { fallbackCwd: resolve(process.cwd()) }),
           ...(workspaceModeRaw ? { workspaceMode: workspaceModeRaw } : {}),
           caller,
+          ...(flagStr(flags, "owner-host") ? { ownerHost: flagStr(flags, "owner-host") } : {}),
+          ...(flagStr(flags, "owner-session") ? { ownerSessionId: flagStr(flags, "owner-session") } : {}),
           ...(flagStr(flags, "name") ? { name: flagStr(flags, "name") } : {}),
           ...(flagStr(flags, "role") ? { role: flagStr(flags, "role") } : {}),
           ...(flagStr(flags, "tier") ? { tier: flagStr(flags, "tier") as BridgePermissionTier } : {}),
+          ...(flagStr(flags, "permission-policy") ? { permissionPolicy: flagStr(flags, "permission-policy") } : {}),
           ...(flagStr(flags, "model") ? { model: flagStr(flags, "model") } : {}),
           ...(flagStr(flags, "effort") ? { effort: flagStr(flags, "effort") } : {}),
           ...(flagStr(flags, "system") ? { systemPrompt: flagStr(flags, "system") } : {}),
+          ...(flags["no-report"] === true ? { report: false } : flags.report === true ? { report: true } : {}),
+          ...(flagStr(flags, "reply-delivery") ? { replyDelivery: flagStr(flags, "reply-delivery") } : {}),
+          ...(maxInlineRaw !== undefined ? { maxInlineChars: Number(maxInlineRaw) } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(group === "run" && waitTimeoutMs !== undefined ? { waitTimeoutMs } : {}),
         };
@@ -950,13 +979,19 @@ export async function runCli(
       }
       case "send": {
         const ref = positional[1];
-        if (!ref) throw new Error("plexus send requires <taskId|alias> [prompt] [--tier read|work|full]");
+        if (!ref) {
+          throw new Error(
+            "plexus send requires <taskId|alias> [prompt] [--now] [--no-report] [--tier read|work|full] [--permission-policy ...]",
+          );
+        }
         const prompt = readPromptInput(positional.slice(2), flags);
         const tier = flagStr(flags, "tier") as BridgePermissionTier | undefined;
-        if (!prompt && !tier) {
-          throw new Error("plexus send requires a prompt or --tier");
+        const permissionPolicy = flagStr(flags, "permission-policy");
+        if (!prompt && !tier && !permissionPolicy) {
+          throw new Error("plexus send requires a prompt, --tier, or --permission-policy");
         }
         const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const maxInlineRaw = flagStr(flags, "max-inline-chars");
         const res = await apiRequest(
           bridgeTarget,
           "POST",
@@ -965,8 +1000,155 @@ export async function runCli(
             caller,
             ...(prompt ? { prompt } : {}),
             ...(tier ? { tier } : {}),
+            ...(permissionPolicy ? { permissionPolicy } : {}),
+            ...(flags.now === true ? { now: true } : {}),
+            ...(flags["no-report"] === true ? { report: false } : flags.report === true ? { report: true } : {}),
+            ...(flagStr(flags, "reply-delivery") ? { replyDelivery: flagStr(flags, "reply-delivery") } : {}),
+            ...(maxInlineRaw !== undefined ? { maxInlineChars: Number(maxInlineRaw) } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "get": {
+        const ref = positional[1];
+        if (!ref) {
+          throw new Error(
+            "plexus get requires <taskId|alias> [--event-seq <n>] [--reply-offset <n>] [--reply-limit <n>]",
+          );
+        }
+        const qs = new URLSearchParams();
+        qs.set("caller", caller);
+        qs.set("view", "get");
+        if (flagStr(flags, "event-seq")) qs.set("eventSeq", flagStr(flags, "event-seq")!);
+        if (flagStr(flags, "reply-offset")) qs.set("replyOffset", flagStr(flags, "reply-offset")!);
+        if (flagStr(flags, "reply-limit")) qs.set("replyLimit", flagStr(flags, "reply-limit")!);
+        const res = (await apiRequest(
+          bridgeTarget,
+          "GET",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}?${qs.toString()}`,
+          undefined,
+          callerHeaders,
+        )) as { reply?: string };
+        if (flags.raw === true && flags.json !== true) {
+          io.stdout(res.reply ?? "");
+        } else {
+          io.stdout(JSON.stringify(res, null, 2));
+        }
+        return 0;
+      }
+      case "history": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus history requires <taskId|alias> [--before-turn <n>] [--limit <n>]");
+        const qs = new URLSearchParams();
+        qs.set("caller", caller);
+        if (flagStr(flags, "before-turn")) qs.set("beforeTurn", flagStr(flags, "before-turn")!);
+        if (flagStr(flags, "limit")) qs.set("limit", flagStr(flags, "limit")!);
+        const res = await apiRequest(
+          bridgeTarget,
+          "GET",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/history?${qs.toString()}`,
+          undefined,
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "switch-agent": {
+        const ref = positional[1];
+        if (!ref) {
+          throw new Error(
+            "plexus switch-agent requires <taskId|alias> [prompt] [--harness <id>] [--model <ref>] [--effort <lvl>]",
+          );
+        }
+        const prompt = readPromptInput(positional.slice(2), flags);
+        const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const maxInlineRaw = flagStr(flags, "max-inline-chars");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/switch-agent`,
+          {
+            caller,
+            ...(flagStr(flags, "harness") ? { harnessId: flagStr(flags, "harness") } : {}),
+            ...(flagStr(flags, "model") ? { model: flagStr(flags, "model") } : {}),
+            ...(flagStr(flags, "effort") ? { effort: flagStr(flags, "effort") } : {}),
+            ...(flags["no-summarize"] === true ? { summarize: false } : {}),
+            ...(prompt ? { prompt } : {}),
+            ...(flagStr(flags, "tier") ? { tier: flagStr(flags, "tier") as BridgePermissionTier } : {}),
+            ...(flagStr(flags, "permission-policy") ? { permissionPolicy: flagStr(flags, "permission-policy") } : {}),
+            ...(flags["no-report"] === true ? { report: false } : flags.report === true ? { report: true } : {}),
+            ...(flagStr(flags, "reply-delivery") ? { replyDelivery: flagStr(flags, "reply-delivery") } : {}),
+            ...(maxInlineRaw !== undefined ? { maxInlineChars: Number(maxInlineRaw) } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "stop": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus stop requires <taskId|alias> [--no-cascade]");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/stop`,
+          {
+            caller,
+            cascade: flags["no-cascade"] !== true,
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "attach": {
+        const sessionId = flagStr(flags, "session");
+        const harnessId = flagStr(flags, "harness");
+        const nativeSessionId = flagStr(flags, "native-session");
+        if (!sessionId && !(harnessId && nativeSessionId)) {
+          throw new Error(
+            "plexus attach requires either --session <plexusSessionId> or (--harness <id> --native-session <id>)",
+          );
+        }
+        const explicitCwd = flagStr(flags, "cwd");
+        const timeoutMs = parseDurationMs(flagStr(flags, "timeout"));
+        const maxInlineRaw = flagStr(flags, "max-inline-chars");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          "/api/bridge/attach",
+          {
+            caller,
+            ...(flagStr(flags, "owner-host") ? { ownerHost: flagStr(flags, "owner-host") } : {}),
+            ...(flagStr(flags, "owner-session") ? { ownerSessionId: flagStr(flags, "owner-session") } : {}),
+            ...(sessionId ? { sessionId } : {}),
+            ...(harnessId ? { harnessId } : {}),
+            ...(nativeSessionId ? { nativeSessionId } : {}),
+            ...(flagStr(flags, "name") ? { name: flagStr(flags, "name") } : {}),
+            ...(flagStr(flags, "role") ? { role: flagStr(flags, "role") } : {}),
+            ...(explicitCwd ? { cwd: resolve(explicitCwd) } : { fallbackCwd: resolve(process.cwd()) }),
+            ...(flags["no-report"] === true ? { report: false } : flags.report === true ? { report: true } : {}),
+            ...(flagStr(flags, "reply-delivery") ? { replyDelivery: flagStr(flags, "reply-delivery") } : {}),
+            ...(maxInlineRaw !== undefined ? { maxInlineChars: Number(maxInlineRaw) } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          },
+          callerHeaders,
+        );
+        io.stdout(JSON.stringify(res, null, 2));
+        return 0;
+      }
+      case "detach": {
+        const ref = positional[1];
+        if (!ref) throw new Error("plexus detach requires <taskId|alias>");
+        const res = await apiRequest(
+          bridgeTarget,
+          "POST",
+          `/api/bridge/tasks/${encodeURIComponent(ref)}/detach`,
+          { caller },
           callerHeaders,
         );
         io.stdout(JSON.stringify(res, null, 2));
@@ -1578,6 +1760,9 @@ export async function runCli(
         const groupId = flagStr(flags, "group") ?? positional[2];
         if (!groupId) throw new Error("group read requires <groupId>");
         const qs = new URLSearchParams();
+        if (flagStr(flags, "seq")) qs.set("seq", flagStr(flags, "seq")!);
+        if (flagStr(flags, "body-offset")) qs.set("bodyOffset", flagStr(flags, "body-offset")!);
+        if (flagStr(flags, "body-limit")) qs.set("bodyLimit", flagStr(flags, "body-limit")!);
         if (flagStr(flags, "after-seq")) qs.set("afterSeq", flagStr(flags, "after-seq")!);
         if (flagStr(flags, "channel")) qs.set("channel", flagStr(flags, "channel")!);
         if (flagStr(flags, "limit")) qs.set("limit", flagStr(flags, "limit")!);

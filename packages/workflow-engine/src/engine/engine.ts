@@ -645,6 +645,18 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
   }
 
   /**
+   * Scheduler-authoritative cancellation of a single actor's in-flight ask.
+   * Releases `liveNodes` & `activeAsks`, updates journal, and rejects the live deferred ask.
+   */
+  cancelActorActiveAsk(
+    actorCoord: { siteId: string; ordinal: number },
+    reason = "Workflow actor ask cancelled",
+  ): { cancelled: boolean; instance?: InstanceRef } {
+    if (this.runSettled) return { cancelled: false };
+    return this.scheduler.cancelActorLiveAsk(actorCoord, new WorkflowError("Cancelled", reason));
+  }
+
+  /**
    * 确定性的模型侧错误：不结算节点，
    * 整个 run 以 `stopped(provider)` 停下。run 已结算后到达的调用被 `stop` 的 first-wins 忽略。
    */

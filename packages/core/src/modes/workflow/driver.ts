@@ -53,6 +53,10 @@ import type { SessionLaneRegistry } from "../../kernel/session-lane.js";
 import type { OutboxStore } from "../../storage/outbox.js";
 import type { SqliteJournalStore } from "../../storage/sqlite-journal-store.js";
 import { tryMigrateLegacyAntigravityOwnedSession } from "../../runtime/harness-session-isolation.js";
+import {
+  requiresFreshRuntimeProcessAfterError,
+  requiresImmediateProcessTeardownAfterError,
+} from "../../runtime/turn-recovery.js";
 import { resolveOutcomeTotalTokens } from "../../runtime/usage.js";
 import { recordTurnRuntimeEvent } from "../../runtime/turn-utils.js";
 import { TOPIC_GIT_CHECKPOINT } from "../../workspace/git-checkpoint.js";
@@ -532,6 +536,9 @@ interface DriverSessionEntry {
   completedTurns: number;
   resumedNativeSession?: boolean;
   runtimeGeneration: number;
+  fullPromptSentInRuntimeGen?: number;
+  needsRuntimeReacquire?: boolean;
+  pendingIdleSwitchPromise?: Promise<void>;
 }
 
 export class PlexusWorkflowDriver implements WorkflowDriver {
@@ -1619,6 +1626,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         completedTurns: 0,
         resumedNativeSession,
         runtimeGeneration: 0,
+        fullPromptSentInRuntimeGen: undefined,
       });
 
       this.opts.journal.upsertDriverSession({
@@ -1736,10 +1744,97 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
   }
 
   /**
+   * Cancels an active workflow actor's in-flight ask atomically across logical session `S`,
+   * physical runtime alias `R`, `dwf_driver_session`, and adapter runtime.
+   */
+  async cancelActorActiveAsk(actorCoord: {
+    siteId: string;
+    ordinal: number;
+    alreadyCancelledInEngine?: boolean;
+  }): Promise<{ ok: boolean; handled: boolean; cancelledActiveAsk: boolean; sessionId?: string }> {
+    let matchedSessionId: string | undefined;
+    for (const [sessionId, info] of this.sessionAdapters.entries()) {
+      if (info.actor.siteId === actorCoord.siteId && info.actor.ordinal === actorCoord.ordinal) {
+        matchedSessionId = sessionId;
+        break;
+      }
+    }
+
+    let activeAttempt: AskAttemptState | undefined;
+    for (const attempt of this.activeAsks.values()) {
+      if (
+        !attempt.settled &&
+        attempt.actor.siteId === actorCoord.siteId &&
+        attempt.actor.ordinal === actorCoord.ordinal
+      ) {
+        activeAttempt = attempt;
+        matchedSessionId = attempt.session.id;
+        break;
+      }
+    }
+
+    const info = matchedSessionId ? this.sessionAdapters.get(matchedSessionId) : undefined;
+    if (activeAttempt) {
+      this.cancelAsk(activeAttempt.instance);
+    }
+    if (info) {
+      await info.adapter.runtime.cancelSession(info.runtimeSessionId).catch(() => {});
+      if (info.runtimeSessionId !== matchedSessionId && this.opts.sessions.get(info.runtimeSessionId)) {
+        this.opts.sessions.updateStatus(info.runtimeSessionId, "cancelled");
+      }
+    }
+    if (matchedSessionId) {
+      const driverRow = this.opts.journal.getDriverSession(
+        this.opts.runId,
+        actorCoord.siteId,
+        actorCoord.ordinal,
+      );
+      if (driverRow) {
+        this.opts.journal.upsertDriverSession({
+          ...driverRow,
+          status: "cancelled",
+          updatedAt: Date.now(),
+        });
+      }
+      if (this.opts.sessions.get(matchedSessionId)) {
+        this.setSessionStatus(matchedSessionId, "cancelled");
+      }
+    }
+    return {
+      ok: true,
+      handled: Boolean(activeAttempt || matchedSessionId || actorCoord.alreadyCancelledInEngine),
+      cancelledActiveAsk: Boolean(activeAttempt || actorCoord.alreadyCancelledInEngine),
+      ...(matchedSessionId ? { sessionId: matchedSessionId } : {}),
+    };
+  }
+
+  private async spawnActorFreshRuntime(
+    sessionId: string,
+    info: DriverSessionEntry,
+    next: { adapter: HarnessAdapter; target: ModelTarget; canonicalModel: string },
+  ): Promise<SessionRecord> {
+    const effectivePermission =
+      this.opts.permissionPolicy === "full-auto" ? "workspace-exec" : "workspace-write";
+    return await next.adapter.runtime.spawnSession({
+      sessionId,
+      cwd: this.opts.cwd,
+      modelTarget: next.target,
+      systemPrompt: info.actorSystemPrompt,
+      permission: effectivePermission,
+      ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
+      disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
+      parentSessionId: this.opts.runId,
+      role: info.actorName,
+    });
+  }
+
+  /**
    * Switches a workflow actor's runtime & model cleanly. If an ask is currently in-flight for
    * `(actorCoord.siteId, actorCoord.ordinal)`, cancels the old turn, rolls back touched files,
    * cleans Plexus-owned native session state, spawns on the new model, and seamlessly restarts
    * that ask inside `driveAskLoop` with zero skipped nodes.
+   * For an idle actor with a live session entry, spawns the target runtime BEFORE committing
+   * journal/session updates so spawn failures never desynchronize journal from runtime.
    */
   async switchActorRuntime(
     actorCoord: { siteId: string; ordinal: number },
@@ -1747,7 +1842,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     hooks?: {
       cleanupOwnedNativeArtifacts?: PendingActorModelSwitch["cleanupOwnedNativeArtifacts"];
     },
-  ): Promise<{ switchedActiveAsk: boolean; sessionId?: string }> {
+  ): Promise<{ switchedActiveAsk: boolean; sessionId?: string; journalUpdated: boolean }> {
     let matchedSessionId: string | undefined;
     for (const [sessionId, info] of this.sessionAdapters.entries()) {
       if (info.actor.siteId === actorCoord.siteId && info.actor.ordinal === actorCoord.ordinal) {
@@ -1781,6 +1876,38 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         canonicalModel: next.canonicalModel,
         cleanupOwnedNativeArtifacts: hooks?.cleanupOwnedNativeArtifacts,
       };
+      // Commit journal actor/driver target immediately so any concurrent auto-fallback sees manual switch C in CAS.
+      const commitManualTarget = () => {
+        const actorRow = this.opts.journal.getActor(
+          this.opts.runId,
+          actorCoord.siteId,
+          actorCoord.ordinal,
+        );
+        if (actorRow) {
+          this.opts.journal.putActor({
+            ...actorRow,
+            resolvedModel: next.canonicalModel,
+          });
+        }
+        const driverRow = this.opts.journal.getDriverSession(
+          this.opts.runId,
+          actorCoord.siteId,
+          actorCoord.ordinal,
+        );
+        if (driverRow) {
+          this.opts.journal.upsertDriverSession({
+            ...driverRow,
+            harnessId: next.adapter.runtime.harnessId,
+            resolvedModel: next.canonicalModel,
+            updatedAt: Date.now(),
+          });
+        }
+      };
+      if (this.opts.runInTransaction) {
+        this.opts.runInTransaction(commitManualTarget);
+      } else {
+        commitManualTarget();
+      }
       // Clear any pending escalation & flip actor/node immediately into running/working state.
       this.dismissActiveEscalation(activeAttempt, "Model/runtime switched");
       this.opts.sink.askExecuting(activeAttempt.instance);
@@ -1795,60 +1922,173 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       if (info) {
         await info.adapter.runtime.cancelSession(info.runtimeSessionId).catch(() => {});
       }
-      return { switchedActiveAsk: true, sessionId: activeAttempt.session.id };
+      return { switchedActiveAsk: true, sessionId: activeAttempt.session.id, journalUpdated: true };
     }
 
     if (matchedSessionId) {
       const info = this.sessionAdapters.get(matchedSessionId);
-      const sessionMeta = this.opts.sessions.getWithMetadata(matchedSessionId);
       if (info) {
-        if (info.adapter.runtime.terminateSession) {
-          await Promise.resolve(info.adapter.runtime.terminateSession(info.runtimeSessionId)).catch(
-            () => {},
-          );
+        while (info.pendingIdleSwitchPromise) {
+          await info.pendingIdleSwitchPromise.catch(() => {});
         }
-        hooks?.cleanupOwnedNativeArtifacts?.(
-          info.adapter.runtime.harnessId,
-          sessionMeta?.session.nativeSessionId,
-          sessionMeta?.metadata.plexusOwnedNativeSession === true,
-        );
-        this.opts.sessions.clearNativeSession(matchedSessionId);
-        info.adapter = next.adapter;
-        info.canonicalModel = next.canonicalModel;
-        info.resolvedTarget = next.target;
-        info.resumedNativeSession = false;
-        info.completedTurns = 0;
-        info.runtimeGeneration += 1;
-        info.triedModels.add(next.canonicalModel);
-      }
-      if (sessionMeta) {
-        const updatedRecord: SessionRecord = {
-          ...sessionMeta.session,
-          harnessId: next.adapter.runtime.harnessId,
-          runtimeTier: next.adapter.runtime.tier,
-          modelTarget: next.target,
-          nativeSessionId: undefined,
-          status: "idle",
-          updatedAt: Date.now(),
-        };
-        this.opts.sessions.upsert(updatedRecord, {
-          mode: sessionMeta.mode,
-          scopeId: sessionMeta.scopeId,
-          metadata: {
-            ...sessionMeta.metadata,
-            plexusOwnedNativeSession: false,
-          },
-        });
-        this.opts.bus.publish({
-          scope: sessionMeta.scopeId,
-          type: "session.updated",
-          senderId: matchedSessionId,
-          payload: { session: updatedRecord },
-        });
+        const idleSwitchTask = (async () => {
+          const prevCanonical = info.canonicalModel;
+          const prevHarnessId = info.adapter.runtime.harnessId;
+          const prevRuntimeSessionId = info.runtimeSessionId;
+          const sessionMeta = this.opts.sessions.getWithMetadata(matchedSessionId);
+
+          if (info.adapter.runtime.terminateSession) {
+            await Promise.resolve(info.adapter.runtime.terminateSession(prevRuntimeSessionId)).catch(
+              () => {},
+            );
+          }
+          // Mark reacquire needed WITHOUT yet clearing A's nativeSessionId or artifacts so
+          // a failed spawn on B leaves A's history and journal completely intact.
+          info.needsRuntimeReacquire = true;
+
+          const spawned = await this.spawnActorFreshRuntime(matchedSessionId, info, next);
+          if (this.disposing) {
+            if (next.adapter.runtime.terminateSession) {
+              await Promise.resolve(next.adapter.runtime.terminateSession(spawned.sessionId)).catch(
+                () => {},
+              );
+            }
+            throw new WorkflowError(
+              "Interrupted",
+              `Workflow driver disposed while switching idle actor "${matchedSessionId}"`,
+            );
+          }
+
+          hooks?.cleanupOwnedNativeArtifacts?.(
+            prevHarnessId,
+            sessionMeta?.session.nativeSessionId,
+            sessionMeta?.metadata.plexusOwnedNativeSession === true,
+          );
+
+          const existingSeed = isPendingCheckpointSeed(sessionMeta?.metadata.pendingCheckpointSeed)
+            ? sessionMeta.metadata.pendingCheckpointSeed
+            : undefined;
+          let nextCheckpointSeed: PendingCheckpointSeed | undefined = existingSeed;
+          if (!nextCheckpointSeed) {
+            const settled = this.inspectActorSettledHistory(info.actor, info.seed);
+            if (settled.hasSettledHistory) {
+              const built = buildActorCheckpointSeed({
+                journal: this.opts.journal,
+                transcripts: this.opts.transcripts,
+                runId: this.opts.runId,
+                actor: info.actor,
+                actorName: info.actorName,
+                sourceSessionId: matchedSessionId,
+                allowTranscriptSlice: true,
+              });
+              if (built.ok && built.hasPayload) {
+                nextCheckpointSeed = built.seed;
+              }
+            }
+          }
+
+          const now = Date.now();
+          const idleSpawned: SessionRecord = {
+            ...spawned,
+            status: "idle",
+            updatedAt: now,
+          };
+          const mergedMeta = mergePreservedLogicalSessionMetadata(sessionMeta?.metadata, {
+            actorSiteId: info.actor.siteId,
+            actorOrdinal: info.actor.ordinal,
+            plexusOwnedNativeSession: true,
+            switchedFromModel: prevCanonical,
+            ...(nextCheckpointSeed ? { pendingCheckpointSeed: nextCheckpointSeed } : {}),
+          });
+          delete mergedMeta.activeRuntimeSessionId;
+
+          const commitIdleSwitch = () => {
+            this.opts.sessions.clearNativeSession(matchedSessionId);
+            this.opts.sessions.upsert(idleSpawned, {
+              mode: "workflow",
+              scopeId: `run:${this.opts.runId}`,
+              metadata: mergedMeta,
+            });
+            this.opts.journal.upsertDriverSession({
+              runId: this.opts.runId,
+              siteId: info.actor.siteId,
+              ordinal: info.actor.ordinal,
+              sessionId: matchedSessionId,
+              harnessId: next.adapter.runtime.harnessId,
+              resolvedModel: next.canonicalModel,
+              status: "idle",
+              updatedAt: now,
+            });
+            const actorRow = this.opts.journal.getActor(
+              this.opts.runId,
+              info.actor.siteId,
+              info.actor.ordinal,
+            );
+            if (actorRow) {
+              this.opts.journal.putActor({
+                ...actorRow,
+                resolvedModel: next.canonicalModel,
+              });
+            }
+          };
+          if (this.opts.runInTransaction) {
+            this.opts.runInTransaction(commitIdleSwitch);
+          } else {
+            commitIdleSwitch();
+          }
+
+          info.adapter = next.adapter;
+          info.runtimeSessionId = spawned.sessionId;
+          info.canonicalModel = next.canonicalModel;
+          info.resolvedTarget = next.target;
+          info.resumedNativeSession = false;
+          info.needsRuntimeReacquire = false;
+          info.completedTurns = 0;
+          info.runtimeGeneration += 1;
+          info.fullPromptSentInRuntimeGen = undefined;
+          info.triedModels.add(next.canonicalModel);
+          this.opts.turnRollback?.registerAlias(spawned.sessionId, matchedSessionId);
+
+          this.opts.transcripts?.append(
+            {
+              sessionId: matchedSessionId,
+              timestamp: now,
+              kind: "system_notice",
+              code: "model_switched",
+              message: `Switched actor model/runtime: ${prevCanonical} -> ${next.canonicalModel}`,
+              metadata: {
+                fromModel: prevCanonical,
+                toModel: next.canonicalModel,
+                idleSwitch: true,
+                checkpointSeeded: Boolean(nextCheckpointSeed),
+              },
+            },
+            { scopeId: `run:${this.opts.runId}` },
+          );
+          this.opts.bus.publish({
+            scope: `run:${this.opts.runId}`,
+            type: "session.updated",
+            senderId: matchedSessionId,
+            payload: { session: idleSpawned },
+          });
+        })();
+        info.pendingIdleSwitchPromise = idleSwitchTask;
+        try {
+          await idleSwitchTask;
+        } finally {
+          if (info.pendingIdleSwitchPromise === idleSwitchTask) {
+            info.pendingIdleSwitchPromise = undefined;
+          }
+        }
+        return { switchedActiveAsk: false, sessionId: matchedSessionId, journalUpdated: true };
       }
     }
 
-    return { switchedActiveAsk: false, ...(matchedSessionId ? { sessionId: matchedSessionId } : {}) };
+    return {
+      switchedActiveAsk: false,
+      ...(matchedSessionId ? { sessionId: matchedSessionId } : {}),
+      journalUpdated: false,
+    };
   }
 
   private async performActorModelSwitch(
@@ -1880,19 +2120,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     );
     this.opts.sessions.clearNativeSession(state.session.id);
 
-    const effectivePermission =
-      this.opts.permissionPolicy === "full-auto" ? "workspace-exec" : "workspace-write";
-    const spawned = await req.adapter.runtime.spawnSession({
-      sessionId: state.session.id,
-      cwd: this.opts.cwd,
-      modelTarget: req.target,
-      systemPrompt: info.actorSystemPrompt,
-      permission: effectivePermission,
-      ...(this.opts.permissionPolicy ? { permissionPolicy: this.opts.permissionPolicy } : {}),
-      disallowedTools: [...DEFAULT_DISALLOWED_TOOLS, ...(this.opts.disallowedTools ?? [])],
-      parentSessionId: this.opts.runId,
-      role: info.actorName,
-    });
+    const spawned = await this.spawnActorFreshRuntime(state.session.id, info, req);
     if (this.disposing || state.settled) {
       if (req.adapter.runtime.terminateSession) {
         await Promise.resolve(req.adapter.runtime.terminateSession(spawned.sessionId)).catch(
@@ -1902,13 +2130,37 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       return;
     }
 
+    const existingSeed = isPendingCheckpointSeed(prevMeta?.metadata.pendingCheckpointSeed)
+      ? prevMeta.metadata.pendingCheckpointSeed
+      : undefined;
+    let nextCheckpointSeed: PendingCheckpointSeed | undefined = existingSeed;
+    if (!nextCheckpointSeed) {
+      const settled = this.inspectActorSettledHistory(info.actor, info.seed);
+      if (settled.hasSettledHistory) {
+        const built = buildActorCheckpointSeed({
+          journal: this.opts.journal,
+          transcripts: this.opts.transcripts,
+          runId: this.opts.runId,
+          actor: info.actor,
+          actorName: info.actorName,
+          sourceSessionId: state.session.id,
+          allowTranscriptSlice: true,
+        });
+        if (built.ok && built.hasPayload) {
+          nextCheckpointSeed = built.seed;
+        }
+      }
+    }
+
     info.adapter = req.adapter;
     info.runtimeSessionId = spawned.sessionId;
     info.canonicalModel = req.canonicalModel;
     info.resolvedTarget = req.target;
     info.resumedNativeSession = false;
+    info.needsRuntimeReacquire = false;
     info.completedTurns = 0;
     info.runtimeGeneration += 1;
+    info.fullPromptSentInRuntimeGen = undefined;
     info.triedModels.add(req.canonicalModel);
     this.opts.turnRollback?.registerAlias(spawned.sessionId, state.session.id);
 
@@ -1917,15 +2169,19 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       status: "running",
       updatedAt: Date.now(),
     };
+    const mergedMeta = mergePreservedLogicalSessionMetadata(prevMeta?.metadata, {
+      actorSiteId: info.actor.siteId,
+      actorOrdinal: info.actor.ordinal,
+      plexusOwnedNativeSession: true,
+      switchedFromModel: prevCanonical,
+      ...(nextCheckpointSeed ? { pendingCheckpointSeed: nextCheckpointSeed } : {}),
+    });
+    delete mergedMeta.activeRuntimeSessionId;
+
     this.opts.sessions.upsert(activeSpawned, {
       mode: "workflow",
       scopeId: `run:${this.opts.runId}`,
-      metadata: mergePreservedLogicalSessionMetadata(prevMeta?.metadata, {
-        actorSiteId: info.actor.siteId,
-        actorOrdinal: info.actor.ordinal,
-        plexusOwnedNativeSession: true,
-        switchedFromModel: prevCanonical,
-      }),
+      metadata: mergedMeta,
     });
     this.opts.journal.upsertDriverSession({
       runId: this.opts.runId,
@@ -1988,9 +2244,13 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
     reason: string,
   ): Promise<void> {
     if (info.adapter.runtime.terminateSession) {
-      await Promise.resolve(info.adapter.runtime.terminateSession(info.runtimeSessionId)).catch(
-        () => {},
-      );
+      if (requiresImmediateProcessTeardownAfterError(reason as RuntimeErrorKind)) {
+        await Promise.resolve(info.adapter.runtime.terminateSession(info.runtimeSessionId));
+      } else {
+        await Promise.resolve(info.adapter.runtime.terminateSession(info.runtimeSessionId)).catch(
+          () => {},
+        );
+      }
     }
 
     const acquired = await this.acquireActorRuntimeSession({
@@ -2021,7 +2281,9 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
 
     info.runtimeSessionId = rebuilt.sessionId;
     info.resumedNativeSession = resumedNative;
+    info.needsRuntimeReacquire = false;
     info.runtimeGeneration += 1;
+    info.fullPromptSentInRuntimeGen = undefined;
     this.opts.turnRollback?.registerAlias(rebuilt.sessionId, state.session.id);
 
     const prevMeta = this.opts.sessions.getWithMetadata(state.session.id)?.metadata;
@@ -2030,15 +2292,18 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       status: "running",
       updatedAt: Date.now(),
     };
+    const nextMeta = mergePreservedLogicalSessionMetadata(prevMeta, {
+      actorSiteId: info.actor.siteId,
+      actorOrdinal: info.actor.ordinal,
+      plexusOwnedNativeSession: acquired.plexusOwnedNativeSession,
+      ...(acquired.extraMetadata ?? {}),
+    });
+    delete nextMeta.activeRuntimeSessionId;
+
     this.opts.sessions.upsert(activeRecord, {
       mode: "workflow",
       scopeId: `run:${this.opts.runId}`,
-      metadata: mergePreservedLogicalSessionMetadata(prevMeta, {
-        actorSiteId: info.actor.siteId,
-        actorOrdinal: info.actor.ordinal,
-        plexusOwnedNativeSession: acquired.plexusOwnedNativeSession,
-        ...(acquired.extraMetadata ?? {}),
-      }),
+      metadata: nextMeta,
     });
     this.opts.journal.upsertDriverSession({
       runId: this.opts.runId,
@@ -2415,6 +2680,25 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       return true;
     };
 
+    // Serialize against any in-flight idle actor switch before starting P2 so we never race spawnSession.
+    while (info.pendingIdleSwitchPromise) {
+      await info.pendingIdleSwitchPromise.catch(() => {});
+    }
+    if (info.needsRuntimeReacquire && !this.disposing && !state.settled && !state.abortController.signal.aborted) {
+      try {
+        await this.rebuildActorRuntimeSession(state, info, transcriptTurnIdx, "unavailable");
+      } catch (reacquireErr) {
+        const classified = classifyRuntimeError(reacquireErr);
+        pendingSwitchFailure = {
+          status: "failed",
+          text: "",
+          error: classified.message,
+          errorClass: classified.kind,
+          runtimeError: classified,
+        };
+      }
+    }
+
     while (!this.disposing && !state.settled && !state.abortController.signal.aborted) {
       this.opts.sink.askExecuting(state.instance);
       if (!restoredProgressEmitted && priorProgress.turn > 0) {
@@ -2455,14 +2739,21 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       const shouldInjectCheckpointSeed = Boolean(
         activePendingSeed && !alreadyInjectedInCurrentRuntime,
       );
-      // While an unconsumed checkpoint seed has not yet been injected into the current live
-      // runtime process, NEVER collapse into compact retry: the fresh native session must
-      // receive the full checkpoint + task prompt.
+      // Decouple "native session has prior history" from "current ask prompt was accepted by the
+      // live runtime": BOTH zero-based fresh spawns (`fullPromptSentInRuntimeGen === undefined`)
+      // AND resumed sessions whose current ask previously failed with zero-output `auth`/`usage_limit`
+      // (`awaitingFullPromptDelivery === true`) MUST disable compact retry & `retryLastTurn()` and
+      // dispatch full `baseTaskPrompt` via `sendTurn()`.
+      const hasAcceptedCurrentTaskOnLiveRuntime =
+        (Boolean(info.resumedNativeSession) ||
+          (info.fullPromptSentInRuntimeGen !== undefined &&
+            info.fullPromptSentInRuntimeGen === info.runtimeGeneration)) &&
+        retried?.awaitingFullPromptDelivery !== true;
       const useCompactRetry = Boolean(
         !shouldInjectCheckpointSeed &&
+          hasAcceptedCurrentTaskOnLiveRuntime &&
           retried &&
           hasLiveNativeSession &&
-          (info.resumedNativeSession || sameLoopAttempt > 0) &&
           (retried.entry.text.startsWith(WORKFLOW_RESUMED_HEADER) ||
             (retried.entry.retryCount ?? 0) >= 2),
       );
@@ -2520,6 +2811,8 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       const turnStartedAt = Date.now();
       let latestTool: { name: string; target?: string } | undefined;
       let turnToolCalls = 0;
+      let turnStreamedToken = false;
+      let turnReasoningLen = 0;
       let turnReportedTokens = 0;
       let turnObservedRequests = 0;
 
@@ -2561,7 +2854,10 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
 
       const dispatchTurn = async () => {
         const dispatchFn =
-          retried && info.adapter.runtime.retryLastTurn
+          retried &&
+          hasAcceptedCurrentTaskOnLiveRuntime &&
+          !shouldInjectCheckpointSeed &&
+          info.adapter.runtime.retryLastTurn
             ? info.adapter.runtime.retryLastTurn.bind(info.adapter.runtime)
             : info.adapter.runtime.sendTurn.bind(info.adapter.runtime);
         const send = () => {
@@ -2577,7 +2873,17 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
               signal: state.abortController.signal,
             },
             (evt) => {
-              if (evt.kind === "tool_start") {
+              if (evt.kind === "token") {
+                turnStreamedToken = true;
+              } else if (evt.kind === "reasoning") {
+                const rDelta =
+                  typeof evt.data.delta === "string"
+                    ? evt.data.delta
+                    : typeof evt.data.text === "string"
+                      ? evt.data.text
+                      : "";
+                turnReasoningLen += rDelta.length;
+              } else if (evt.kind === "tool_start") {
                 toolCalls += 1;
                 turnToolCalls += 1;
                 const toolName = String(evt.data.toolName ?? "tool");
@@ -2769,6 +3075,31 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           outcome.errorClass ??
           outcome.runtimeError?.kind ??
           classifyRuntimeError(outcome.error ?? "Adapter turn failed").kind;
+        const hadVerifiableHostReceipt =
+          turnStreamedToken ||
+          turnToolCalls > 0 ||
+          turnReasoningLen > 0 ||
+          (outcome.toolCallCount ?? 0) > 0 ||
+          Boolean(outcome.lastReasoning?.trim()) ||
+          Boolean(outcome.text?.trim());
+        if (!hadVerifiableHostReceipt && requiresImmediateProcessTeardownAfterError(errKind)) {
+          this.opts.transcripts?.setUserMessageAwaitingFullPromptDelivery(
+            state.session.id,
+            activeTurnIndex,
+            true,
+          );
+        } else {
+          if (retried?.awaitingFullPromptDelivery === true) {
+            this.opts.transcripts?.setUserMessageAwaitingFullPromptDelivery(
+              state.session.id,
+              activeTurnIndex,
+              false,
+            );
+          }
+          if (!useCompactRetry) {
+            info.fullPromptSentInRuntimeGen = info.runtimeGeneration;
+          }
+        }
         // Pausable provider stops park the session in `"waiting"` (not terminally `"failed"`)
         // so lossless resume preserves transient provider retries without triggering stale-failed resets.
         this.setSessionStatus(
@@ -2821,7 +3152,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
                   }
                   // Adapter self-aborted during rebuild while the workflow ask is still active:
                   // never silently exit and strand the scheduler, and never issue a bogus
-                  // `session_not_found` stopToken (preserving any pendingCheckpointSeed) (G2-R3-02).
+                  // `session_not_found` stopToken (preserving any pendingCheckpointSeed).
                   this.setSessionStatus(state.session.id, "waiting");
                   finalStopErr = new WorkflowError("ProviderStop", classified.message, {
                     providerStop: {
@@ -2853,7 +3184,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
                   );
                 } else {
                   // Preserve true provider error kind (auth / usage_limit / transient / content_blocked /
-                  // unavailable) without issuing a bogus session_not_found stopToken (G2-R2-05).
+                  // unavailable) without issuing a bogus session_not_found stopToken.
                   const normalizedKind: RuntimeErrorKind =
                     classified.kind === "fatal" ? "unavailable" : classified.kind;
                   this.setSessionStatus(
@@ -2954,6 +3285,20 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           : undefined;
 
         if (candidateFallback) {
+          const expectedRuntimeGen = info.runtimeGeneration;
+          const expectedCanonicalModel = info.canonicalModel;
+          const expectedRuntimeSessionId = info.runtimeSessionId;
+          const expectedAbortController = state.abortController;
+          const isFallbackStillAuthorized = (): boolean =>
+            !this.disposing &&
+            !state.settled &&
+            !state.pendingModelSwitch &&
+            state.abortController === expectedAbortController &&
+            !expectedAbortController.signal.aborted &&
+            info.runtimeGeneration === expectedRuntimeGen &&
+            info.canonicalModel === expectedCanonicalModel &&
+            info.runtimeSessionId === expectedRuntimeSessionId;
+
           try {
             info.triedModels.add(candidateFallback.trim());
             const nextTarget = await resolveOwningAdapterAndTarget({
@@ -2961,6 +3306,12 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
               adapters: this.opts.adapters,
               providers: this.opts.providers,
             });
+            if (!isFallbackStillAuthorized()) {
+              if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+                continue;
+              }
+              return;
+            }
             const policy = this.opts.getHandoffPolicy?.();
             const handoff = buildContextHandoff({
               fromSessionId: info.runtimeSessionId,
@@ -3001,11 +3352,14 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
               parentSessionId: this.opts.runId,
               role: info.actorName,
             });
-            if (this.disposing || state.abortController.signal.aborted) {
+            if (!isFallbackStillAuthorized()) {
               if (nextTarget.adapter.runtime.terminateSession) {
                 await Promise.resolve(
                   nextTarget.adapter.runtime.terminateSession(spawnedReplacement.sessionId),
                 ).catch(() => {});
+              }
+              if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+                continue;
               }
               return;
             }
@@ -3014,21 +3368,126 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
                 info.adapter.runtime.terminateSession(prevRuntimeSessionId),
               ).catch(() => {});
             }
+            if (!isFallbackStillAuthorized()) {
+              if (nextTarget.adapter.runtime.terminateSession) {
+                await Promise.resolve(
+                  nextTarget.adapter.runtime.terminateSession(spawnedReplacement.sessionId),
+                ).catch(() => {});
+              }
+              if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+                continue;
+              }
+              return;
+            }
+
+            const now = Date.now();
+            const commitFallbackOwnership = (): boolean => {
+              if (!isFallbackStillAuthorized()) return false;
+              const currentActorRow = this.opts.journal.getActor(
+                this.opts.runId,
+                info.actor.siteId,
+                info.actor.ordinal,
+              );
+              const currentDriverRow = this.opts.journal.getDriverSession(
+                this.opts.runId,
+                info.actor.siteId,
+                info.actor.ordinal,
+              );
+              if (
+                (currentActorRow?.resolvedModel &&
+                  currentActorRow.resolvedModel !== expectedCanonicalModel) ||
+                (currentDriverRow?.resolvedModel &&
+                  currentDriverRow.resolvedModel !== expectedCanonicalModel)
+              ) {
+                return false;
+              }
+              const logicalPrev = this.opts.sessions.getWithMetadata(state.session.id);
+              this.opts.sessions.clearNativeSession(state.session.id);
+              const logicalUpdated: SessionRecord = {
+                ...(logicalPrev?.session ?? spawnedReplacement),
+                sessionId: state.session.id,
+                harnessId: nextTarget.adapter.runtime.harnessId,
+                runtimeTier: nextTarget.adapter.runtime.tier,
+                modelTarget: nextTarget.target,
+                ...(spawnedReplacement.nativeSessionId
+                  ? { nativeSessionId: spawnedReplacement.nativeSessionId }
+                  : { nativeSessionId: undefined }),
+                ...(spawnedReplacement.nativeDeepLink
+                  ? { nativeDeepLink: spawnedReplacement.nativeDeepLink }
+                  : {}),
+                status: "running",
+                updatedAt: now,
+              };
+              const logicalMeta = mergePreservedLogicalSessionMetadata(logicalPrev?.metadata, {
+                actorSiteId: info.actor.siteId,
+                actorOrdinal: info.actor.ordinal,
+                plexusOwnedNativeSession: true,
+                activeRuntimeSessionId: spawnedReplacement.sessionId,
+                switchedFromModel: expectedCanonicalModel,
+              });
+              this.opts.sessions.upsert(logicalUpdated, {
+                mode: "workflow",
+                scopeId: `run:${this.opts.runId}`,
+                metadata: logicalMeta,
+              });
+              this.opts.sessions.upsert(spawnedReplacement, {
+                mode: "workflow",
+                scopeId: `run:${this.opts.runId}`,
+                metadata: {
+                  logicalSessionId: state.session.id,
+                  handoffFromSessionId: prevRuntimeSessionId,
+                  actorSiteId: info.actor.siteId,
+                  actorOrdinal: info.actor.ordinal,
+                  plexusOwnedNativeSession: true,
+                },
+              });
+              this.opts.journal.upsertDriverSession({
+                runId: this.opts.runId,
+                siteId: info.actor.siteId,
+                ordinal: info.actor.ordinal,
+                sessionId: state.session.id,
+                harnessId: nextTarget.adapter.runtime.harnessId,
+                resolvedModel: nextTarget.canonicalModel,
+                status: "running",
+                updatedAt: now,
+              });
+              if (currentActorRow) {
+                this.opts.journal.putActor({
+                  ...currentActorRow,
+                  resolvedModel: nextTarget.canonicalModel,
+                });
+              }
+              return true;
+            };
+
+            const committed = this.opts.runInTransaction
+              ? this.opts.runInTransaction(commitFallbackOwnership)
+              : commitFallbackOwnership();
+
+            if (!committed) {
+              if (nextTarget.adapter.runtime.terminateSession) {
+                await Promise.resolve(
+                  nextTarget.adapter.runtime.terminateSession(spawnedReplacement.sessionId),
+                ).catch(() => {});
+              }
+              if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+                continue;
+              }
+              return;
+            }
+
             info.adapter = nextTarget.adapter;
             info.runtimeSessionId = spawnedReplacement.sessionId;
             info.canonicalModel = nextTarget.canonicalModel;
             info.resolvedTarget = nextTarget.target;
+            info.resumedNativeSession = false;
+            info.needsRuntimeReacquire = false;
             info.completedTurns = 0;
+            info.runtimeGeneration += 1;
+            info.fullPromptSentInRuntimeGen = undefined;
             info.triedModels.add(nextTarget.canonicalModel);
             this.opts.turnRollback?.registerAlias(spawnedReplacement.sessionId, state.session.id);
-            this.opts.sessions.upsert(spawnedReplacement, {
-              mode: "workflow",
-              scopeId: `run:${this.opts.runId}`,
-              metadata: {
-                logicalSessionId: state.session.id,
-                handoffFromSessionId: prevRuntimeSessionId,
-              },
-            });
+
             this.opts.bus.publish({
               scope: `run:${this.opts.runId}`,
               type: "session.handoff",
@@ -3039,9 +3498,21 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
                 handoff: handoff as unknown as Record<string, unknown>,
               },
             });
+            const latestLogical = this.opts.sessions.get(state.session.id);
+            if (latestLogical) {
+              this.opts.bus.publish({
+                scope: `run:${this.opts.runId}`,
+                type: "session.updated",
+                senderId: state.session.id,
+                payload: { session: latestLogical },
+              });
+            }
             nextPrompt = `${renderContextHandoffPrompt(handoff)}\n\nResume and complete this task:\n${nextPrompt}`;
             continue;
           } catch {
+            if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+              continue;
+            }
             // Fall through cleanly to ProviderStop or askFailed when fallback cannot initialize.
           }
         }
@@ -3142,8 +3613,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           this.emit({ type: "escalation-resolved", qid: raised.qid, answer });
           const trimmedAnswer = answer.trim();
           const shouldRebuildProcess =
-            prevPaused !== undefined &&
-            (prevPaused.errKind === "transient" || prevPaused.errKind === "unavailable");
+            prevPaused !== undefined && requiresFreshRuntimeProcessAfterError(prevPaused.errKind);
           if (shouldRebuildProcess && !this.disposing && !state.settled) {
             try {
               await this.rebuildActorRuntimeSession(
@@ -3158,9 +3628,13 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
                   this.drainAllPausedToStopRun(rebuildErr, state);
                   return;
                 }
-                const errReason = rebuildErr.providerStop?.kind ?? "other";
+                const errReason =
+                  rebuildErr.providerStop?.kind === "session_not_found"
+                    ? "session_not_found"
+                    : ((rebuildErr.providerStop?.reason as RuntimeErrorKind | undefined) ??
+                      "unavailable");
                 state.pausedOnProvider = {
-                  errKind: errReason === "session_not_found" ? "session_not_found" : "unavailable",
+                  errKind: errReason,
                   error: rebuildErr.message,
                   stopErr: rebuildErr,
                 };
@@ -3188,6 +3662,9 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
           continue;
         }
 
+        if (await tryApplyPendingModelSwitch(activeTurnIndex)) {
+          continue;
+        }
         if (this.disposing || state.abortController.signal.aborted) {
           return;
         }
@@ -3198,6 +3675,15 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
         );
         return;
       }
+
+      if (retried?.awaitingFullPromptDelivery === true) {
+        this.opts.transcripts?.setUserMessageAwaitingFullPromptDelivery(
+          state.session.id,
+          activeTurnIndex,
+          false,
+        );
+      }
+      info.fullPromptSentInRuntimeGen = info.runtimeGeneration;
 
       info.recentMessages.push({ role: "user", text: nextPrompt });
       if (outcome.text) {
@@ -3212,7 +3698,7 @@ export class PlexusWorkflowDriver implements WorkflowDriver {
       // Record in-process checkpoint delivery to avoid duplicate prompt prepending on
       // same-process schema-repair/nudge/escalation follow-ups, while keeping durable
       // `pendingCheckpointSeed` & `session-reset-applied` strictly deferred until true
-      // ask settlement acceptance (G2-10).
+      // ask settlement acceptance.
       if (turnInjectedSeedDigest) {
         inProcessInjectedSeedDigest = turnInjectedSeedDigest;
         inProcessInjectedRuntimeGen = info.runtimeGeneration;

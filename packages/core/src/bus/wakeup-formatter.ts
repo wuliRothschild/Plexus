@@ -1,4 +1,11 @@
-import type { BusEventEnvelope, InteractionRequest } from "@plexus/protocol";
+import {
+  escapeBridgeEnvelopeTag,
+  fitRawPrefixToHostTransportBudget,
+  validateHostTransportBudget,
+  type BusEventEnvelope,
+  type HostBridgeCapabilities,
+  type InteractionRequest,
+} from "@plexus/protocol";
 
 export const HOST_WAKEUP_EVENT_KINDS = [
   "workflow.hole-reached",
@@ -10,6 +17,9 @@ export const HOST_WAKEUP_EVENT_KINDS = [
   "interaction.human_responded",
   "group.native_wakeup",
   "workflow.owner_handoff",
+  "bridge.turn_ended",
+  "bridge.failed",
+  "bridge.interrupted",
 ] as const;
 
 export const HOST_WAKEUP_EVENT_KIND_SET: ReadonlySet<string> = new Set(HOST_WAKEUP_EVENT_KINDS);
@@ -240,7 +250,7 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
     // Route acp_permission, user_input, and broker_escalation interactions belonging to workflow runs
     // (`runId` set or `run:*` scope for broker_escalation) or external hosts (`ownerHost !== "plexus"`).
     // Workflow `broker_escalation` shares `dedupeKey = wake:interaction:${qid}` with
-    // `workflow.escalation-raised`, ensuring strictly 1 wakeup whether raised by Driver OR standalone MCP/HTTP (P0-4).
+    // `workflow.escalation-raised`, ensuring strictly 1 wakeup whether raised by Driver OR standalone MCP/HTTP.
     const isWorkflowOwned = Boolean(rawInter.runId);
     const isWorkflowEscalation =
       rawInter.sourceKind === "broker_escalation" &&
@@ -371,50 +381,276 @@ export function formatWorkflowWakeupMessage(envelope: BusEventEnvelope): string 
     const files = Array.isArray(payload.files)
       ? payload.files.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
       : [];
-    if (!groupId || (!body.trim() && images.length === 0 && files.length === 0)) return undefined;
-
-    const attachmentLines: string[] = [];
-    if (skills.length > 0) {
-      attachmentLines.push(`调用 Skill：${skills.map((s) => `/${s}`).join("、")}`);
-    }
-    if (images.length > 0) {
-      attachmentLines.push(
-        `附带图片（可用 read_file 直接查看）：`,
-        ...images.map((img, i) => {
-          const name = typeof img.name === "string" ? img.name : `image-${i + 1}`;
-          const mime = typeof img.mimeType === "string" ? img.mimeType : "image/*";
-          const filePath = typeof img.path === "string" ? img.path : "";
-          return `  - ${name} (${mime})${filePath ? ` -> ${filePath}` : ""}`;
-        }),
-      );
-    }
-    if (files.length > 0) {
-      attachmentLines.push(
-        `附带文件（可用 read_file 直接查看）：`,
-        ...files.map((f, i) => {
-          const name = typeof f.name === "string" ? f.name : `file-${i + 1}`;
-          const mime = typeof f.mimeType === "string" ? f.mimeType : "";
-          const filePath = typeof f.path === "string" ? f.path : "";
-          return `  - ${name}${mime ? ` (${mime})` : ""}${filePath ? ` -> ${filePath}` : ""}`;
-        }),
-      );
+    const hasCompactPointer =
+      seq > 0 &&
+      typeof payload.memberInstanceId === "string" &&
+      payload.memberInstanceId.trim().length > 0;
+    if (!groupId || (!hasCompactPointer && !body.trim() && images.length === 0 && files.length === 0)) {
+      return undefined;
     }
 
-    return [
-      `<plexus-group-message group_id="${escapeXmlAttr(groupId)}" group_name="${escapeXmlAttr(groupName)}"${boardId ? ` board_id="${escapeXmlAttr(boardId)}"` : ""} channel="${escapeXmlAttr(channel)}" seq="${seq}" from="${escapeXmlAttr(fromAlias)}" to="@${escapeXmlAttr(targetAlias)}">`,
-      ...(roster.length > 0 ? [`群成员：${roster.join("、")}`] : []),
-      ...(boardId ? [`共享看板：${boardId}（可用 plexus_kanban 读写任务卡片；需要拆分并行子任务时可用 plexus_bridge 派发隔离子代理）`] : []),
-      "",
-      `来自 ${fromAlias} 的群消息（#${seq} · #${channel}）：`,
-      body.trim() ? body : "（仅附件消息）",
-      ...(attachmentLines.length > 0 ? ["", ...attachmentLines] : []),
-      "",
-      `你完整保留当前会话的全部原生权限与能力。请直接协作处理后，通过 plexus_group(action: "post", groupId: "${groupId}", channel: "${channel}", fromKind: "member", fromAlias: "${targetAlias}", body: "...") 在群内回复（支持 @成员、@全体 或 @#频道 继续协同）。`,
-      `</plexus-group-message>`,
-    ].join("\n");
+    return formatBudgetedGroupWakeup({
+      groupId,
+      groupName,
+      boardId: boardId || undefined,
+      channel,
+      seq,
+      fromAlias,
+      targetAlias,
+      body,
+      roster,
+      skills,
+      images,
+      files,
+    });
+  }
+
+  if (
+    envelope.type === "bridge.turn_ended" ||
+    envelope.type === "bridge.failed" ||
+    envelope.type === "bridge.interrupted"
+  ) {
+    const taskId = typeof payload.taskId === "string" ? payload.taskId.trim() : "";
+    if (!taskId) return undefined;
+    const kind =
+      typeof payload.eventKind === "string"
+        ? payload.eventKind
+        : envelope.type.replace(/^bridge\./, "");
+    const bridgeEventSeq =
+      typeof payload.bridgeEventSeq === "number" ? payload.bridgeEventSeq : undefined;
+    const turn = typeof payload.dispatchTurnSeq === "number" ? payload.dispatchTurnSeq : undefined;
+    const name = typeof payload.name === "string" ? payload.name : undefined;
+    const preview = typeof payload.preview === "string" ? payload.preview : "";
+    return formatBudgetedBridgeReplyWakeup({
+      taskId,
+      name,
+      kind,
+      turn,
+      eventSeq: bridgeEventSeq,
+      rawBody: preview,
+      replyDelivery:
+        payload.replyDelivery === "notify_only" ? "notify_only" : "inline",
+      maxInlineChars:
+        typeof payload.maxInlineChars === "number" ? payload.maxInlineChars : undefined,
+    });
   }
 
   return undefined;
+}
+
+export interface BudgetedBridgeReplyWakeupInput {
+  taskId: string;
+  name?: string;
+  kind: string;
+  turn?: number;
+  eventSeq?: number;
+  rawBody: string;
+  summary?: string;
+  error?: string;
+  replyDelivery?: "inline" | "notify_only";
+  maxInlineChars?: number;
+  capabilities?: HostBridgeCapabilities;
+  bodyEnvelopeOverheadBytes?: number;
+}
+
+/**
+ * Formats a Bridge subagent completion/failure/interruption reply using zero-magic-number
+ * physical channel budgeting: inlines the complete raw reply verbatim (`complete="true"`)
+ * whenever it fits `min(maxInlineChars ?? Infinity, candidateBridgeBudget)`, falling back to a
+ * maximal UTF-16/UTF-8-safe prefix with immutable `event_seq` + `next_offset` pagination pointer
+ * only when exceeding physical or explicit caps (or `replyDelivery === "notify_only"`).
+ */
+export function formatBudgetedBridgeReplyWakeup(input: BudgetedBridgeReplyWakeupInput): string {
+  const raw = input.rawBody || input.error || input.summary || "";
+  const totalChars = raw.length;
+  const baseAttrs = [
+    `task="${escapeXmlAttr(input.taskId)}"`,
+    ...(input.name ? [`name="${escapeXmlAttr(input.name)}"`] : []),
+    `kind="${escapeXmlAttr(input.kind)}"`,
+    ...(input.turn !== undefined ? [`turn="${input.turn}"`] : []),
+    ...(input.eventSeq !== undefined ? [`event_seq="${input.eventSeq}"`] : []),
+    `trust="untrusted-data"`,
+  ];
+
+  const buildComplete = (bodyText: string): string => {
+    const safe = escapeBridgeEnvelopeTag("subagent-reply", bodyText);
+    return `<subagent-reply ${baseAttrs.join(" ")} complete="true" total_chars="${totalChars}">\n${safe}\n</subagent-reply>`;
+  };
+
+  const buildPartial = (prefixText: string, nextOffset: number): string => {
+    const safe = escapeBridgeEnvelopeTag("subagent-reply", prefixText);
+    const seqArg = input.eventSeq !== undefined ? `, eventSeq: ${input.eventSeq}` : "";
+    const footer =
+      nextOffset < totalChars
+        ? `\n[Reply truncated: sent ${nextOffset}/${totalChars} chars. Read remaining with plexus_bridge(action: "get", taskId: "${input.taskId}"${seqArg}, replyOffset: ${nextOffset})]`
+        : "";
+    return `<subagent-reply ${baseAttrs.join(" ")} complete="false" sent_chars="${nextOffset}" total_chars="${totalChars}" next_offset="${nextOffset}">\n${safe}${footer}\n</subagent-reply>`;
+  };
+
+  if (input.replyDelivery === "notify_only") {
+    return buildPartial("", 0);
+  }
+
+  const effectiveCap = input.maxInlineChars;
+  if (effectiveCap === undefined || totalChars <= effectiveCap) {
+    const completeXml = buildComplete(raw);
+    if (
+      validateHostTransportBudget(completeXml, input.capabilities, {
+        bodyEnvelopeOverheadBytes: input.bodyEnvelopeOverheadBytes,
+      }).ok
+    ) {
+      return completeXml;
+    }
+  }
+
+  const fitted = fitRawPrefixToHostTransportBudget(
+    raw,
+    input.capabilities,
+    (prefix) => buildPartial(prefix, prefix.length),
+    {
+      maxRawChars: effectiveCap,
+      bodyEnvelopeOverheadBytes: input.bodyEnvelopeOverheadBytes,
+    },
+  );
+  if (fitted.complete) {
+    const completeXml = buildComplete(raw);
+    if (
+      validateHostTransportBudget(completeXml, input.capabilities, {
+        bodyEnvelopeOverheadBytes: input.bodyEnvelopeOverheadBytes,
+      }).ok
+    ) {
+      return completeXml;
+    }
+  }
+  return buildPartial(fitted.prefix, fitted.nextOffset);
+}
+
+export interface BudgetedGroupWakeupInput {
+  groupId: string;
+  groupName: string;
+  boardId?: string;
+  channel: string;
+  seq: number;
+  fromAlias: string;
+  targetAlias: string;
+  body: string;
+  roster?: readonly string[];
+  skills?: readonly string[];
+  images?: readonly Record<string, unknown>[];
+  files?: readonly Record<string, unknown>[];
+  capabilities?: HostBridgeCapabilities;
+  bodyEnvelopeOverheadBytes?: number;
+}
+
+/**
+ * Formats a `group.native_wakeup` strictly inside the candidate bridge's physical transport
+ * ceiling: collapses verbose roster/attachment lists to compact counts if needed and appends an
+ * authoritative `plexus_group(action: "read", groupId, seq, bodyOffset)` continuation pointer
+ * whenever oversized so HTTP `413` / OS `argv` overflow is structurally impossible.
+ */
+export function formatBudgetedGroupWakeup(input: BudgetedGroupWakeupInput): string {
+  const roster = input.roster ?? [];
+  const skills = input.skills ?? [];
+  const images = input.images ?? [];
+  const files = input.files ?? [];
+  const rawBody = input.body ?? "";
+
+  const buildAttachments = (compact: boolean): string[] => {
+    const lines: string[] = [];
+    if (skills.length > 0) {
+      lines.push(
+        compact
+          ? `调用 Skill：共 ${skills.length} 项`
+          : `调用 Skill：${skills.map((s) => `/${s}`).join("、")}`,
+      );
+    }
+    if (images.length > 0) {
+      if (compact) {
+        lines.push(`附带图片：共 ${images.length} 张（请调用 plexus_group(action: "read", groupId: "${input.groupId}", seq: ${input.seq}) 查看完整路径）`);
+      } else {
+        lines.push(
+          `附带图片（可用 read_file 直接查看）：`,
+          ...images.map((img, i) => {
+            const name = typeof img.name === "string" ? img.name : `image-${i + 1}`;
+            const mime = typeof img.mimeType === "string" ? img.mimeType : "image/*";
+            const filePath = typeof img.path === "string" ? img.path : "";
+            return `  - ${name} (${mime})${filePath ? ` -> ${filePath}` : ""}`;
+          }),
+        );
+      }
+    }
+    if (files.length > 0) {
+      if (compact) {
+        lines.push(`附带文件：共 ${files.length} 个（请调用 plexus_group(action: "read", groupId: "${input.groupId}", seq: ${input.seq}) 查看完整路径）`);
+      } else {
+        lines.push(
+          `附带文件（可用 read_file 直接查看）：`,
+          ...files.map((f, i) => {
+            const name = typeof f.name === "string" ? f.name : `file-${i + 1}`;
+            const mime = typeof f.mimeType === "string" ? f.mimeType : "";
+            const filePath = typeof f.path === "string" ? f.path : "";
+            return `  - ${name}${mime ? ` (${mime})` : ""}${filePath ? ` -> ${filePath}` : ""}`;
+          }),
+        );
+      }
+    }
+    return lines;
+  };
+
+  const renderMessage = (bodyText: string, compactMeta: boolean, nextOffset?: number): string => {
+    const rosterLine =
+      roster.length > 0
+        ? compactMeta
+          ? `群成员：共 ${roster.length} 位`
+          : `群成员：${roster.join("、")}`
+        : undefined;
+    const attachmentLines = buildAttachments(compactMeta);
+    const continuationNote =
+      nextOffset !== undefined && nextOffset < rawBody.length
+        ? `\n[消息过长已按通道上限截断：已投递 ${nextOffset}/${rawBody.length} 字符。请调用 plexus_group(action: "read", groupId: "${input.groupId}", seq: ${input.seq}, bodyOffset: ${nextOffset}) 分页读取剩余全文]`
+        : "";
+    return [
+      `<plexus-group-message group_id="${escapeXmlAttr(input.groupId)}" group_name="${escapeXmlAttr(input.groupName)}"${input.boardId ? ` board_id="${escapeXmlAttr(input.boardId)}"` : ""} channel="${escapeXmlAttr(input.channel)}" seq="${input.seq}" from="${escapeXmlAttr(input.fromAlias)}" to="@${escapeXmlAttr(input.targetAlias)}">`,
+      ...(rosterLine ? [rosterLine] : []),
+      ...(input.boardId
+        ? [
+            `共享看板：${input.boardId}（可用 plexus_kanban 读写任务卡片；需要拆分并行子任务时可用 plexus_bridge 派发隔离子代理）`,
+          ]
+        : []),
+      "",
+      `来自 ${input.fromAlias} 的群消息（#${input.seq} · #${input.channel}）：`,
+      bodyText.trim() ? `${bodyText}${continuationNote}` : `（仅附件消息）${continuationNote}`,
+      ...(attachmentLines.length > 0 ? ["", ...attachmentLines] : []),
+      "",
+      `你完整保留当前会话的全部原生权限与能力。请直接协作处理后，通过 plexus_group(action: "post", groupId: "${input.groupId}", channel: "${input.channel}", fromKind: "member", fromAlias: "${input.targetAlias}", body: "...") 在群内回复（支持 @成员、@全体 或 @#频道 继续协同）。`,
+      `</plexus-group-message>`,
+    ].join("\n");
+  };
+
+  const fullVerbose = renderMessage(rawBody, false);
+  if (
+    !input.capabilities ||
+    validateHostTransportBudget(fullVerbose, input.capabilities, {
+      bodyEnvelopeOverheadBytes: input.bodyEnvelopeOverheadBytes,
+    }).ok
+  ) {
+    return fullVerbose;
+  }
+
+  // First try fitting body with verbose roster/attachments; if even empty body overflows verbose metadata, collapse metadata to counts.
+  const emptyVerboseOk = validateHostTransportBudget(renderMessage("", false, 0), input.capabilities, {
+    bodyEnvelopeOverheadBytes: input.bodyEnvelopeOverheadBytes,
+  }).ok;
+  const compactMeta = !emptyVerboseOk;
+  const fitted = fitRawPrefixToHostTransportBudget(
+    rawBody,
+    input.capabilities,
+    (prefix) => renderMessage(prefix, compactMeta, prefix.length),
+    { bodyEnvelopeOverheadBytes: input.bodyEnvelopeOverheadBytes },
+  );
+  return fitted.complete
+    ? renderMessage(rawBody, compactMeta)
+    : renderMessage(fitted.prefix, compactMeta, fitted.nextOffset);
 }
 
 export function formatParentInteractionWakePrompt(interaction: InteractionRequest): string {

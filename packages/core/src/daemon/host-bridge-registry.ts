@@ -3,12 +3,15 @@ import {
   deriveBridgeSiblingUrl,
   HostBridgeHeartbeatSchema,
   HostBridgeRegistrationSchema,
+  HostBridgeResolveSessionResultSchema,
+  HostBridgeResolveSessionsResponseSchema,
   HostBridgeSessionsUpdateSchema,
   HostSessionDescriptorSchema,
   isLoopbackCallbackUrl,
   normalizeOwnerHostKind,
   type HostBridgeCapabilities,
   type HostBridgeRegistration,
+  type HostBridgeResolveSessionResult,
   type HostBridgeSummary,
   type HostSessionDescriptor,
   type NativeHarnessSessionSummary,
@@ -31,6 +34,24 @@ export interface BridgeSnapshot {
   readonly mutationSeq: number;
 }
 
+export interface BridgeSessionEviction {
+  catalogVersion: number;
+  evictedAtMs: number;
+  reason: "410" | "archived";
+  sourceSeq?: number;
+  requiresResolveToClear: boolean;
+}
+
+interface StagedCatalogBatch {
+  epoch: number;
+  replace: boolean;
+  startCatalogVersion: number;
+  baseCatalogVersion?: number;
+  sourceSeq?: number;
+  sessions: Map<string, HostSessionDescriptor>;
+  startedAt: number;
+}
+
 export interface ActiveHostBridgeRecord {
   bridgeId: string;
   hostKind: OwnerHostKind;
@@ -46,8 +67,18 @@ export interface ActiveHostBridgeRecord {
   epoch: number;
   /** Monotonic per-record mutation counter incremented on every registration, heartbeat, or catalog change. */
   mutationSeq: number;
+  /** Monotonic catalog version incremented on every session catalog change or eviction. */
+  catalogVersion: number;
   capabilities?: HostBridgeCapabilities;
   sessions: Map<string, HostSessionDescriptor>;
+  /** On-demand confirmed sessions surviving bulk catalog refreshes until explicitly evicted/archived. */
+  confirmedSessions: Map<string, HostSessionDescriptor>;
+  /** Eviction tombstones fencing stale in-flight catalog batches and out-of-order lifecycle pushes. */
+  evictions: Map<string, BridgeSessionEviction>;
+  /** Per-session monotonic sourceSeq high-water mark for this bridge epoch. */
+  lastSessionSourceSeq: Map<string, number>;
+  /** In-progress multi-batch staged catalog syncs keyed by `syncBatchId`. */
+  stagedBatches: Map<string, StagedCatalogBatch>;
   registeredAt: number;
   lastHeartbeatAt: number;
   expiresAt: number;
@@ -57,6 +88,7 @@ export interface HostBridgeRegistryOptions {
   clock?: Clock;
   probeHealth?: (healthUrl: string, callbackToken: string) => Promise<boolean | HealthProbeResult>;
   isPidAlive?: (pid: number) => boolean;
+  onChange?: (reason: string, hostKind?: OwnerHostKind) => void;
 }
 
 export function isLocalPidAlive(pid: number): boolean {
@@ -192,11 +224,86 @@ export class HostBridgeRegistry {
     callbackToken: string,
   ) => Promise<boolean | HealthProbeResult>;
   private readonly isPidAliveFn: (pid: number) => boolean;
+  private onChangeCb?: (reason: string, hostKind?: OwnerHostKind) => void;
+  private reaperTimer?: ReturnType<typeof setInterval>;
 
   constructor(options: HostBridgeRegistryOptions = {}) {
     this.clock = options.clock ?? systemClock;
     this.probeHealthFn = options.probeHealth ?? defaultProbeHealth;
     this.isPidAliveFn = options.isPidAlive ?? isLocalPidAlive;
+    this.onChangeCb = options.onChange;
+  }
+
+  /** Attaches or updates a change notification callback emitted on every bridge/catalog mutation. */
+  setOnChange(cb?: (reason: string, hostKind?: OwnerHostKind) => void): void {
+    this.onChangeCb = cb;
+  }
+
+  private emitChange(reason: string, hostKind?: OwnerHostKind): void {
+    try {
+      this.onChangeCb?.(reason, hostKind);
+    } catch {
+      // Never allow observer errors to break registry mutations.
+    }
+  }
+
+  /** Starts a lifecycle-managed background reaper that evicts expired/dead-PID bridges and emits `host.bridge_changed`. */
+  startReaper(intervalMs = 15_000): void {
+    if (this.reaperTimer) return;
+    const period = Math.max(500, intervalMs);
+    this.reaperTimer = setInterval(() => {
+      this.pruneExpired(this.clock.now());
+    }, period);
+    this.reaperTimer.unref?.();
+  }
+
+  stopReaper(): void {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = undefined;
+    }
+  }
+
+  /** Exact lookup of an active bridge record by ID (including epoch/hostKind verification for `/events`). */
+  getActiveBridgeById(bridgeId: string): ActiveHostBridgeRecord | undefined {
+    const now = this.clock.now();
+    this.pruneExpired(now);
+    const b = this.bridges.get(bridgeId);
+    if (!b || b.expiresAt <= now) return undefined;
+    return b;
+  }
+
+  /** True when `bridge` currently owns `sessionId` in its catalog or confirmed-sessions map. */
+  hasExplicitSessionOnBridge(bridge: ActiveHostBridgeRecord, sessionId: string): boolean {
+    const sid = sessionId.trim();
+    if (!sid) return false;
+    return this.getBridgeSessionMapEntry(bridge, sid) !== undefined;
+  }
+
+  /** True when another active bridge for `hostKind` (excluding `excludeBridgeId`) explicitly owns `sessionId`. */
+  hasOtherBridgeOwningSession(
+    hostKind: OwnerHostKind,
+    excludeBridgeId: string,
+    sessionId: string,
+  ): boolean {
+    const sid = sessionId.trim();
+    if (!sid) return false;
+    const now = this.clock.now();
+    this.pruneExpired(now);
+    for (const b of this.bridges.values()) {
+      if (b.bridgeId === excludeBridgeId || b.hostKind !== hostKind || b.expiresAt <= now) continue;
+      if (this.getBridgeSessionMapEntry(b, sid) !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** True when active bridge `bridgeId` currently owns `sessionId` (or no other bridge does after confirmation). */
+  isBridgeAuthorizedForSession(bridgeId: string, sessionId: string): boolean {
+    const live = this.getActiveBridgeById(bridgeId);
+    if (!live) return false;
+    return this.hasExplicitSessionOnBridge(live, sessionId);
   }
 
   private async probeHealthNormalized(
@@ -212,15 +319,208 @@ export class HostBridgeRegistry {
   }
 
   private pruneExpired(now = this.clock.now()): void {
+    const prunedHosts = new Set<OwnerHostKind>();
     for (const [id, bridge] of this.bridges.entries()) {
       if (bridge.expiresAt <= now) {
         this.bridges.delete(id);
+        prunedHosts.add(bridge.hostKind);
         continue;
       }
       if (bridge.pid !== undefined && !this.isPidAliveFn(bridge.pid)) {
         this.bridges.delete(id);
+        prunedHosts.add(bridge.hostKind);
       }
     }
+    for (const host of prunedHosts) {
+      this.emitChange("bridge_expired", host);
+    }
+  }
+
+  private isBlockedByEviction(
+    eviction: BridgeSessionEviction | undefined,
+    desc: HostSessionDescriptor,
+    opts: {
+      startCatalogVersion: number;
+      sourceSeq?: number;
+      isLifecycleEvent?: boolean;
+    },
+  ): boolean {
+    if (!eviction) return false;
+    if (eviction.requiresResolveToClear) {
+      return true;
+    }
+    if (opts.isLifecycleEvent) {
+      if (
+        eviction.sourceSeq !== undefined &&
+        (opts.sourceSeq === undefined || opts.sourceSeq <= eviction.sourceSeq)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (eviction.catalogVersion > opts.startCatalogVersion) {
+      return true;
+    }
+    if (
+      eviction.sourceSeq !== undefined &&
+      (opts.sourceSeq === undefined || opts.sourceSeq <= eviction.sourceSeq)
+    ) {
+      return true;
+    }
+    if (eviction.reason === "410" && desc.updatedAt <= eviction.evictedAtMs) {
+      return true;
+    }
+    return false;
+  }
+
+  private applyCatalogSessionsWithFreshnessGate(
+    existing: ActiveHostBridgeRecord,
+    sessions: readonly HostSessionDescriptor[],
+    opts: {
+      replace: boolean;
+      startCatalogVersion: number;
+      sourceSeq?: number;
+      isLifecycleEvent?: boolean;
+    },
+  ): boolean {
+    const now = this.clock.now();
+    let changed = false;
+
+    if (opts.isLifecycleEvent) {
+      for (const raw of sessions) {
+        const sid = raw.sessionId;
+        const normalized: HostSessionDescriptor = {
+          ...raw,
+          hostKind: existing.hostKind,
+          bridgeId: existing.bridgeId,
+        };
+        if (opts.sourceSeq !== undefined) {
+          const prevSeq = existing.lastSessionSourceSeq.get(sid);
+          if (prevSeq !== undefined && opts.sourceSeq <= prevSeq) {
+            continue;
+          }
+        }
+        if (normalized.archived === true) {
+          existing.sessions.delete(sid);
+          existing.confirmedSessions.delete(sid);
+          for (const staged of existing.stagedBatches.values()) {
+            staged.sessions.delete(sid);
+          }
+          existing.catalogVersion += 1;
+          existing.evictions.set(sid, {
+            catalogVersion: existing.catalogVersion,
+            evictedAtMs: now,
+            reason: "archived",
+            ...(opts.sourceSeq !== undefined ? { sourceSeq: opts.sourceSeq } : {}),
+            requiresResolveToClear: false,
+          });
+          if (opts.sourceSeq !== undefined) {
+            existing.lastSessionSourceSeq.set(sid, opts.sourceSeq);
+          }
+          changed = true;
+          continue;
+        }
+        const ev = existing.evictions.get(sid);
+        if (
+          this.isBlockedByEviction(ev, normalized, {
+            startCatalogVersion: opts.startCatalogVersion,
+            sourceSeq: opts.sourceSeq,
+            isLifecycleEvent: true,
+          })
+        ) {
+          continue;
+        }
+        existing.evictions.delete(sid);
+        existing.sessions.set(sid, normalized);
+        existing.confirmedSessions.set(sid, normalized);
+        if (opts.sourceSeq !== undefined) {
+          existing.lastSessionSourceSeq.set(sid, opts.sourceSeq);
+        }
+        existing.catalogVersion += 1;
+        changed = true;
+      }
+      return changed;
+    }
+
+    // Catalog batch path (staged `/sessions`, `replace: true|false`, OR legacy `/heartbeat.sessions`).
+    if (opts.replace) {
+      const nextCatalog = new Map<string, HostSessionDescriptor>();
+      for (const raw of sessions) {
+        const sid = raw.sessionId;
+        const normalized: HostSessionDescriptor = {
+          ...raw,
+          hostKind: existing.hostKind,
+          bridgeId: existing.bridgeId,
+        };
+        if (normalized.archived === true) {
+          existing.confirmedSessions.delete(sid);
+          existing.evictions.set(sid, {
+            catalogVersion: existing.catalogVersion + 1,
+            evictedAtMs: now,
+            reason: "archived",
+            ...(opts.sourceSeq !== undefined ? { sourceSeq: opts.sourceSeq } : {}),
+            requiresResolveToClear: false,
+          });
+          continue;
+        }
+        const ev = existing.evictions.get(sid);
+        if (
+          this.isBlockedByEviction(ev, normalized, {
+            startCatalogVersion: opts.startCatalogVersion,
+            sourceSeq: opts.sourceSeq,
+            isLifecycleEvent: false,
+          })
+        ) {
+          continue;
+        }
+        if (ev && opts.startCatalogVersion > 0) {
+          existing.evictions.delete(sid);
+        }
+        nextCatalog.set(sid, normalized);
+      }
+      existing.sessions = nextCatalog;
+      existing.catalogVersion += 1;
+      return true;
+    }
+
+    // Unversioned/incremental `replace: false` or legacy `/heartbeat.sessions` (never clears active evictions or confirmedSessions).
+    for (const raw of sessions) {
+      const sid = raw.sessionId;
+      const normalized: HostSessionDescriptor = {
+        ...raw,
+        hostKind: existing.hostKind,
+        bridgeId: existing.bridgeId,
+      };
+      if (normalized.archived === true) {
+        existing.sessions.delete(sid);
+        existing.confirmedSessions.delete(sid);
+        existing.evictions.set(sid, {
+          catalogVersion: existing.catalogVersion + 1,
+          evictedAtMs: now,
+          reason: "archived",
+          ...(opts.sourceSeq !== undefined ? { sourceSeq: opts.sourceSeq } : {}),
+          requiresResolveToClear: false,
+        });
+        changed = true;
+        continue;
+      }
+      const ev = existing.evictions.get(sid);
+      if (
+        this.isBlockedByEviction(ev, normalized, {
+          startCatalogVersion: opts.startCatalogVersion,
+          sourceSeq: opts.sourceSeq,
+          isLifecycleEvent: false,
+        })
+      ) {
+        continue;
+      }
+      existing.sessions.set(sid, normalized);
+      changed = true;
+    }
+    if (changed) {
+      existing.catalogVersion += 1;
+    }
+    return changed;
   }
 
   snapshotBridge(bridge: ActiveHostBridgeRecord): BridgeSnapshot {
@@ -231,7 +531,7 @@ export class HostBridgeRegistry {
     };
   }
 
-  /** True strictly when `bridge` is still the exact live registered generation in this registry (P1-20). */
+  /** True strictly when `bridge` is still the exact live registered generation in this registry. */
   isBridgeCurrent(bridge: ActiveHostBridgeRecord): boolean {
     const now = this.clock.now();
     const current = this.bridges.get(bridge.bridgeId);
@@ -252,41 +552,93 @@ export class HostBridgeRegistry {
     return current.epoch === snap.epoch && current.mutationSeq === snap.mutationSeq;
   }
 
-  /** Controlled catalog write gateway: verifies snapshot freshness and advances `mutationSeq`. */
+  /** Controlled catalog write gateway: verifies snapshot freshness, updates `confirmedSessions`, clears evictions, and advances `mutationSeq` & `catalogVersion`. */
   upsertBridgeSession(
     bridgeId: string,
     snap: BridgeSnapshot,
     desc: HostSessionDescriptor,
   ): BridgeSnapshot | undefined {
     if (!this.isBridgeSnapshotCurrent(bridgeId, snap)) return undefined;
-    snap.ref.sessions.set(desc.sessionId, {
+    const normalized: HostSessionDescriptor = {
       ...desc,
       hostKind: snap.ref.hostKind,
       bridgeId: snap.ref.bridgeId,
-    });
+    };
+    if (normalized.archived === true) {
+      snap.ref.sessions.delete(normalized.sessionId);
+      snap.ref.confirmedSessions.delete(normalized.sessionId);
+      snap.ref.catalogVersion += 1;
+      snap.ref.evictions.set(normalized.sessionId, {
+        catalogVersion: snap.ref.catalogVersion,
+        evictedAtMs: this.clock.now(),
+        reason: "archived",
+        requiresResolveToClear: false,
+      });
+    } else {
+      snap.ref.evictions.delete(normalized.sessionId);
+      snap.ref.sessions.set(normalized.sessionId, normalized);
+      snap.ref.confirmedSessions.set(normalized.sessionId, normalized);
+      snap.ref.catalogVersion += 1;
+    }
     snap.ref.mutationSeq += 1;
+    this.emitChange("session_confirmed", snap.ref.hostKind);
     return this.snapshotBridge(snap.ref);
   }
 
   /**
-   * Controlled catalog deletion gateway: returns `"stale"` if the bridge renewed, mutated its
-   * catalog, or changed generation after `snap` was captured (preventing late 410s from deleting
-   * newly confirmed entries or dead-lettering active sessions).
+   * Controlled catalog eviction gateway (`410` / `archived`): verifies snapshot freshness, deletes
+   * from BOTH `sessions` and `confirmedSessions`, records a version-fenced eviction tombstone
+   * (with `requiresResolveToClear = true` on un-sequenced `410` so only authoritative `/resolve-sessions`
+   * can clear it!), and emits `host.bridge_changed`.
    */
+  evictSession(
+    bridgeId: string,
+    snap: BridgeSnapshot,
+    sessionId: string,
+    opts?: { reason?: "410" | "archived"; sourceSeq?: number },
+  ): "deleted" | "stale" | "absent" {
+    if (!this.isBridgeSnapshotCurrent(bridgeId, snap)) return "stale";
+    const existed =
+      snap.ref.sessions.has(sessionId) || snap.ref.confirmedSessions.has(sessionId);
+    snap.ref.sessions.delete(sessionId);
+    snap.ref.confirmedSessions.delete(sessionId);
+    for (const staged of snap.ref.stagedBatches.values()) {
+      staged.sessions.delete(sessionId);
+    }
+    const reason = opts?.reason ?? "410";
+    snap.ref.catalogVersion += 1;
+    snap.ref.mutationSeq += 1;
+    if (opts?.sourceSeq !== undefined) {
+      const prevSeq = snap.ref.lastSessionSourceSeq.get(sessionId);
+      snap.ref.lastSessionSourceSeq.set(
+        sessionId,
+        prevSeq !== undefined ? Math.max(prevSeq, opts.sourceSeq) : opts.sourceSeq,
+      );
+    }
+    snap.ref.evictions.set(sessionId, {
+      catalogVersion: snap.ref.catalogVersion,
+      evictedAtMs: this.clock.now(),
+      reason,
+      ...(opts?.sourceSeq !== undefined ? { sourceSeq: opts.sourceSeq } : {}),
+      requiresResolveToClear: reason === "410" && opts?.sourceSeq === undefined,
+    });
+    this.emitChange("session_evicted", snap.ref.hostKind);
+    return existed ? "deleted" : "absent";
+  }
+
+  /** Backwards-compatible alias delegating to `evictSession`. */
   deleteBridgeSession(
     bridgeId: string,
     snap: BridgeSnapshot,
     sessionId: string,
+    opts?: { reason?: "410" | "archived"; sourceSeq?: number },
   ): "deleted" | "stale" | "absent" {
-    if (!this.isBridgeSnapshotCurrent(bridgeId, snap)) return "stale";
-    if (!snap.ref.sessions.has(sessionId)) return "absent";
-    snap.ref.sessions.delete(sessionId);
-    snap.ref.mutationSeq += 1;
-    return "deleted";
+    return this.evictSession(bridgeId, snap, sessionId, opts);
   }
 
   async register(rawInput: unknown): Promise<{
     bridge: HostBridgeSummary;
+    catalogVersion: number;
     replacedExisting: boolean;
   }> {
     const parsed: HostBridgeRegistration = HostBridgeRegistrationSchema.parse(rawInput);
@@ -378,8 +730,13 @@ export class HostBridgeRegistry {
         leaseTtlMs,
         epoch: nextEpoch,
         mutationSeq: (latestExisting?.mutationSeq ?? 0) + 1,
+        catalogVersion: 1,
         ...(parsed.capabilities ? { capabilities: parsed.capabilities } : {}),
         sessions: sessionsMap,
+        confirmedSessions: new Map<string, HostSessionDescriptor>(),
+        evictions: new Map<string, BridgeSessionEviction>(),
+        lastSessionSourceSeq: new Map<string, number>(),
+        stagedBatches: new Map<string, StagedCatalogBatch>(),
         registeredAt: latestExisting?.registeredAt ?? commitNow,
         lastHeartbeatAt: commitNow,
         expiresAt: commitNow + leaseTtlMs,
@@ -416,13 +773,19 @@ export class HostBridgeRegistry {
       );
     }
 
+    this.emitChange("bridge_registered", committed.hostKind);
+
     return {
       bridge: this.toSummary(committed, this.clock.now()),
+      catalogVersion: committed.catalogVersion,
       replacedExisting,
     };
   }
 
-  heartbeat(bridgeId: string, rawInput: unknown = {}): HostBridgeSummary | undefined {
+  heartbeat(
+    bridgeId: string,
+    rawInput: unknown = {},
+  ): (HostBridgeSummary & { catalogVersion: number }) | undefined {
     const now = this.clock.now();
     this.pruneExpired(now);
     const existing = this.bridges.get(bridgeId);
@@ -433,21 +796,27 @@ export class HostBridgeRegistry {
     }
     existing.lastHeartbeatAt = now;
     existing.expiresAt = now + existing.leaseTtlMs;
+    let catalogChanged = false;
     if (parsed.sessions) {
-      existing.sessions.clear();
-      for (const s of parsed.sessions) {
-        existing.sessions.set(s.sessionId, {
-          ...s,
-          hostKind: existing.hostKind,
-          bridgeId: existing.bridgeId,
-        });
-      }
+      // Legacy `/heartbeat.sessions` runs through the unified freshness/eviction gate with startCatalogVersion = 0
+      // (filtering out active evictions and NEVER clearing confirmedSessions!).
+      catalogChanged = this.applyCatalogSessionsWithFreshnessGate(existing, parsed.sessions, {
+        replace: false,
+        startCatalogVersion: 0,
+        isLifecycleEvent: false,
+      });
     }
-    existing.mutationSeq += 1;
-    return this.toSummary(existing, now);
+    if (catalogChanged) {
+      existing.mutationSeq += 1;
+      this.emitChange("bridge_heartbeat_sessions", existing.hostKind);
+    }
+    return { ...this.toSummary(existing, now), catalogVersion: existing.catalogVersion };
   }
 
-  updateSessions(bridgeId: string, rawInput: unknown): HostBridgeSummary | undefined {
+  updateSessions(
+    bridgeId: string,
+    rawInput: unknown,
+  ): (HostBridgeSummary & { catalogVersion: number }) | undefined {
     const now = this.clock.now();
     this.pruneExpired(now);
     const existing = this.bridges.get(bridgeId);
@@ -456,20 +825,82 @@ export class HostBridgeRegistry {
     if (parsed.epoch !== undefined && parsed.epoch < existing.epoch) {
       return undefined;
     }
-    if (parsed.replace) {
-      existing.sessions.clear();
-    }
-    for (const s of parsed.sessions) {
-      existing.sessions.set(s.sessionId, {
-        ...s,
-        hostKind: existing.hostKind,
-        bridgeId: existing.bridgeId,
-      });
-    }
     existing.lastHeartbeatAt = now;
     existing.expiresAt = now + existing.leaseTtlMs;
-    existing.mutationSeq += 1;
-    return this.toSummary(existing, now);
+
+    const isLifecycleEvent = parsed.updateKind === "lifecycle_event";
+    let changed = false;
+
+    if (isLifecycleEvent) {
+      changed = this.applyCatalogSessionsWithFreshnessGate(existing, parsed.sessions, {
+        replace: false,
+        startCatalogVersion: parsed.baseCatalogVersion ?? existing.catalogVersion,
+        sourceSeq: parsed.sourceSeq,
+        isLifecycleEvent: true,
+      });
+    } else if (parsed.syncBatchId) {
+      // Multi-batch staged catalog sync fenced by pre-collection `baseCatalogVersion` and `sourceSeq`.
+      let batch = existing.stagedBatches.get(parsed.syncBatchId);
+      if (!batch || batch.epoch !== existing.epoch) {
+        const clampedStart =
+          parsed.baseCatalogVersion !== undefined
+            ? Math.min(parsed.baseCatalogVersion, existing.catalogVersion)
+            : 0;
+        batch = {
+          epoch: existing.epoch,
+          replace: parsed.replace,
+          startCatalogVersion: clampedStart,
+          baseCatalogVersion: parsed.baseCatalogVersion,
+          sourceSeq: parsed.sourceSeq,
+          sessions: new Map<string, HostSessionDescriptor>(),
+          startedAt: now,
+        };
+        existing.stagedBatches.set(parsed.syncBatchId, batch);
+      } else {
+        if (parsed.replace) batch.replace = true;
+        if (parsed.sourceSeq !== undefined) {
+          batch.sourceSeq =
+            batch.sourceSeq !== undefined ? Math.max(batch.sourceSeq, parsed.sourceSeq) : parsed.sourceSeq;
+        }
+      }
+      for (const s of parsed.sessions) {
+        batch.sessions.set(s.sessionId, s);
+      }
+      if (parsed.final !== false) {
+        existing.stagedBatches.delete(parsed.syncBatchId);
+        if (batch.epoch === existing.epoch) {
+          changed = this.applyCatalogSessionsWithFreshnessGate(existing, [...batch.sessions.values()], {
+            replace: batch.replace,
+            startCatalogVersion: batch.startCatalogVersion,
+            sourceSeq: batch.sourceSeq,
+            isLifecycleEvent: false,
+          });
+        }
+      }
+      // Clean up abandoned stale staged batches (>5 minutes old).
+      for (const [bid, st] of existing.stagedBatches.entries()) {
+        if (now - st.startedAt > 300_000) {
+          existing.stagedBatches.delete(bid);
+        }
+      }
+    } else {
+      const startCatalogVersion =
+        parsed.baseCatalogVersion !== undefined
+          ? Math.min(parsed.baseCatalogVersion, existing.catalogVersion)
+          : 0;
+      changed = this.applyCatalogSessionsWithFreshnessGate(existing, parsed.sessions, {
+        replace: parsed.replace,
+        startCatalogVersion,
+        sourceSeq: parsed.sourceSeq,
+        isLifecycleEvent: false,
+      });
+    }
+
+    if (changed) {
+      existing.mutationSeq += 1;
+      this.emitChange("bridge_sessions_updated", existing.hostKind);
+    }
+    return { ...this.toSummary(existing, now), catalogVersion: existing.catalogVersion };
   }
 
   unregister(bridgeId: string, epoch?: number): boolean {
@@ -478,10 +909,36 @@ export class HostBridgeRegistry {
     if (epoch !== undefined && epoch < existing.epoch) {
       return false;
     }
-    return this.bridges.delete(bridgeId);
+    const deleted = this.bridges.delete(bridgeId);
+    if (deleted) {
+      this.emitChange("bridge_unregistered", existing.hostKind);
+    }
+    return deleted;
+  }
+
+  private getBridgeSessionMapEntry(
+    bridge: ActiveHostBridgeRecord,
+    sessionId: string,
+  ): HostSessionDescriptor | undefined {
+    return bridge.confirmedSessions.get(sessionId) ?? bridge.sessions.get(sessionId);
+  }
+
+  private collectBridgeSessions(bridge: ActiveHostBridgeRecord): HostSessionDescriptor[] {
+    const merged = new Map<string, HostSessionDescriptor>();
+    for (const [sid, s] of bridge.sessions.entries()) {
+      merged.set(sid, s);
+    }
+    for (const [sid, s] of bridge.confirmedSessions.entries()) {
+      merged.set(sid, s);
+    }
+    return [...merged.values()];
   }
 
   private toSummary(record: ActiveHostBridgeRecord, now = this.clock.now()): HostBridgeSummary {
+    const uniqueCount = new Set([
+      ...record.sessions.keys(),
+      ...record.confirmedSessions.keys(),
+    ]).size;
     return {
       bridgeId: record.bridgeId,
       hostKind: record.hostKind,
@@ -492,7 +949,7 @@ export class HostBridgeRegistry {
       leaseTtlMs: record.leaseTtlMs,
       epoch: record.epoch,
       status: record.expiresAt > now ? "online" : "stale",
-      sessionCount: record.sessions.size,
+      sessionCount: uniqueCount,
       ...(record.capabilities ? { capabilities: record.capabilities } : {}),
       registeredAt: record.registeredAt,
       lastHeartbeatAt: record.lastHeartbeatAt,
@@ -538,6 +995,30 @@ export class HostBridgeRegistry {
   }
 
   /**
+   * Returns ONLY an active bridge that explicitly reports non-archived `sessionId` in its
+   * catalog or confirmed cache (NEVER falling back to an unrelated newest bridge).
+   */
+  getExactActiveBridgeForSession(
+    hostKind: OwnerHostKind,
+    sessionId: string,
+  ): ActiveHostBridgeRecord | undefined {
+    const now = this.clock.now();
+    this.pruneExpired(now);
+    const sid = sessionId.trim();
+    if (!sid) return undefined;
+    let bestOwner: ActiveHostBridgeRecord | undefined;
+    for (const b of this.bridges.values()) {
+      if (b.hostKind !== hostKind || b.expiresAt <= now) continue;
+      const cached = this.getBridgeSessionMapEntry(b, sid);
+      if (!cached || cached.archived === true) continue;
+      if (!bestOwner || b.lastHeartbeatAt > bestOwner.lastHeartbeatAt) {
+        bestOwner = b;
+      }
+    }
+    return bestOwner;
+  }
+
+  /**
    * Resolves the exact active bridge owning `(hostKind, sessionId)` (non-archived) when multiple
    * bridges for the same host are online simultaneously; falls back to the newest active bridge
    * for `hostKind` only when no bridge currently reports `sessionId`.
@@ -546,20 +1027,10 @@ export class HostBridgeRegistry {
     hostKind: OwnerHostKind,
     sessionId?: string,
   ): ActiveHostBridgeRecord | undefined {
-    const now = this.clock.now();
-    this.pruneExpired(now);
     const sid = sessionId?.trim();
     if (sid) {
-      let bestOwner: ActiveHostBridgeRecord | undefined;
-      for (const b of this.bridges.values()) {
-        if (b.hostKind !== hostKind || b.expiresAt <= now) continue;
-        const cached = b.sessions.get(sid);
-        if (!cached || cached.archived === true) continue;
-        if (!bestOwner || b.lastHeartbeatAt > bestOwner.lastHeartbeatAt) {
-          bestOwner = b;
-        }
-      }
-      if (bestOwner) return bestOwner;
+      const exact = this.getExactActiveBridgeForSession(hostKind, sid);
+      if (exact) return exact;
     }
     return this.getActiveBridgeForHost(hostKind);
   }
@@ -570,21 +1041,115 @@ export class HostBridgeRegistry {
     return found !== undefined && found.archived !== true;
   }
 
+  private parseResolvedSessionItem(
+    raw: Record<string, unknown>,
+    bridge: ActiveHostBridgeRecord,
+    fallbackSid: string,
+  ): HostBridgeResolveSessionResult {
+    const foundSid = typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId.trim() : fallbackSid;
+    const candidate = {
+      ...raw,
+      sessionId: foundSid,
+      hostKind: bridge.hostKind,
+      bridgeId: bridge.bridgeId,
+      updatedAt:
+        typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
+          ? Math.floor(raw.updatedAt)
+          : this.clock.now(),
+    };
+    const strictParsed = HostBridgeResolveSessionResultSchema.safeParse(candidate);
+    if (strictParsed.success) {
+      return strictParsed.data;
+    }
+    const parsedOrigin = HostSessionDescriptorSchema.shape.origin.safeParse(raw.origin);
+    const parsedPolicy = HostSessionDescriptorSchema.shape.permissionPolicy.safeParse(
+      raw.permissionPolicy,
+    );
+    const parsedRuntime = HostBridgeResolveSessionResultSchema.shape.runtimeState.safeParse(
+      raw.runtimeState,
+    );
+    const parsedOutcome = HostBridgeResolveSessionResultSchema.shape.lastTurnOutcome.safeParse(
+      raw.lastTurnOutcome,
+    );
+    const parsedQueue = HostBridgeResolveSessionResultSchema.shape.queueState.safeParse(
+      raw.queueState,
+    );
+    return {
+      sessionId: foundSid,
+      hostKind: bridge.hostKind,
+      bridgeId: bridge.bridgeId,
+      ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+      ...(typeof raw.cwd === "string" ? { cwd: raw.cwd } : {}),
+      ...(typeof raw.projectId === "string" ? { projectId: raw.projectId } : {}),
+      ...(typeof raw.projectName === "string" ? { projectName: raw.projectName } : {}),
+      ...(parsedPolicy.success && parsedPolicy.data ? { permissionPolicy: parsedPolicy.data } : {}),
+      ...(parsedOrigin.success && parsedOrigin.data ? { origin: parsedOrigin.data } : {}),
+      ...(typeof raw.parentSessionId === "string" ? { parentSessionId: raw.parentSessionId } : {}),
+      ...(typeof raw.archived === "boolean" ? { archived: raw.archived } : {}),
+      ...(parsedRuntime.success && parsedRuntime.data ? { runtimeState: parsedRuntime.data } : {}),
+      ...(parsedOutcome.success && parsedOutcome.data ? { lastTurnOutcome: parsedOutcome.data } : {}),
+      ...(typeof raw.lastTurnEndedAt === "number" && Number.isFinite(raw.lastTurnEndedAt)
+        ? { lastTurnEndedAt: Math.max(0, Math.floor(raw.lastTurnEndedAt)) }
+        : {}),
+      ...(typeof raw.waitingCount === "number" && Number.isFinite(raw.waitingCount)
+        ? { waitingCount: Math.max(0, Math.floor(raw.waitingCount)) }
+        : {}),
+      ...(parsedQueue.success && parsedQueue.data ? { queueState: parsedQueue.data } : {}),
+      ...(typeof raw.queuePaused === "boolean" ? { queuePaused: raw.queuePaused } : {}),
+      ...(typeof raw.ownQueuedCount === "number" && Number.isFinite(raw.ownQueuedCount)
+        ? { ownQueuedCount: Math.max(0, Math.floor(raw.ownQueuedCount)) }
+        : {}),
+      ...(typeof raw.ownQueuedOldestAt === "number" && Number.isFinite(raw.ownQueuedOldestAt)
+        ? { ownQueuedOldestAt: Math.max(0, Math.floor(raw.ownQueuedOldestAt)) }
+        : {}),
+      ...(typeof raw.totalQueuedCount === "number" && Number.isFinite(raw.totalQueuedCount)
+        ? { totalQueuedCount: Math.max(0, Math.floor(raw.totalQueuedCount)) }
+        : {}),
+      updatedAt: candidate.updatedAt,
+    };
+  }
+
+  private toBaseDescriptor(resolved: HostBridgeResolveSessionResult): HostSessionDescriptor {
+    const {
+      runtimeState: _r,
+      lastTurnOutcome: _o,
+      lastTurnEndedAt: _e,
+      waitingCount: _w,
+      queueState: _q,
+      queuePaused: _p,
+      ownQueuedCount: _oc,
+      ownQueuedOldestAt: _oa,
+      totalQueuedCount: _tc,
+      ...base
+    } = resolved;
+    return base;
+  }
+
   /**
-   * Probes a specific active bridge's `/resolve-sessions` endpoint for `sessionId` with snapshot
-   * freshness verification so stale responses never overwrite newer heartbeat/archived updates.
+   * Probes a specific active bridge's `/resolve-sessions` endpoint for `sessionId` returning rich
+   * `HostBridgeResolveSessionResult` metadata with snapshot freshness verification.
    */
-  async resolveSessionOnBridge(
+  async resolveSessionDetailOnBridge(
     bridge: ActiveHostBridgeRecord,
     sessionId: string,
     fetchImpl: typeof fetch = fetch,
-  ): Promise<"found" | "not_found" | "stale" | "error"> {
+    opts?: { bypassCache?: boolean },
+  ): Promise<
+    | { status: "found"; session: HostBridgeResolveSessionResult }
+    | { status: "not_found" | "stale" | "error" }
+  > {
     const sid = sessionId.trim();
-    if (!sid) return "not_found";
-    if (!this.isBridgeCurrent(bridge)) return "stale";
-    const cached = bridge.sessions.get(sid);
-    if (cached) return cached.archived === true ? "not_found" : "found";
-    if (bridge.capabilities?.resolveSessions === false) return "not_found";
+    if (!sid) return { status: "not_found" };
+    if (!this.isBridgeCurrent(bridge)) return { status: "stale" };
+    if (!opts?.bypassCache) {
+      const cached = this.getBridgeSessionMapEntry(bridge, sid);
+      if (cached) {
+        return cached.archived === true
+          ? { status: "not_found" }
+          : { status: "found", session: cached };
+      }
+    }
+    if (bridge.capabilities?.resolveSessions === false) return { status: "not_found" };
     const snap = this.snapshotBridge(bridge);
     try {
       const res = await fetchImpl(bridge.resolveSessionsUrl, {
@@ -596,61 +1161,153 @@ export class HostBridgeRegistry {
         body: JSON.stringify({ sessionIds: [sid] }),
         signal: AbortSignal.timeout(5_000),
       });
-      if (!res.ok) return "error";
-      const data = (await res.json()) as { sessions?: unknown[] };
+      if (!res.ok) return { status: "error" };
+      const rawJson = (await res.json()) as unknown;
       if (!this.isBridgeSnapshotCurrent(bridge.bridgeId, snap)) {
-        return "stale";
+        return { status: "stale" };
       }
-      if (!Array.isArray(data.sessions)) return "not_found";
-      for (const item of data.sessions) {
+      const parsedResp = HostBridgeResolveSessionsResponseSchema.safeParse(rawJson);
+      const rawSessions = parsedResp.success
+        ? parsedResp.data.sessions
+        : rawJson && typeof rawJson === "object" && Array.isArray((rawJson as { sessions?: unknown[] }).sessions)
+          ? ((rawJson as { sessions: unknown[] }).sessions)
+          : undefined;
+      if (!rawSessions) return { status: "not_found" };
+      for (const item of rawSessions) {
         if (!item || typeof item !== "object") continue;
         const raw = item as Record<string, unknown>;
         const foundSid = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
         if (foundSid !== sid) continue;
-        const parsedDesc = HostSessionDescriptorSchema.safeParse({
-          ...raw,
-          sessionId: foundSid,
-          hostKind: bridge.hostKind,
-          bridgeId: bridge.bridgeId,
-          updatedAt:
-            typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
-              ? Math.floor(raw.updatedAt)
-              : this.clock.now(),
-        });
-        const parsedOrigin = HostSessionDescriptorSchema.shape.origin.safeParse(raw.origin);
-        const desc: HostSessionDescriptor = parsedDesc.success
-          ? parsedDesc.data
-          : {
-              sessionId: foundSid,
-              hostKind: bridge.hostKind,
-              bridgeId: bridge.bridgeId,
-              ...(typeof raw.title === "string" ? { title: raw.title } : {}),
-              ...(typeof raw.cwd === "string" ? { cwd: raw.cwd } : {}),
-              ...(typeof raw.projectName === "string" ? { projectName: raw.projectName } : {}),
-              ...(raw.permissionPolicy === "read-only" ||
-              raw.permissionPolicy === "ask" ||
-              raw.permissionPolicy === "auto-edit" ||
-              raw.permissionPolicy === "full-auto"
-                ? { permissionPolicy: raw.permissionPolicy }
-                : {}),
-              ...(parsedOrigin.success && parsedOrigin.data ? { origin: parsedOrigin.data } : {}),
-              ...(typeof raw.parentSessionId === "string"
-                ? { parentSessionId: raw.parentSessionId }
-                : {}),
-              ...(typeof raw.archived === "boolean" ? { archived: raw.archived } : {}),
-              updatedAt:
-                typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
-                  ? Math.floor(raw.updatedAt)
-                  : this.clock.now(),
-            };
-        const updatedSnap = this.upsertBridgeSession(bridge.bridgeId, snap, desc);
-        if (!updatedSnap) return "stale";
-        return desc.archived === true ? "not_found" : "found";
+        const resolved = this.parseResolvedSessionItem(raw, bridge, sid);
+        const updatedSnap = this.upsertBridgeSession(
+          bridge.bridgeId,
+          snap,
+          this.toBaseDescriptor(resolved),
+        );
+        if (!updatedSnap) return { status: "stale" };
+        return { status: "found", session: resolved };
       }
-      return "not_found";
+      return { status: "not_found" };
     } catch {
-      return "error";
+      return { status: "error" };
     }
+  }
+
+  /**
+   * Probes a specific active bridge's `/resolve-sessions` endpoint for `sessionId` with snapshot
+   * freshness verification, returning `"found"` only for non-archived matches.
+   */
+  async resolveSessionOnBridge(
+    bridge: ActiveHostBridgeRecord,
+    sessionId: string,
+    fetchImpl: typeof fetch = fetch,
+  ): Promise<"found" | "not_found" | "stale" | "error"> {
+    const res = await this.resolveSessionDetailOnBridge(bridge, sessionId, fetchImpl);
+    if (res.status === "found") {
+      return res.session.archived === true ? "not_found" : "found";
+    }
+    return res.status;
+  }
+
+  /**
+   * Forced-live runtime query ALWAYS bypassing `sessions` & `confirmedSessions` caches: queries
+   * active bridges for `hostKind` via fresh authenticated `POST /plexus/resolve-sessions` and
+   * returns authoritative live `runtimeState`, `lastTurnOutcome`, `lastTurnEndedAt`, `waitingCount`,
+   * and Kettu queue metadata without ever falling back to cached catalog entries.
+   */
+  async resolveLiveSessionRuntime(
+    hostKind: OwnerHostKind,
+    sessionId: string,
+    fetchImpl: typeof fetch = fetch,
+    opts?: { excludeBridgeIds?: ReadonlySet<string>; excludeBridgeKeys?: ReadonlySet<string> },
+  ): Promise<
+    | { status: "found"; session: HostBridgeResolveSessionResult; bridge: ActiveHostBridgeRecord }
+    | { status: "missing" | "offline" | "unknown" }
+  > {
+    const sid = sessionId.trim();
+    if (!sid) return { status: "missing" };
+    const bridges = this.listActiveBridgesForHost(hostKind).filter(
+      (b) =>
+        !opts?.excludeBridgeIds?.has(b.bridgeId) &&
+        !opts?.excludeBridgeKeys?.has(`${b.bridgeId}#${b.epoch}`) &&
+        !opts?.excludeBridgeKeys?.has(`${b.bridgeId}#${b.epoch}#${b.mutationSeq}`),
+    );
+    if (bridges.length === 0) return { status: "offline" };
+    let sawErrorOrStale = false;
+    let queriedAny = false;
+    for (const bridge of bridges) {
+      if (bridge.capabilities?.resolveSessions === false) {
+        sawErrorOrStale = true;
+        continue;
+      }
+      queriedAny = true;
+      let res = await this.resolveSessionDetailOnBridge(bridge, sid, fetchImpl, {
+        bypassCache: true,
+      });
+      if (res.status === "stale" && this.isBridgeCurrent(bridge)) {
+        // Retry once when a concurrent mutation bumped `mutationSeq` on the same live bridge.
+        res = await this.resolveSessionDetailOnBridge(bridge, sid, fetchImpl, {
+          bypassCache: true,
+        });
+      }
+      if (res.status === "found") {
+        // Skip explicitly archived descriptors so failover/initial resolution continues probing
+        // remaining legitimate owners before settling absence.
+        if (res.session.archived === true) {
+          continue;
+        }
+        return { status: "found", session: res.session, bridge };
+      }
+      if (res.status === "error" || res.status === "stale") {
+        sawErrorOrStale = true;
+      }
+    }
+    if (!queriedAny || sawErrorOrStale) {
+      return { status: "unknown" };
+    }
+    return { status: "missing" };
+  }
+
+  /**
+   * Multi-bridge on-demand confirmation helper (used by `/api/host/sessions/preview` and UI pickers):
+   * checks caches first, then probes ALL active bridges for `hostKind` updating `confirmedSessions`.
+   */
+  async resolveSessionAcrossHostBridges(
+    hostKind: OwnerHostKind,
+    sessionId: string,
+    fetchImpl: typeof fetch = fetch,
+  ): Promise<{
+    found: boolean;
+    online: boolean;
+    session?: HostBridgeResolveSessionResult;
+    bridge?: ActiveHostBridgeRecord;
+  }> {
+    const sid = sessionId.trim();
+    const bridges = this.listActiveBridgesForHost(hostKind);
+    if (bridges.length === 0) {
+      return { found: false, online: false };
+    }
+    for (const bridge of bridges) {
+      const cached = this.getBridgeSessionMapEntry(bridge, sid);
+      if (cached && cached.archived !== true) {
+        return { found: true, online: true, session: cached, bridge };
+      }
+    }
+    for (const bridge of bridges) {
+      let res = await this.resolveSessionDetailOnBridge(bridge, sid, fetchImpl, {
+        bypassCache: true,
+      });
+      if (res.status === "stale" && this.isBridgeCurrent(bridge)) {
+        // Retry once when a concurrent mutation bumped `mutationSeq` on the same live bridge.
+        res = await this.resolveSessionDetailOnBridge(bridge, sid, fetchImpl, {
+          bypassCache: true,
+        });
+      }
+      if (res.status === "found" && res.session.archived !== true) {
+        return { found: true, online: true, session: res.session, bridge };
+      }
+    }
+    return { found: false, online: true };
   }
 
   hasOnlineBridge(hostKind: OwnerHostKind): boolean {
@@ -671,7 +1328,7 @@ export class HostBridgeRegistry {
     for (const bridge of this.bridges.values()) {
       if (bridge.expiresAt <= now) continue;
       if (normalizedHost && bridge.hostKind !== normalizedHost) continue;
-      const found = bridge.sessions.get(sid);
+      const found = this.getBridgeSessionMapEntry(bridge, sid);
       if (found && (!best || found.updatedAt > best.updatedAt)) {
         best = found;
       }
@@ -691,7 +1348,7 @@ export class HostBridgeRegistry {
     const deduped = new Map<string, HostSessionDescriptor>();
     for (const bridge of this.bridges.values()) {
       if (bridge.expiresAt <= now || bridge.hostKind !== hostKind) continue;
-      for (const s of bridge.sessions.values()) {
+      for (const s of this.collectBridgeSessions(bridge)) {
         if (s.archived === true) continue;
         const prev = deduped.get(s.sessionId);
         if (!prev || s.updatedAt > prev.updatedAt) {
@@ -733,7 +1390,12 @@ export class HostBridgeRegistry {
     for (const bridge of this.bridges.values()) {
       if (bridge.expiresAt <= now) continue;
       onlineHostKinds.add(bridge.hostKind);
-      for (const s of bridge.sessions.values()) {
+      for (const [evSid, ev] of bridge.evictions.entries()) {
+        if (ev.reason === "archived") {
+          archivedKeys.add(`${bridge.hostKind}:${evSid}`);
+        }
+      }
+      for (const s of this.collectBridgeSessions(bridge)) {
         const key = `${s.hostKind}:${s.sessionId}`;
         if (s.archived === true) {
           archivedKeys.add(key);
@@ -785,6 +1447,7 @@ export class HostBridgeRegistry {
                 }
               : {}),
             ...(!existing.cwd && ns.cwd ? { cwd: ns.cwd } : {}),
+            ...(!existing.projectId && ns.projectId ? { projectId: ns.projectId } : {}),
             ...(!existing.projectName && ns.projectName ? { projectName: ns.projectName } : {}),
             ...(!existing.model && ns.model ? { model: ns.model } : {}),
             ...(existing.turnCount === undefined && ns.turnCount !== undefined
@@ -807,6 +1470,7 @@ export class HostBridgeRegistry {
             hostKind: mappedHost,
             title: ns.title.slice(0, 512),
             ...(ns.cwd ? { cwd: ns.cwd } : {}),
+            ...(ns.projectId ? { projectId: ns.projectId } : {}),
             ...(ns.projectName ? { projectName: ns.projectName } : {}),
             origin: parsedOrigin.success && parsedOrigin.data ? parsedOrigin.data : "native",
             ...(ns.parentSessionId ? { parentSessionId: ns.parentSessionId } : {}),

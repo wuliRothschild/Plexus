@@ -8,14 +8,14 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![版本](https://img.shields.io/badge/version-v0.1.6-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6)
+[![版本](https://img.shields.io/badge/version-v0.1.7-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.7)
 [![许可证](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![技术栈](https://img.shields.io/badge/Node%2024%20%2B%20React%2019-Tauri%202-5BC67A?style=flat-square)](https://tauri.app)
 
 </div>
 
 <p align="center">
-  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.6 全流程编排演示" width="100%" />
+  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.7 全流程编排演示" width="100%" />
 </p>
 
 ## 简介
@@ -122,10 +122,10 @@ Plexus 内置多类原生驱动：通用 ACP stdio 驱动（`AcpHarnessAdapter`�
 
 ### 下载预编译桌面端（Windows x64）
 
-`Plexus-v0.1.6-windows-x64.exe` 为预编译的 Tauri 2 桌面客户端壳层（无需本机安装 Rust 工具链）。启动后会自动附着到已在运行的本地 `PlexusDaemon`，或通过 Node.js `>= 24` 拉起已构建的 Plexus CLI（`packages/cli/dist/index.js`）。
+`Plexus-v0.1.7-windows-x64.exe` 为预编译的 Tauri 2 桌面客户端壳层（无需本机安装 Rust 工具链）。启动后会自动附着到已在运行的本地 `PlexusDaemon`，或通过 Node.js `>= 24` 拉起已构建的 Plexus CLI（`packages/cli/dist/index.js`）。
 
 1. 安装 **Node.js 24+**，并准备好本地 CLI / 守护进程（连接已有 `PlexusDaemon`，或按下方步骤克隆仓库执行一次 `pnpm install && pnpm build` 生成 `packages/cli/dist/index.js`）。
-2. 前往 [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6) 下载 `Plexus-v0.1.6-windows-x64.exe`。
+2. 前往 [v0.1.7 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.7) 下载 `Plexus-v0.1.7-windows-x64.exe`。
 3. 按以下任一方式启动桌面端：
    - 先行启动本地守护进程（`node packages/cli/dist/index.js daemon start`）；
    - 在已构建的仓库目录内运行（自动发现 `packages/cli/dist/index.js`）；

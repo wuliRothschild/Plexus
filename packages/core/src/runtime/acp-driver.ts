@@ -1,4 +1,5 @@
 import { execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -62,6 +63,7 @@ import {
   spawnIsolatedProcess,
   terminateIsolatedProcessTree,
 } from "./process-isolation.js";
+import { RuntimeProcessSupervisor } from "./process-supervisor.js";
 import {
   createDshRuntimeProviderPatch,
   detectHarnessIsolationFamily,
@@ -83,6 +85,7 @@ export interface McpInjectionResult {
 }
 
 export const DEFAULT_COLD_START_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_000];
+export const PRE_RPC_ACQUISITION_FENCED = Symbol.for("plexus.preRpcAcquisitionFenced");
 
 export interface AcpDriverOptions {
   profile: HarnessProfile;
@@ -106,7 +109,19 @@ export interface AcpDriverOptions {
     signal: AbortSignal,
   ) => Promise<RuntimeUserInputResponse>;
   onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
-  onSessionClosed?: (sessionId: string) => void;
+  isAcquisitionAuthoritative?: (sessionId: string) => boolean;
+  onRuntimeInstanceBound?: (sessionId: string, runtimeInstanceId: string) => boolean;
+  onRuntimeInstanceReplaced?: (
+    sessionId: string,
+    expectedPreviousInstanceId: string,
+    nextInstanceId: string,
+  ) => boolean;
+  onNativeSessionIdBound?: (
+    sessionId: string,
+    nativeSessionId: string,
+    runtimeInstanceId: string,
+  ) => void;
+  onSessionClosed?: (sessionId: string, runtimeInstanceId: string) => void;
   /** Backoff schedule (ms) for tearing down and rebuilding a cold-start crippled ACP child process. */
   coldStartRetryDelaysMs?: readonly number[];
   env?: NodeJS.ProcessEnv;
@@ -195,6 +210,7 @@ async function sleepWithAbortSignal(ms: number, signal?: AbortSignal): Promise<b
 }
 
 interface ActiveAcpSession {
+  readonly runtimeInstanceId: string;
   record: SessionRecord;
   child: ChildProcessWithoutNullStreams;
   connection: ClientConnection;
@@ -211,6 +227,8 @@ interface ActiveAcpSession {
   completedTurns: number;
   spawnInput?: SpawnSessionInput;
   resumeInput?: ResumeSessionInput;
+  boundNotified?: boolean;
+  closedNotified: boolean;
   suppressClosedHook?: boolean;
   suppressSessionUpdates?: boolean;
   modelResyncAttempted?: boolean;
@@ -240,6 +258,7 @@ interface ActiveAcpSession {
     gatewayRequestCount: number;
   };
   closed: boolean;
+  closingPromise?: Promise<void>;
 }
 
 function addStructuredUsage(
@@ -852,7 +871,7 @@ function createChildStream(child: ChildProcessWithoutNullStreams) {
 }
 
 export function killChildCleanly(child: ChildProcessWithoutNullStreams): void {
-  void terminateIsolatedProcessTree(child, 1_500);
+  void terminateIsolatedProcessTree(child, 1_500).catch(() => {});
 }
 
 export function waitForChildTreeTermination(
@@ -984,7 +1003,7 @@ export async function probeAcpHarness(
     } catch {
       // Ignore already closed connection.
     }
-    await waitForChildTreeTermination(child, 1200, wasRunning);
+    await waitForChildTreeTermination(child, 1200, wasRunning).catch(() => {});
   }
 }
 
@@ -1045,11 +1064,15 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   private readonly onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
+  private readonly isAcquisitionAuthoritative?: AcpDriverOptions["isAcquisitionAuthoritative"];
+  private readonly onRuntimeInstanceBound?: AcpDriverOptions["onRuntimeInstanceBound"];
+  private readonly onRuntimeInstanceReplaced?: AcpDriverOptions["onRuntimeInstanceReplaced"];
+  private readonly onNativeSessionIdBound?: AcpDriverOptions["onNativeSessionIdBound"];
   private readonly onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   private readonly coldStartRetryDelaysMs: readonly number[];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly sessions = new Map<string, ActiveAcpSession>();
-  private readonly closingSessions = new Map<string, Promise<void>>();
+  private readonly processSupervisor = new RuntimeProcessSupervisor<ActiveAcpSession>();
   private cachedNativeModels: RuntimeCatalogModel[] = [];
 
   readonly runtime: RuntimeDriver;
@@ -1064,10 +1087,17 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     this.onPermissionRequest = options.onPermissionRequest;
     this.onUserInputRequest = options.onUserInputRequest;
     this.onBeforeFileWrite = options.onBeforeFileWrite;
+    this.isAcquisitionAuthoritative = options.isAcquisitionAuthoritative;
+    this.onRuntimeInstanceBound = options.onRuntimeInstanceBound;
+    this.onRuntimeInstanceReplaced = options.onRuntimeInstanceReplaced;
+    this.onNativeSessionIdBound = options.onNativeSessionIdBound;
     this.onSessionClosed = options.onSessionClosed;
     this.coldStartRetryDelaysMs =
       options.coldStartRetryDelaysMs ?? DEFAULT_COLD_START_RETRY_DELAYS_MS;
     this.baseEnv = options.env ?? process.env;
+    (this as unknown as Record<symbol, boolean>)[PRE_RPC_ACQUISITION_FENCED] = Boolean(
+      options.isAcquisitionAuthoritative,
+    );
 
     this.runtime = {
       harnessId: this.profile.id,
@@ -1500,6 +1530,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     };
 
     const state: ActiveAcpSession = {
+      runtimeInstanceId: `rt_${randomUUID()}`,
       record,
       child,
       connection,
@@ -1512,12 +1543,15 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       firstTurnSent: false,
       wasResumed: false,
       completedTurns: 0,
+      closedNotified: false,
       gatewayToken,
       ...(runtimePatchCleanup ? { runtimePatchCleanup } : {}),
       stderrTail: [],
       closed: false,
     };
     stateRef = state;
+    // Register pending spawn before awaiting initialize so terminate/cancel/dispose can reap it.
+    this.processSupervisor.trackPendingSpawn(input.sessionId, state);
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (d: string) => {
@@ -1527,6 +1561,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
     child.once("close", (code) => {
       state.closed = true;
+      this.processSupervisor.untrackPendingSpawn(input.sessionId, state);
       if (state.gatewayToken) {
         this.gateway?.revokeSessionToken(state.gatewayToken);
         state.gatewayToken = undefined;
@@ -1547,13 +1582,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         }
         state.mcpCleanup = undefined;
       }
-      if (this.onSessionClosed && !state.suppressClosedHook) {
-        try {
-          this.onSessionClosed(state.record.sessionId);
-        } catch {
-          // Ignore session closed hook errors.
-        }
-      }
+      this.emitSessionClosedOnce(state);
       const errMsg = `ACP harness "${this.profile.id}" exited (code=${code})${state.stderrTail.length ? `: ${state.stderrTail.join("").slice(-400)}` : ""}`;
       try {
         connection.close(new Error(errMsg));
@@ -1579,37 +1608,103 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         clientInfo: { name: "plexus", version: PLEXUS_CORE_VERSION },
       });
       state.agentCapabilities = initRes.agentCapabilities;
+      if (state.closed) {
+        throw new Error(
+          `ACP harness "${this.profile.id}" session "${input.sessionId}" was terminated during initialization`,
+        );
+      }
       return state;
     } catch (err) {
-      if (state.gatewayToken) {
-        this.gateway?.revokeSessionToken(state.gatewayToken);
-      }
-      if (state.runtimePatchCleanup) {
-        try {
-          state.runtimePatchCleanup();
-        } catch {
-          // Ignore cleanup errors.
-        }
-        state.runtimePatchCleanup = undefined;
-      }
-      try {
-        connection.close(err);
-      } catch {
-        // Ignore close error.
-      }
-      killChildCleanly(child);
+      await this.terminateChildProcess(state, err).catch(() => {});
       throw err;
     }
   }
 
-  private async spawnSessionImpl(input: SpawnSessionInput): Promise<SessionRecord> {
+  private emitSessionClosedOnce(state: ActiveAcpSession): void {
+    if (state.closedNotified || state.suppressClosedHook || !state.boundNotified) return;
+    state.closedNotified = true;
+    if (this.onSessionClosed) {
+      try {
+        this.onSessionClosed(state.record.sessionId, state.runtimeInstanceId);
+      } catch {
+        // Ignore session closed hook errors.
+      }
+    }
+  }
+
+  private assertAcquisitionAuthoritative(sessionId: string): void {
+    if (this.isAcquisitionAuthoritative && !this.isAcquisitionAuthoritative(sessionId)) {
+      const err = new Error(
+        `ACP harness "${this.profile.id}" acquisition invalidated for session "${sessionId}"`,
+      ) as Error & { code?: string };
+      err.code = "runtime_instance_rejected";
+      throw err;
+    }
+  }
+
+  private async commitValidatedSession(
+    sessionId: string,
+    state: ActiveAcpSession,
+    replaceInstanceId?: string,
+  ): Promise<void> {
+    if (replaceInstanceId !== undefined) {
+      if (
+        this.onRuntimeInstanceReplaced &&
+        !this.onRuntimeInstanceReplaced(sessionId, replaceInstanceId, state.runtimeInstanceId)
+      ) {
+        state.suppressClosedHook = true;
+        await this.terminateChildProcess(state);
+        const err = new Error(
+          `ACP harness "${this.profile.id}" runtime instance replacement rejected for session "${sessionId}"`,
+        ) as Error & { code?: string };
+        err.code = "runtime_instance_rejected";
+        throw err;
+      }
+    } else if (
+      this.onRuntimeInstanceBound &&
+      !this.onRuntimeInstanceBound(sessionId, state.runtimeInstanceId)
+    ) {
+      state.suppressClosedHook = true;
+      await this.terminateChildProcess(state);
+      const err = new Error(
+        `ACP harness "${this.profile.id}" runtime instance binding rejected for session "${sessionId}"`,
+      ) as Error & { code?: string };
+      err.code = "runtime_instance_rejected";
+      throw err;
+    }
+
+    this.processSupervisor.untrackPendingSpawn(sessionId, state);
+    state.boundNotified = true;
+    this.sessions.set(sessionId, state);
+    if (state.nativeSessionId && this.onNativeSessionIdBound) {
+      try {
+        this.onNativeSessionIdBound(sessionId, state.nativeSessionId, state.runtimeInstanceId);
+      } catch {
+        // Ignore native session persistence callback errors.
+      }
+    }
+  }
+
+  private async spawnSessionImpl(
+    input: SpawnSessionInput,
+    opts?: { replaceInstanceId?: string },
+  ): Promise<SessionRecord> {
     const existing = this.sessions.get(input.sessionId);
-    if (existing && !existing.closed) {
+    if (
+      existing &&
+      !existing.closed &&
+      existing.record.status !== "failed" &&
+      existing.record.status !== "cancelled"
+    ) {
       return existing.record;
+    }
+    if (existing) {
+      await this.terminateSession(input.sessionId);
     }
 
     const maxRetries = this.coldStartRetryDelaysMs.length;
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      this.assertAcquisitionAuthoritative(input.sessionId);
       const state = await this.openChildConnection({
         sessionId: input.sessionId,
         cwd: input.cwd,
@@ -1630,6 +1725,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       state.completedTurns = 0;
 
       try {
+        this.assertAcquisitionAuthoritative(input.sessionId);
         const mcpResolved =
           this.profile.injectPlexusMcp !== false && this.getMcpServers
             ? await this.getMcpServers({
@@ -1644,6 +1740,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
           state.mcpCleanup = mcpResolved.cleanup;
         }
+        this.assertAcquisitionAuthoritative(input.sessionId);
 
         const appendPrompt = state.systemPrompt?.trim();
         const supportsNativeAppend = supportsAntigravitySystemPromptAppend(state.agentCapabilities);
@@ -1654,7 +1751,11 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         if (sessionMeta) {
           state.systemPromptInjectedNatively = true;
         }
-
+        if (state.closed) {
+          throw new Error(
+            `ACP harness "${this.profile.id}" session "${input.sessionId}" was terminated before session/new`,
+          );
+        }
         const sessionRes = (await state.connection.agent.request(methods.agent.session.new, {
           cwd: state.cwdRoot,
           mcpServers,
@@ -1697,9 +1798,10 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           input.modelTarget,
         );
         await this.applySessionModeIfSupported(state, sessionRes, latestConfigOptions);
-        this.sessions.set(input.sessionId, state);
+        await this.commitValidatedSession(input.sessionId, state, opts?.replaceInstanceId);
         return state.record;
       } catch (err) {
+        state.suppressClosedHook = true;
         await this.terminateChildProcess(state);
         throw err;
       }
@@ -1710,16 +1812,24 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     );
   }
 
-  private async resumeSessionImpl(input: ResumeSessionInput): Promise<SessionRecord> {
+  private async resumeSessionImpl(
+    input: ResumeSessionInput,
+    opts?: { replaceInstanceId?: string },
+  ): Promise<SessionRecord> {
     const existing = this.sessions.get(input.sessionId);
-    if (existing && !existing.closed) {
+    if (
+      existing &&
+      !existing.closed &&
+      existing.record.status !== "failed" &&
+      existing.record.status !== "cancelled"
+    ) {
       return existing.record;
     }
-
-    const closing = this.closingSessions.get(input.sessionId);
-    if (closing) {
-      await closing.catch(() => {});
+    if (existing) {
+      await this.terminateSession(input.sessionId);
     }
+
+    await this.processSupervisor.awaitClosingSessions(input.sessionId, { swallowErrors: true });
 
     const target: ModelTarget = input.modelTarget ?? {
       harnessId: this.profile.id,
@@ -1729,6 +1839,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
     const maxRetries = this.coldStartRetryDelaysMs.length;
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      this.assertAcquisitionAuthoritative(input.sessionId);
       const state = await this.openChildConnection({
         sessionId: input.sessionId,
         cwd: input.cwd,
@@ -1750,6 +1861,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       state.completedTurns = 0;
 
       try {
+        this.assertAcquisitionAuthoritative(input.sessionId);
         const canResume = supportsAcpSessionResume(state.agentCapabilities);
         const canLoad = supportsAcpSessionLoad(state.agentCapabilities);
         if (!canResume && !canLoad) {
@@ -1774,6 +1886,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
           state.mcpCleanup = mcpResolved.cleanup;
         }
+        this.assertAcquisitionAuthoritative(input.sessionId);
 
         let resumeRes:
           | (Partial<NewSessionResponse> & {
@@ -1781,6 +1894,12 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
             })
           | undefined;
         const loadSessionSafely = async () => {
+          if (state.closed) {
+            throw new Error(
+              `ACP harness "${this.profile.id}" session "${input.sessionId}" was terminated before session/load`,
+            );
+          }
+          this.assertAcquisitionAuthoritative(input.sessionId);
           // Guard against historical session/update chunk replays streamed during session/load.
           state.suppressSessionUpdates = true;
           try {
@@ -1795,6 +1914,12 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         };
 
         if (canResume) {
+          if (state.closed) {
+            throw new Error(
+              `ACP harness "${this.profile.id}" session "${input.sessionId}" was terminated before session/resume`,
+            );
+          }
+          this.assertAcquisitionAuthoritative(input.sessionId);
           try {
             resumeRes = (await state.connection.agent.request(methods.agent.session.resume, {
               sessionId: input.nativeSessionId,
@@ -1873,9 +1998,10 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           await this.applySessionModeIfSupported(state, syntheticSessionRes, latestConfigOptions);
         }
 
-        this.sessions.set(input.sessionId, state);
+        await this.commitValidatedSession(input.sessionId, state, opts?.replaceInstanceId);
         return state.record;
       } catch (err) {
+        state.suppressClosedHook = true;
         await this.terminateChildProcess(state);
         throw err;
       }
@@ -1893,6 +2019,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       modelId: "default",
     };
 
+    this.assertAcquisitionAuthoritative(input.newSessionId);
     const state = await this.openChildConnection({
       sessionId: input.newSessionId,
       cwd: input.cwd,
@@ -1911,6 +2038,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     state.completedTurns = 0;
 
     try {
+      this.assertAcquisitionAuthoritative(input.newSessionId);
       if (!supportsAcpSessionFork(state.agentCapabilities)) {
         throw new Error(
           `ACP harness "${this.profile.id}" does not advertise native session/fork capability`,
@@ -1930,6 +2058,12 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       const mcpServers = Array.isArray(mcpResolved) ? mcpResolved : mcpResolved.servers;
       if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
         state.mcpCleanup = mcpResolved.cleanup;
+      }
+      this.assertAcquisitionAuthoritative(input.newSessionId);
+      if (state.closed) {
+        throw new Error(
+          `ACP harness "${this.profile.id}" session "${input.newSessionId}" was terminated before session/fork`,
+        );
       }
 
       const forkRes = (await state.connection.agent.request("session/fork", {
@@ -1971,9 +2105,10 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         await this.applySessionModeIfSupported(state, syntheticSessionRes, latestConfigOptions);
       }
 
-      this.sessions.set(input.newSessionId, state);
+      await this.commitValidatedSession(input.newSessionId, state);
       return state.record;
     } catch (err) {
+      state.suppressClosedHook = true;
       await this.terminateChildProcess(state);
       throw err;
     }
@@ -2737,6 +2872,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         isExecutorInitFailureBanner(bannerErr.message) &&
         !input.signal?.aborted
       ) {
+        let currentPinnedInstanceId = activeState.runtimeInstanceId;
+        let pinnedInstanceAlive = true;
         for (
           let rebuildAttempt = 0;
           rebuildAttempt < this.coldStartRetryDelaysMs.length &&
@@ -2772,9 +2909,12 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           const prevRole = activeState.record.role;
           const prevNativeUnrestricted = activeState.nativeUnrestricted;
 
-          activeState.activeTurn = undefined;
-          activeState.suppressClosedHook = true;
-          await this.terminateSession(input.sessionId);
+          if (pinnedInstanceAlive) {
+            activeState.activeTurn = undefined;
+            activeState.suppressClosedHook = true;
+            await this.terminateSession(input.sessionId);
+            pinnedInstanceAlive = false;
+          }
 
           let rebuiltRecord: SessionRecord | undefined;
           try {
@@ -2791,25 +2931,38 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
                 ...(prevNativeUnrestricted ? { nativeUnrestricted: true } : {}),
               };
               try {
-                rebuiltRecord = await this.resumeSessionImpl(resumeReq);
+                rebuiltRecord = await this.resumeSessionImpl(resumeReq, {
+                  replaceInstanceId: currentPinnedInstanceId,
+                });
               } catch (resumeErr) {
                 const classifiedResumeErr = classifyRuntimeError(resumeErr);
+                const errCode = (resumeErr as { code?: string } | undefined)?.code;
                 if (
+                  errCode !== "runtime_instance_rejected" &&
                   prevCompletedTurns === 0 &&
                   prevSpawnInput &&
                   !prevWasResumed &&
                   classifiedResumeErr.kind !== "session_not_found"
                 ) {
-                  rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput);
+                  rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput, {
+                    replaceInstanceId: currentPinnedInstanceId,
+                  });
                 } else {
                   throw resumeErr;
                 }
               }
             } else if (prevSpawnInput) {
-              rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput);
+              rebuiltRecord = await this.spawnSessionImpl(prevSpawnInput, {
+                replaceInstanceId: currentPinnedInstanceId,
+              });
             }
           } catch (rebuildErr) {
+            const errCode = (rebuildErr as { code?: string } | undefined)?.code;
             const classifiedRebuild = classifyRuntimeError(rebuildErr);
+            if (errCode === "runtime_instance_rejected") {
+              rebuildTerminalErr = classifiedRebuild;
+              break;
+            }
             // Never swallow authoritative session_not_found / auth / usage_limit / content_blocked
             // errors behind the older executor banner!
             if (
@@ -2831,6 +2984,8 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
           const rebuiltState = this.sessions.get(input.sessionId);
           if (!rebuiltState || rebuiltState.closed) break;
 
+          currentPinnedInstanceId = rebuiltState.runtimeInstanceId;
+          pinnedInstanceAlive = true;
           rebuiltState.completedTurns = prevCompletedTurns;
           rebuiltState.spawnInput = rebuiltState.spawnInput ?? prevSpawnInput;
           rebuiltState.resumeInput = rebuiltState.resumeInput ?? prevResumeInput;
@@ -2851,6 +3006,14 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
               ? detectMergedBanner(turnState.text, finalRespText)
               : undefined;
         }
+
+        if (!pinnedInstanceAlive && this.onSessionClosed) {
+          try {
+            this.onSessionClosed(input.sessionId, currentPinnedInstanceId);
+          } catch {
+            // Ignore session closed hook errors.
+          }
+        }
       }
 
       const lastReasoning = turnState.lastReasoning.trim() || undefined;
@@ -2865,6 +3028,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         return {
           status: "cancelled",
           text: rawText,
+          ...(activeState.nativeSessionId ? { nativeSessionId: activeState.nativeSessionId } : {}),
           ...(lastReasoning ? { lastReasoning } : {}),
           ...(stopReason ? { stopReason } : {}),
           ...(toolCallCount > 0 ? { toolCallCount } : {}),
@@ -2879,6 +3043,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
         return {
           status: "failed",
           text: "",
+          ...(activeState.nativeSessionId ? { nativeSessionId: activeState.nativeSessionId } : {}),
           ...(lastReasoning ? { lastReasoning } : {}),
           ...(stopReason ? { stopReason } : {}),
           ...(toolCallCount > 0 ? { toolCallCount } : {}),
@@ -2895,6 +3060,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       return {
         status: "completed",
         text: rawText,
+        ...(activeState.nativeSessionId ? { nativeSessionId: activeState.nativeSessionId } : {}),
         ...(lastReasoning ? { lastReasoning } : {}),
         ...(stopReason ? { stopReason } : {}),
         ...(toolCallCount > 0 ? { toolCallCount } : {}),
@@ -2915,6 +3081,7 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
       return {
         status: cancelled ? "cancelled" : "failed",
         text: turnState.text,
+        ...(activeState.nativeSessionId ? { nativeSessionId: activeState.nativeSessionId } : {}),
         ...(lastReasoning ? { lastReasoning } : {}),
         ...(toolCallCount > 0 ? { toolCallCount } : {}),
         error: errInfo.message,
@@ -2929,101 +3096,99 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
     }
   }
 
-  private async steerTurnImpl(sessionId: string, prompt: string): Promise<void> {
+  private async steerTurnImpl(sessionId: string, prompt: string): Promise<boolean> {
     const state = this.sessions.get(sessionId);
     if (!state || state.closed || !state.nativeSessionId) {
-      throw new Error(`Cannot steer closed or unknown ACP session "${sessionId}"`);
+      return false;
     }
     await state.connection.agent.request(methods.agent.session.prompt, {
       sessionId: state.nativeSessionId,
       prompt: [{ type: "text", text: prompt }],
     });
+    return true;
   }
 
-  private async terminateChildProcess(state: ActiveAcpSession): Promise<void> {
-    if (state.gatewayToken) {
-      this.gateway?.revokeSessionToken(state.gatewayToken);
-      state.gatewayToken = undefined;
-    }
-    if (state.runtimePatchCleanup) {
-      try {
-        state.runtimePatchCleanup();
-      } catch {
-        // Ignore runtime patch cleanup errors.
+  private terminateChildProcess(state: ActiveAcpSession, closeErr?: unknown): Promise<void> {
+    return this.processSupervisor.closeState(state, async () => {
+      if (state.gatewayToken) {
+        this.gateway?.revokeSessionToken(state.gatewayToken);
+        state.gatewayToken = undefined;
       }
-      state.runtimePatchCleanup = undefined;
-    }
-    if (state.mcpCleanup) {
-      try {
-        state.mcpCleanup();
-      } catch {
-        // Ignore MCP token cleanup errors.
-      }
-      state.mcpCleanup = undefined;
-    }
-    if (this.onSessionClosed && !state.suppressClosedHook) {
-      try {
-        this.onSessionClosed(state.record.sessionId);
-      } catch {
-        // Ignore session closed hook errors.
-      }
-    }
-    if (state.closed) return;
-    state.closed = true;
-    if (state.nativeSessionId && state.child.exitCode === null) {
-      void state.connection.agent
-        .notify(methods.agent.session.cancel, { sessionId: state.nativeSessionId })
-        .catch(() => {});
-      if (supportsAcpSessionClose(state.agentCapabilities)) {
-        let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      if (state.runtimePatchCleanup) {
         try {
-          await Promise.race([
-            state.connection.agent
-              .request(methods.agent.session.close, { sessionId: state.nativeSessionId })
-              .catch(() => undefined),
-            new Promise<void>((resolveTimeout) => {
-              closeTimer = setTimeout(resolveTimeout, 1500);
-            }),
-          ]);
-        } finally {
-          if (closeTimer) clearTimeout(closeTimer);
+          state.runtimePatchCleanup();
+        } catch {
+          // Ignore runtime patch cleanup errors.
         }
+        state.runtimePatchCleanup = undefined;
       }
-    }
-    const wasRunning = state.child.exitCode === null;
-    try {
-      state.connection.close();
-    } catch {
-      // Ignore already closed connection.
-    }
-    await waitForChildTreeTermination(state.child, 1500, wasRunning);
+      if (state.mcpCleanup) {
+        try {
+          state.mcpCleanup();
+        } catch {
+          // Ignore MCP token cleanup errors.
+        }
+        state.mcpCleanup = undefined;
+      }
+      this.emitSessionClosedOnce(state);
+      if (!state.closed) {
+        state.closed = true;
+        if (state.nativeSessionId && state.child.exitCode === null) {
+          void state.connection.agent
+            .notify(methods.agent.session.cancel, { sessionId: state.nativeSessionId })
+            .catch(() => {});
+          if (supportsAcpSessionClose(state.agentCapabilities)) {
+            let closeTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                state.connection.agent
+                  .request(methods.agent.session.close, { sessionId: state.nativeSessionId })
+                  .catch(() => undefined),
+                new Promise<void>((resolveTimeout) => {
+                  closeTimer = setTimeout(resolveTimeout, 1500);
+                }),
+              ]);
+            } finally {
+              if (closeTimer) clearTimeout(closeTimer);
+            }
+          }
+        }
+        const wasRunning = state.child.exitCode === null && state.child.signalCode === null;
+        try {
+          state.connection.close(closeErr);
+        } catch {
+          // Ignore already closed connection.
+        }
+        await waitForChildTreeTermination(state.child, 1500, wasRunning);
+        return;
+      }
+      try {
+        state.connection.close(closeErr);
+      } catch {
+        // Ignore already closed connection.
+      }
+      if (state.child.exitCode === null && state.child.signalCode === null) {
+        await waitForChildTreeTermination(state.child, 1500, true);
+      }
+    });
   }
 
   async terminateSession(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) {
-      const inflightClose = this.closingSessions.get(sessionId);
-      if (inflightClose) await inflightClose.catch(() => {});
-      return;
+    if (state) {
+      this.sessions.delete(sessionId);
     }
-    this.sessions.delete(sessionId);
-    const closePromise = this.terminateChildProcess(state).finally(() => {
-      if (this.closingSessions.get(sessionId) === closePromise) {
-        this.closingSessions.delete(sessionId);
-      }
-    });
-    this.closingSessions.set(sessionId, closePromise);
-    await closePromise;
+    await this.processSupervisor.closeSessionTargets(
+      sessionId,
+      state ? [state] : [],
+      (s) => this.terminateChildProcess(s),
+    );
   }
 
   async dispose(): Promise<void> {
     const activeStates = [...this.sessions.values()];
     this.sessions.clear();
-    const inflightClosings = [...this.closingSessions.values()];
-    await Promise.all([
-      ...activeStates.map((s) => this.terminateChildProcess(s)),
-      ...inflightClosings.map((p) => p.catch(() => {})),
-    ]);
+    await this.processSupervisor.disposeAll(activeStates, (s) => this.terminateChildProcess(s));
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -3032,8 +3197,16 @@ export class AcpHarnessAdapter implements HarnessAdapter, AsyncDisposable {
 
   private async cancelSessionImpl(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
-    await this.terminateChildProcess(state);
-    state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+    try {
+      await this.processSupervisor.closeSessionTargets(
+        sessionId,
+        state ? [state] : [],
+        (s) => this.terminateChildProcess(s),
+      );
+    } finally {
+      if (state) {
+        state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+      }
+    }
   }
 }

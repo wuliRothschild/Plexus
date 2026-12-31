@@ -72,6 +72,22 @@ function loadCardHtml(fileName: string, title: string, daemonUrl?: string): stri
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body><div id="app" data-card="${fileName}" data-daemon="${daemonUrl ?? ""}"><h3>${title}</h3><script>window.parent.postMessage({jsonrpc:"2.0",id:1,method:"ui/initialize",params:{protocolVersion:"2025-11-21"}},"*");</script></div></body></html>`;
 }
 
+function resolveNativeRuntimeHint(env: NodeJS.ProcessEnv): string | undefined {
+  for (const key of [
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "CODEX_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "ZCODE_SESSION_ID",
+    "DSH_SESSION_ID",
+    "KIMI_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+  ]) {
+    const val = env[key]?.trim();
+    if (val) return val;
+  }
+  return undefined;
+}
+
 function buildMcpCallerHeaders(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const headers: Record<string, string> = {
     "X-Plexus-Source": "mcp",
@@ -80,6 +96,10 @@ function buildMcpCallerHeaders(env: NodeJS.ProcessEnv = process.env): Record<str
   if (bridgeTaskId) {
     headers["X-Plexus-Caller"] = `task:${bridgeTaskId}`;
     return headers;
+  }
+  const nativeHint = resolveNativeRuntimeHint(env);
+  if (nativeHint) {
+    headers["X-Plexus-Native-Session-Id"] = nativeHint;
   }
   if (env.KETTU_MCP_SESSION === "1") {
     headers["X-Plexus-Caller-Host"] = "kettu";
@@ -222,7 +242,7 @@ export function createPlexusMcpServer(
     "plexus_bridge",
     {
       description:
-        "Delegate subagent tasks to any configured Agent Harness over the local Plexus daemon honoring active subagentRouting.mode (in native mode pass explicit harnessId or model; in plexus_default or plexus_only mode omitting them routes to the configured default target while inheriting active host permissions). Use action='run' for one-shot spawn+wait+result; use action='spawn' (with optional workspaceMode='worktree' for isolated detached Git worktrees) -> 'wait(waitAll: true, includeResults: true, consumeInbox: true)' -> 'merge(dryRun/apply/discard)' for parallel multi-worker orchestration. Also supports send (live steer/resume), fork (native fork fast-path or lossless cross-harness branch), wake (proactive resume/nudge), inbox, status, result, cancel, ask/reply (including blocking native multi-question prompts), sibling tell, approve/deny, models (with rolling gateway health), and gc.",
+        "Event-driven async subagent delegation & control over the local Plexus daemon honoring active subagentRouting.mode (in native mode pass explicit harnessId or model; in plexus_default or plexus_only mode omitting them routes to the configured default target). Start or control subagents with action='spawn', 'send' (queues while busy by default; now=true steers/preempts; report=true automatically pushes settled replies to your host session without polling), 'get' (non-destructive task state + immutable eventSeq reply continuation), 'history' (paginated turns), 'switch_agent' (in-place harness/model switch with handoff), 'stop' (recursive stop; 'cancel' compat alias), 'attach'/'detach' (non-destructively bind/release existing Plexus or native host sessions), 'run' (one-shot), 'fork', 'wake', 'wait', 'inbox', 'merge' (detached Git worktrees), 'reply', 'tell', 'approve'/'deny', 'models', and 'gc'.",
       inputSchema: BRIDGE_TOOL_SCHEMA,
     },
     async (input) => textOk(await forwardDaemon(getEndpoint, routeBridgeAction(input))),

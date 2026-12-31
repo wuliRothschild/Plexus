@@ -573,6 +573,12 @@ export function routeBridgeAction(
       | "run"
       | "spawn"
       | "send"
+      | "get"
+      | "history"
+      | "switch_agent"
+      | "stop"
+      | "attach"
+      | "detach"
       | "fork"
       | "wake"
       | "wait"
@@ -590,6 +596,10 @@ export function routeBridgeAction(
       | "models"
       | "gc";
     harnessId?: string;
+    sessionId?: string;
+    nativeSessionId?: string;
+    ownerHost?: string;
+    ownerSessionId?: string;
     taskId?: string;
     taskIds?: string[];
     targetTask?: string;
@@ -608,12 +618,24 @@ export function routeBridgeAction(
     reqId?: string;
     reason?: string;
     tier?: "read" | "work" | "full";
+    permissionPolicy?: "read-only" | "ask" | "auto-edit" | "full-auto";
     model?: string;
     effort?: string;
     cwd?: string;
+    fallbackCwd?: string;
     workspaceMode?: "inherit" | "worktree" | "share";
     systemPrompt?: string;
     caller?: string;
+    now?: boolean;
+    report?: boolean;
+    replyDelivery?: "inline" | "notify_only";
+    maxInlineChars?: number;
+    eventSeq?: number;
+    replyOffset?: number;
+    replyLimit?: number;
+    beforeTurn?: number;
+    summarize?: boolean;
+    cascade?: boolean;
     status?: string;
     activeOnly?: boolean;
     limit?: number;
@@ -645,14 +667,21 @@ export function routeBridgeAction(
           ...(input.harnessId ? { harnessId: input.harnessId } : {}),
           prompt: input.prompt ?? input.message ?? "",
           ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          ...(input.fallbackCwd?.trim() ? { fallbackCwd: input.fallbackCwd.trim() } : {}),
           ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
           caller,
+          ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
+          ...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
           ...(input.name ? { name: input.name } : {}),
           ...(input.role ? { role: input.role } : {}),
           ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.permissionPolicy ? { permissionPolicy: input.permissionPolicy } : {}),
           ...(input.model ? { model: input.model } : {}),
           ...(input.effort ? { effort: input.effort } : {}),
           ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+          ...(input.report !== undefined ? { report: input.report } : {}),
+          ...(input.replyDelivery ? { replyDelivery: input.replyDelivery } : {}),
+          ...(input.maxInlineChars !== undefined ? { maxInlineChars: input.maxInlineChars } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           waitTimeoutMs: clampMcpWaitMs(input.waitTimeoutMs),
         },
@@ -665,14 +694,21 @@ export function routeBridgeAction(
           ...(input.harnessId ? { harnessId: input.harnessId } : {}),
           prompt: input.prompt ?? input.message ?? "",
           ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          ...(input.fallbackCwd?.trim() ? { fallbackCwd: input.fallbackCwd.trim() } : {}),
           ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
           caller,
+          ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
+          ...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
           ...(input.name ? { name: input.name } : {}),
           ...(input.role ? { role: input.role } : {}),
           ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.permissionPolicy ? { permissionPolicy: input.permissionPolicy } : {}),
           ...(input.model ? { model: input.model } : {}),
           ...(input.effort ? { effort: input.effort } : {}),
           ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+          ...(input.report !== undefined ? { report: input.report } : {}),
+          ...(input.replyDelivery ? { replyDelivery: input.replyDelivery } : {}),
+          ...(input.maxInlineChars !== undefined ? { maxInlineChars: input.maxInlineChars } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
       ];
@@ -684,8 +720,88 @@ export function routeBridgeAction(
           caller,
           ...(input.prompt ?? input.message ? { prompt: input.prompt ?? input.message } : {}),
           ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.permissionPolicy ? { permissionPolicy: input.permissionPolicy } : {}),
+          ...(input.now !== undefined ? { now: input.now } : {}),
+          ...(input.report !== undefined ? { report: input.report } : {}),
+          ...(input.replyDelivery ? { replyDelivery: input.replyDelivery } : {}),
+          ...(input.maxInlineChars !== undefined ? { maxInlineChars: input.maxInlineChars } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
+      ];
+    case "get":
+      return [
+        "GET",
+        `/api/bridge/tasks/${taskRef}${buildQuery({
+          caller,
+          view: "get",
+          eventSeq: input.eventSeq,
+          replyOffset: input.replyOffset,
+          replyLimit: input.replyLimit,
+        })}`,
+      ];
+    case "history":
+      return [
+        "GET",
+        `/api/bridge/tasks/${taskRef}/history${buildQuery({
+          caller,
+          beforeTurn: input.beforeTurn,
+          limit: input.limit,
+        })}`,
+      ];
+    case "switch_agent":
+      return [
+        "POST",
+        `/api/bridge/tasks/${taskRef}/switch-agent`,
+        {
+          caller,
+          ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
+          ...(input.summarize !== undefined ? { summarize: input.summarize } : {}),
+          ...(input.prompt ?? input.message ? { prompt: input.prompt ?? input.message } : {}),
+          ...(input.report !== undefined ? { report: input.report } : {}),
+          ...(input.replyDelivery ? { replyDelivery: input.replyDelivery } : {}),
+          ...(input.maxInlineChars !== undefined ? { maxInlineChars: input.maxInlineChars } : {}),
+          ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.permissionPolicy ? { permissionPolicy: input.permissionPolicy } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "stop":
+      return [
+        "POST",
+        `/api/bridge/tasks/${taskRef}/stop`,
+        {
+          caller,
+          ...(input.cascade !== undefined ? { cascade: input.cascade } : {}),
+        },
+      ];
+    case "attach":
+      return [
+        "POST",
+        "/api/bridge/attach",
+        {
+          caller,
+          ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
+          ...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
+          ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+          ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+          ...(input.nativeSessionId ? { nativeSessionId: input.nativeSessionId } : {}),
+          ...(input.name ? { name: input.name } : {}),
+          ...(input.role ? { role: input.role } : {}),
+          ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+          ...(input.fallbackCwd?.trim() ? { fallbackCwd: input.fallbackCwd.trim() } : {}),
+          ...(input.report !== undefined ? { report: input.report } : {}),
+          ...(input.replyDelivery ? { replyDelivery: input.replyDelivery } : {}),
+          ...(input.maxInlineChars !== undefined ? { maxInlineChars: input.maxInlineChars } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+        },
+      ];
+    case "detach":
+      return [
+        "POST",
+        `/api/bridge/tasks/${taskRef}/detach`,
+        { caller },
       ];
     case "fork":
       return [
@@ -700,10 +816,14 @@ export function routeBridgeAction(
           ...(input.model ? { model: input.model } : {}),
           ...(input.effort ? { effort: input.effort } : {}),
           ...(input.tier ? { tier: input.tier } : {}),
+          ...(input.permissionPolicy ? { permissionPolicy: input.permissionPolicy } : {}),
           ...(input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
           ...(input.workspaceMode ? { workspaceMode: input.workspaceMode } : {}),
           ...(input.upToTurn !== undefined ? { upToTurn: input.upToTurn } : {}),
           ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
+          ...(input.report !== undefined ? { report: input.report } : {}),
+          ...(input.replyDelivery ? { replyDelivery: input.replyDelivery } : {}),
+          ...(input.maxInlineChars !== undefined ? { maxInlineChars: input.maxInlineChars } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
       ];
@@ -714,6 +834,9 @@ export function routeBridgeAction(
         {
           caller,
           ...(input.prompt ?? input.message ? { prompt: input.prompt ?? input.message } : {}),
+          ...(input.report !== undefined ? { report: input.report } : {}),
+          ...(input.replyDelivery ? { replyDelivery: input.replyDelivery } : {}),
+          ...(input.maxInlineChars !== undefined ? { maxInlineChars: input.maxInlineChars } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         },
       ];
@@ -902,6 +1025,9 @@ export function routeGroupAction(
       base64Data?: string;
     }>;
     replyToSeq?: number;
+    seq?: number;
+    bodyOffset?: number;
+    bodyLimit?: number;
     afterSeq?: number;
     sinceSeq?: number;
     limit?: number;
@@ -1015,6 +1141,9 @@ export function routeGroupAction(
       return [
         "GET",
         `/api/groups/${g}/messages${buildQuery({
+          seq: input.seq,
+          bodyOffset: input.bodyOffset,
+          bodyLimit: input.bodyLimit,
           afterSeq: input.afterSeq ?? input.sinceSeq,
           channel: input.channel,
           limit: input.limit,

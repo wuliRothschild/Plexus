@@ -593,6 +593,7 @@ describe("v0.1.6 Session Picker Discovery, Bridge Dedup, Workflow session_not_fo
           };
         },
         cancelSession: async () => {},
+        terminateSession: async () => {},
       },
     };
 

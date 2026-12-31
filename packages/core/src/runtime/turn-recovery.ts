@@ -113,3 +113,24 @@ export function isTransientRecoverableTurnError(
   const classified = classifyRuntimeError(errorText);
   return classified.kind === "transient";
 }
+
+/**
+ * Single source of truth determining when retrying an error requires rebuilding a fresh runtime
+ * subprocess (re-syncing isolated credentials and dropping any poisoned in-memory OAuth/transport state).
+ */
+export function requiresFreshRuntimeProcessAfterError(kind?: RuntimeErrorKind): boolean {
+  return (
+    kind === "usage_limit" ||
+    kind === "auth" ||
+    kind === "transient" ||
+    kind === "unavailable"
+  );
+}
+
+/**
+ * Single source of truth determining when a turn error indicates stale/exhausted in-process credentials
+ * requiring immediate subprocess teardown strictly BEFORE returning/throwing from the runtime adapter.
+ */
+export function requiresImmediateProcessTeardownAfterError(kind?: RuntimeErrorKind): boolean {
+  return kind === "usage_limit" || kind === "auth";
+}

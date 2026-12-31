@@ -5,6 +5,11 @@ export {
   type PlexusLogoProps,
 } from "./components/common/PlexusLogo.js";
 export {
+  ModalShell,
+  type ModalShellProps,
+  type ModalShellSize,
+} from "./components/layout/ModalShell.js";
+export {
   CollapsiblePanel,
   type CollapsiblePanelProps,
 } from "./components/layout/CollapsiblePanel.js";
@@ -236,6 +241,18 @@ export {
   RuntimeModelSelector,
   type RuntimeModelSelectorProps,
 } from "./components/sessions/RuntimeModelSelector.js";
+export {
+  HostSessionPickerModal,
+  hostSessionKey,
+  type HostSessionPickerDetailContext,
+  type HostSessionPickerModalProps,
+} from "./components/sessions/HostSessionPickerModal.js";
+export {
+  buildSessionTree,
+  flattenSessionTree,
+  type FlattenedSessionTreeRow,
+  type SessionTreeNode,
+} from "./components/sessions/session-tree.js";
 export {
   CreateSessionModal,
   type CreateSessionModalProps,

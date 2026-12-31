@@ -69,7 +69,10 @@ export type DriverFactory = (sink: WorkflowReportSink) => WorkflowDriver;
  */
 export interface RunControlBinding {
   bind(
-    engine: Pick<WorkflowEngine, "setMaxConcurrency" | "fillHole" | "openHoles" | "filledHoles">,
+    engine: Pick<
+      WorkflowEngine,
+      "setMaxConcurrency" | "fillHole" | "openHoles" | "filledHoles" | "cancelActorActiveAsk"
+    >,
   ): void;
 }
 
@@ -205,7 +208,7 @@ export interface RunWorkflowOptions {
   /**
    * Optional synchronous transaction wrapper enclosing `new WorkflowEngine(...)` (createRun +
    * initial `run-started` / `run-launched` / `usage-updated` events) and `control.bind(engine)`,
-   * ensuring atomic all-or-nothing startup and amend predecessor supersession (P0-8).
+   * ensuring atomic all-or-nothing startup and amend predecessor supersession.
    */
   runStartupTransaction?: (fn: () => void) => void;
 }

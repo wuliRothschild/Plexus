@@ -296,7 +296,10 @@ export type ResumeWorkflowResult =
 interface ActiveRunControl {
   runId: string;
   abortController: AbortController;
-  engine?: Pick<WorkflowEngine, "setMaxConcurrency" | "fillHole" | "openHoles" | "filledHoles">;
+  engine?: Pick<
+    WorkflowEngine,
+    "setMaxConcurrency" | "fillHole" | "openHoles" | "filledHoles" | "cancelActorActiveAsk"
+  >;
   driver?: PlexusWorkflowDriver;
   settled: Promise<RunSettlement>;
   currentScriptText: string;
@@ -374,14 +377,14 @@ export class WorkflowRunService {
   private readonly amendingPredecessors = new Set<string>();
   private readonly runGraphs = new Map<string, CreateWorkflowCausalityGraph>();
   private liveProjectionState: WorkflowRunsState = { revision: 0, runs: [] };
-  /** Tracks synchronous in-flight launch/resume/amend/approve work before `activeRuns.set()` (P1-22). */
+  /** Tracks synchronous in-flight launch/resume/amend/approve work before `activeRuns.set`. */
   private pendingWorkCount = 0;
 
   constructor(private readonly daemon: PlexusDaemon) {
     this.hub = new SavedWorkflowHub(daemon.paths);
   }
 
-  /** Marks an in-flight workflow admission/startup operation so `shutdown?ifIdle=1` returns 409 (P1-22). */
+  /** Marks an in-flight workflow admission/startup operation so `shutdown?ifIdle=1` returns 409. */
   beginPendingWork(): () => void {
     this.pendingWorkCount += 1;
     let released = false;
@@ -557,7 +560,7 @@ export class WorkflowRunService {
   /**
    * Atomically replaces matching `pending` drafts with `nextApproval` in ONE SQLite transaction.
    * If inserting `nextApproval` throws (e.g. SQLITE_BUSY), the transaction rolls back so existing
-   * pending approvals are NEVER lost (P1-11 / P1-12).
+   * pending approvals are NEVER lost.
    */
   replacePendingApprovalsAtomically(
     replaceable: readonly PendingWorkflowApproval[],
@@ -625,7 +628,7 @@ export class WorkflowRunService {
       if (match.excludeApprovalId && appr.approvalId === match.excludeApprovalId) continue;
 
       // Strict `(ownerHost, parentSessionId)` tuple matching: unscoped requests NEVER delete
-      // Kettu/Antigravity owned pending approvals, and distinct hosts/sessions stay isolated (P1-12).
+      // Kettu/Antigravity owned pending approvals, and distinct hosts/sessions stay isolated.
       const apprHost = appr.ownerHost ?? "";
       const apprParent = appr.parentSessionId?.trim() ?? "";
       if (normHost !== apprHost || normParent !== apprParent) continue;
@@ -1079,7 +1082,7 @@ export class WorkflowRunService {
 
       // Clear matching `pending` approvals ONLY AFTER `executeRun` passed the confirmed creation boundary,
       // strictly scoped to the same owner host/session and never touching `launching` single-flight drafts.
-      // Best-effort post-commit cleanup: transient SQLITE_BUSY here must NEVER fail an already-committed launch (P1-11).
+      // Best-effort post-commit cleanup: transient SQLITE_BUSY here must NEVER fail an already-committed launch.
       try {
         const replaceable = this.findReplaceablePendingApprovals({
           scriptHash: prepared.scriptHash,
@@ -1328,7 +1331,7 @@ export class WorkflowRunService {
     }
 
     // Re-read the committed run row INSIDE the rollback guard so ANY failure after CAS claim
-    // (including SQLITE_BUSY on `getRun`) cleanly restores both `dwf_run` and reopened `dwf_node` rows (P0-9).
+    // (including SQLITE_BUSY on `getRun`) cleanly restores both `dwf_run` and reopened `dwf_node` rows.
     // Once `startupConfirmed` flips after control binding + activeRuns registration, never roll back.
     let startupConfirmed = false;
     try {
@@ -1447,7 +1450,7 @@ export class WorkflowRunService {
       throw new Error(`Amended workflow compilation failed: ${msg}`);
     }
 
-    // Verify completed ask messageBoundaries BEFORE aborting any running predecessor (P0-8).
+    // Verify completed ask messageBoundaries BEFORE aborting any running predecessor.
     validatePredecessorMessageBoundaries(this.daemon.journal, predecessorRunId);
 
     const canonicalSubagentModel = await this.resolveCanonicalSubagentModel(resolvedSubagentModel, {
@@ -1512,7 +1515,7 @@ export class WorkflowRunService {
       // Phase 2+3 (Single atomic SQLite transaction inside `createRun`):
       // Creates the new `dwf_run`, claims single-successor `superseded_by` CAS (preserving terminal
       // `completed`/`errored` predecessor status), and cancels predecessor interactions/outbox BEFORE
-      // registering `activeRuns` or publishing `workflow.notification(started)` (P0-8).
+      // registering `activeRuns` or publishing `workflow.notification(started)`.
       const handle = await this.executeRun({
         runId: newRunId,
         scriptText: prepared.scriptText,
@@ -1690,7 +1693,7 @@ export class WorkflowRunService {
     }> = [];
 
     if (this.daemon.db.isOpen) {
-      // Read-only discovery before atomic deletion so a failed DB delete never cancels interactions/outbox (P1-16).
+      // Read-only discovery before atomic deletion so a failed DB delete never cancels interactions/outbox.
       transferred = this.daemon.journal.findTransferredSessionsForRunDeletion(runId);
       const sessionIds = new Set<string>();
       for (const rec of this.daemon.sessions.list({ scopeId: `run:${runId}` })) {
@@ -1714,7 +1717,7 @@ export class WorkflowRunService {
 
     // Atomically cancel open interactions & pending Outbox rows BEFORE physically deleting
     // `plexus_interactions` inside ONE SQLite transaction so in-memory waiters settle on commit
-    // and roll back cleanly if `journal.deleteRun` fails (P1-16).
+    // and roll back cleanly if `journal.deleteRun` fails.
     const deleted = this.daemon.db.isOpen
       ? this.daemon.db.transaction(() => {
           if (!this.daemon.journal.getRun(runId)) return false;
@@ -2139,6 +2142,36 @@ export class WorkflowRunService {
       },
     });
     return { ...res, ...(projection ? { projection } : {}) };
+  }
+
+  async cancelActorAsk(
+    runId: string,
+    siteId: string,
+    ordinal: number,
+  ): Promise<Record<string, unknown>> {
+    const active = this.activeRuns.get(runId);
+    if (!active?.driver) {
+      return { ok: false, handled: false, runId, siteId, ordinal };
+    }
+    // Scheduler-authoritative cancellation FIRST so liveNodes, activeAsks, journal & deferred ask
+    // settle cleanly before syncing runtime adapter + logical/physical sessions.
+    const schedulerRes = active.engine?.cancelActorActiveAsk({ siteId, ordinal }) ?? {
+      cancelled: false,
+    };
+    const res = await active.driver.cancelActorActiveAsk({
+      siteId,
+      ordinal,
+      alreadyCancelledInEngine: schedulerRes.cancelled,
+    });
+    return {
+      ...res,
+      schedulerCancelled: schedulerRes.cancelled,
+      cancelledActiveAsk: Boolean(res.cancelledActiveAsk || schedulerRes.cancelled),
+      handled: Boolean(res.handled || schedulerRes.cancelled),
+      runId,
+      siteId,
+      ordinal,
+    };
   }
 
   /**
@@ -2718,7 +2751,7 @@ export class WorkflowRunService {
   private reconcileOpenHoleInteractions(): void {
     if (!this.daemon.db.isOpen) return;
     // Scan ALL non-terminal runs (no 200-run truncation) AND inspect every open hole interaction's
-    // own runId directly so valid waiting holes beyond run #200 are NEVER spuriously cancelled (P1-14).
+    // own runId directly so valid waiting holes beyond run #200 are NEVER spuriously cancelled.
     const nonTerminalRows = this.daemon.db
       .prepare(
         `SELECT run_id FROM dwf_run
@@ -2912,6 +2945,9 @@ export class WorkflowRunService {
     daemon.registerWorkflowActorModelSwitcher((runId, siteId, ordinal, targetModel) =>
       this.switchActorModel(runId, siteId, ordinal, targetModel),
     );
+    daemon.registerWorkflowActorCanceller((runId, siteId, ordinal) =>
+      this.cancelActorAsk(runId, siteId, ordinal),
+    );
     this.reconcileOpenHoleInteractions();
     registerWorkflowRoutes(daemon, this);
   }
@@ -3009,7 +3045,7 @@ export class WorkflowRunService {
         ownerLabel: params.ownerLabel,
       };
 
-      // Reliable launch confirmation barrier (Codex P1-6):
+      // Reliable launch confirmation barrier (Codex):
       // Resolves strictly AFTER `new WorkflowEngine(...)` commits `dwf_run` and binds control.
       // Rejects BEFORE registering `activeRuns` or publishing `started` if driver/engine init fails.
       let resolveRunReady!: () => void;
@@ -3075,7 +3111,7 @@ export class WorkflowRunService {
                 this.daemon.db.afterCommit(() => {
                   // Confirm startup FIRST (SQLite startup transaction is already durably committed),
                   // then drain post-commit progress callbacks in isolated try/catch so a transient
-                  // SQLITE_BUSY on `workflow.progress` NEVER swallows startup confirmation (P0-8 / P0-9).
+                  // SQLITE_BUSY on `workflow.progress` NEVER swallows startup confirmation.
                   resolveRunReady();
                   for (const cb of bufferedStartupCallbacks.splice(0)) {
                     try {
@@ -3098,7 +3134,7 @@ export class WorkflowRunService {
         bind(engine) {
           controlRecord.engine = engine;
           // Execute predecessor supersession & cleanup atomically INSIDE the startup transaction
-          // AFTER `createRun`, `run-started`, `run-launched`, and `usage-updated` have all succeeded (P0-8).
+          // AFTER `createRun`, `run-started`, `run-launched`, and `usage-updated` have all succeeded.
           params.onCommitSuccession?.(params.runId);
           if (!insideStartupTx) {
             resolveRunReady();
@@ -3276,7 +3312,7 @@ export class WorkflowRunService {
     params.onStartupConfirmed?.();
 
     // Point of no return: the run is durably committed and registered. All post-commit graph/started
-    // telemetry MUST be best-effort so transient SQLITE_BUSY NEVER reports failure or reopens approvals (P0-8 / P1-11).
+    // telemetry MUST be best-effort so transient SQLITE_BUSY NEVER reports failure or reopens approvals.
     try {
       if (params.compiled.boundedGraph) {
         this.runGraphs.set(params.runId, params.compiled.boundedGraph);

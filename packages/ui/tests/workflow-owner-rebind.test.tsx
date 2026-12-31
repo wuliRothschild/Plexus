@@ -146,8 +146,12 @@ describe("v0.1.6 Workflow Lead Session Rebinding UI", () => {
     fireEvent.click(screen.getAllByRole("button", { name: /Switch Lead/i })[0]!);
     await waitFor(() => expect(onLoadHostSessions).toHaveBeenCalled());
 
-    // Matching cwd session MUST be pinned above non-matching session despite older updatedAt
+    // In v0.1.7 "All Directories" view, matching cwd folder starts expanded while non-matching folders start collapsed.
     const matchBtn = await screen.findByText("Matching Repo Lead");
+    expect(screen.queryByText("Other Project Session")).not.toBeInTheDocument();
+
+    // Expanding all folders reveals the non-matching folder pinned below the matching cwd folder.
+    fireEvent.click(screen.getByTestId("picker-toggle-all-folders-btn"));
     const otherBtn = screen.getByText("Other Project Session");
     expect(
       Boolean(matchBtn.compareDocumentPosition(otherBtn) & Node.DOCUMENT_POSITION_FOLLOWING),

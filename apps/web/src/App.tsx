@@ -43,6 +43,7 @@ import {
   GlobalOverlayScrollbars,
   GroupView,
   KanbanBoardView,
+  ModalShell,
   ModelSwitchModal,
   NativeSessionPickerModal,
   NeedsYouView,
@@ -2431,7 +2432,17 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
                   onSendTurn={async (sid, req) => {
                     try {
                       const res = await client.sendSessionTurn(sid, req);
-                      usePlexusStore.getState().setSessionTranscript(sid, res.entries);
+                      if (res.session) {
+                        usePlexusStore.getState().upsertSession(res.session);
+                      }
+                      if (Array.isArray(res.entries)) {
+                        usePlexusStore.getState().setSessionTranscript(sid, res.entries);
+                      } else {
+                        const tr = await client.getSessionTranscript(sid).catch(() => null);
+                        if (tr) {
+                          usePlexusStore.getState().setSessionTranscript(sid, tr.entries);
+                        }
+                      }
                     } catch (err) {
                       showErrorNote(err);
                       void client
@@ -2859,103 +2870,95 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
 
       {/* Create Kanban Board / Team Run Modal */}
       {createEntityModal ? (
-        <div
-          className="plexus-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={
+        <ModalShell
+          open
+          onClose={() => setCreateEntityModal(null)}
+          ariaLabel={
             createEntityModal === "kanban"
               ? msg.app.createKanbanModalTitle
               : msg.app.createTeamModalTitle
           }
-          data-testid={`create-${createEntityModal}-modal`}
-        >
-          <form
-            className="plexus-modal-card"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const trimmed = createEntityName.trim();
-              if (!trimmed) return;
-              const target = createEntityModal;
-              setCreateEntityModal(null);
-              setCreateEntityName("");
-              if (target === "kanban") {
-                void client
-                  .createKanbanBoard(trimmed)
-                  .then(async (res) => {
-                    setSelectedBoardId(res.board.id);
-                    navigateTab("kanban");
-                    await hydrateAll();
-                  })
-                  .catch(showErrorNote);
-              } else {
-                void client
-                  .createTeamRun(trimmed)
-                  .then(async (res) => {
-                    setSelectedTeamId(res.run.id);
-                    navigateTab("teamwork");
-                    await hydrateAll();
-                  })
-                  .catch(showErrorNote);
-              }
-            }}
-          >
-            <div className="plexus-row-between">
-              <div className="plexus-row-gap" style={{ gap: 6 }}>
-                {createEntityModal === "kanban" ? (
-                  <Kanban size={15} style={{ color: "var(--plexus-accent)" }} />
-                ) : (
-                  <Users size={15} style={{ color: "var(--plexus-accent)" }} />
-                )}
-                <strong>
+          testId={`create-${createEntityModal}-modal`}
+          size="sm"
+          icon={
+            createEntityModal === "kanban" ? (
+              <Kanban size={15} style={{ color: "var(--plexus-accent)" }} />
+            ) : (
+              <Users size={15} style={{ color: "var(--plexus-accent)" }} />
+            )
+          }
+          title={
+            createEntityModal === "kanban"
+              ? msg.app.createKanbanModalTitle
+              : msg.app.createTeamModalTitle
+          }
+          closeLabel={msg.workflow.cancelBtn}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const trimmed = createEntityName.trim();
+            if (!trimmed) return;
+            const target = createEntityModal;
+            setCreateEntityModal(null);
+            setCreateEntityName("");
+            if (target === "kanban") {
+              void client
+                .createKanbanBoard(trimmed)
+                .then(async (res) => {
+                  setSelectedBoardId(res.board.id);
+                  navigateTab("kanban");
+                  await hydrateAll();
+                })
+                .catch(showErrorNote);
+            } else {
+              void client
+                .createTeamRun(trimmed)
+                .then(async (res) => {
+                  setSelectedTeamId(res.run.id);
+                  navigateTab("teamwork");
+                  await hydrateAll();
+                })
+                .catch(showErrorNote);
+            }
+          }}
+          footer={
+            <>
+              <span />
+              <div className="plexus-row-gap" style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className="plexus-btn-secondary"
+                  onClick={() => setCreateEntityModal(null)}
+                >
+                  {msg.workflow.cancelBtn}
+                </button>
+                <button
+                  type="submit"
+                  className="plexus-btn-primary"
+                  data-testid={`create-${createEntityModal}-submit`}
+                  disabled={!createEntityName.trim()}
+                >
                   {createEntityModal === "kanban"
-                    ? msg.app.createKanbanModalTitle
-                    : msg.app.createTeamModalTitle}
-                </strong>
+                    ? msg.kanban.createBoardBtn
+                    : msg.teamwork.startTeamBtn}
+                </button>
               </div>
-              <button
-                type="button"
-                className="plexus-icon-btn"
-                aria-label={msg.workflow.cancelBtn}
-                onClick={() => setCreateEntityModal(null)}
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <input
-              type="text"
-              className="plexus-input"
-              data-testid={`create-${createEntityModal}-input`}
-              autoFocus
-              placeholder={
-                createEntityModal === "kanban"
-                  ? msg.kanban.newBoardPlaceholder
-                  : msg.teamwork.newTeamPlaceholder
-              }
-              value={createEntityName}
-              onChange={(e) => setCreateEntityName(e.target.value)}
-            />
-            <div className="plexus-row-between" style={{ justifyContent: "flex-end", gap: 8 }}>
-              <button
-                type="button"
-                className="plexus-btn-xs"
-                onClick={() => setCreateEntityModal(null)}
-              >
-                {msg.workflow.cancelBtn}
-              </button>
-              <button
-                type="submit"
-                className="plexus-btn-primary"
-                data-testid={`create-${createEntityModal}-submit`}
-                disabled={!createEntityName.trim()}
-              >
-                {createEntityModal === "kanban"
-                  ? msg.kanban.createBoardBtn
-                  : msg.teamwork.startTeamBtn}
-              </button>
-            </div>
-          </form>
-        </div>
+            </>
+          }
+        >
+          <input
+            type="text"
+            className="plexus-input"
+            data-testid={`create-${createEntityModal}-input`}
+            autoFocus
+            placeholder={
+              createEntityModal === "kanban"
+                ? msg.kanban.newBoardPlaceholder
+                : msg.teamwork.newTeamPlaceholder
+            }
+            value={createEntityName}
+            onChange={(e) => setCreateEntityName(e.target.value)}
+          />
+        </ModalShell>
       ) : null}
 
       {/* Native Session Picker Modal (Create Group / Add Native Members) */}
@@ -2970,6 +2973,9 @@ export function App({ initialBaseUrl, initialToken, initialTab = "workflow" }: A
               : []
           }
           boards={store.kanbanBoards}
+          registeredHarnesses={harnesses.map((h) => h.id)}
+          onLoadHostSessions={handleLoadHostSessions}
+          onLoadHostSessionPreview={handleLoadHostSessionPreview}
           onLoadNativeSessions={async (opts) => {
             const res = await client.discoverNativeSessions(opts);
             return res.sessions ?? [];

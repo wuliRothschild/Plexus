@@ -8,14 +8,14 @@ Orchestration control plane and desktop workbench for native Agent Harnesses.
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![Version](https://img.shields.io/badge/version-v0.1.6-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6)
+[![Version](https://img.shields.io/badge/version-v0.1.7-E8913A?style=flat-square)](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.7)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/Node%2024%20%2B%20React%2019-Tauri%202-5BC67A?style=flat-square)](https://tauri.app)
 
 </div>
 
 <p align="center">
-  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.6 End-to-End Orchestration Demo" width="100%" />
+  <img src="docs/assets/plexus-demo.gif" alt="Plexus v0.1.7 End-to-End Orchestration Demo" width="100%" />
 </p>
 
 ## Overview
@@ -122,10 +122,10 @@ The three-pane shell supports 20% to 80% drag-resizable splits, right-click cont
 
 ### Prebuilt desktop shell (Windows x64)
 
-`Plexus-v0.1.6-windows-x64.exe` is the precompiled Tauri 2 desktop client shell (no Rust toolchain required). It attaches to a running local `PlexusDaemon` or launches the daemon via Node.js `>= 24` using the built Plexus CLI (`packages/cli/dist/index.js`).
+`Plexus-v0.1.7-windows-x64.exe` is the precompiled Tauri 2 desktop client shell (no Rust toolchain required). It attaches to a running local `PlexusDaemon` or launches the daemon via Node.js `>= 24` using the built Plexus CLI (`packages/cli/dist/index.js`).
 
 1. Install **Node.js 24+** and prepare the local CLI/daemon (either start an existing `PlexusDaemon`, or clone this repository and run `pnpm install && pnpm build` once to build `packages/cli/dist/index.js`).
-2. Download `Plexus-v0.1.6-windows-x64.exe` from the [v0.1.6 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.6).
+2. Download `Plexus-v0.1.7-windows-x64.exe` from the [v0.1.7 Release](https://github.com/wuliRothschild/Plexus/releases/tag/v0.1.7).
 3. Launch the executable either:
    - with an already-running local daemon (`node packages/cli/dist/index.js daemon start`),
    - from inside the built checkout (so `packages/cli/dist/index.js` is discovered automatically), or

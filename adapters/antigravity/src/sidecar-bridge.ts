@@ -1,13 +1,22 @@
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, watch, type FSWatcher } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { formatWorkflowWakeupMessage } from "@plexus/core";
-import { isSessionNotFoundError, type HostSessionDescriptor, type UiSurfacePlugin } from "@plexus/protocol";
+import {
+  PLEXUS_VERSION,
+  isSessionNotFoundError,
+  measureWin32QuotedArgvChars,
+  type HostBridgeCapabilities,
+  type HostBridgeResolveSessionResult,
+  type HostSessionDescriptor,
+  type UiSurfacePlugin,
+} from "@plexus/protocol";
 
 export { formatWorkflowWakeupMessage };
 
@@ -33,6 +42,10 @@ export interface PlexusSidecarServerOptions {
   enableDaemonWakeup?: boolean;
   /** Heartbeat interval (ms) for refreshing Antigravity HostBridge registration (default 60s). */
   heartbeatIntervalMs?: number;
+  /** Optional explicit path to Antigravity `conversation_summaries.db` (defaults to appDataDir). */
+  conversationSummariesDbPath?: string;
+  /** Optional platform override for deterministic cross-platform argv capability tests. */
+  platform?: NodeJS.Platform;
   /** @deprecated Unused after Core Outbox single-authority wakeup consolidation. */
   cursorFilePath?: string;
   /** @deprecated Unused after Core Outbox single-authority wakeup consolidation. */
@@ -41,6 +54,218 @@ export interface PlexusSidecarServerOptions {
   wakeRetryBaseMs?: number;
   /** @deprecated Unused after Core Outbox single-authority wakeup consolidation. */
   maxWakeAttempts?: number;
+}
+
+const WIN32_CREATEPROCESS_LIMIT = 32_767;
+const POSIX_MAX_ARG_STRLEN = 131_072;
+const SIDECAR_MAX_BODY_BYTES = 1024 * 1024;
+const SIDECAR_BATCH_LIMIT = 500;
+const RECONNECT_BACKOFF_MS = [2_000, 4_000, 8_000, 10_000] as const;
+
+export function resolvePlexusHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  return (
+    env.PLEXUS_HOME?.trim() ||
+    (process.platform === "win32"
+      ? join(env.LOCALAPPDATA?.trim() || join(homedir(), "AppData", "Local"), "Plexus")
+      : process.platform === "darwin"
+        ? join(env.HOME?.trim() || homedir(), "Library", "Application Support", "Plexus")
+        : join(env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"), "plexus"))
+  );
+}
+
+export function readDaemonConnectionSafe(
+  env: NodeJS.ProcessEnv = process.env,
+): SidecarDaemonEndpoint | undefined {
+  if (env.PLEXUS_URL && env.PLEXUS_TOKEN) {
+    return { url: env.PLEXUS_URL.replace(/\/+$/, ""), token: env.PLEXUS_TOKEN };
+  }
+  const home = resolvePlexusHomeDir(env);
+  const lockPath = join(home, "daemon.lock.json");
+  const tokenPath = join(home, "daemon.token");
+  if (!existsSync(lockPath) || !existsSync(tokenPath)) return undefined;
+  try {
+    const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { host?: string; port?: number };
+    const token = readFileSync(tokenPath, "utf8").trim();
+    if (!lock?.host || !lock?.port || !token) return undefined;
+    return { url: `http://${lock.host}:${lock.port}`, token };
+  } catch {
+    return undefined;
+  }
+}
+
+function computeSidecarTransportCapabilities(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): HostBridgeCapabilities {
+  const exe = env.ANTIGRAVITY_AGENTAPI_EXE?.trim() || "agentapi";
+  if (platform === "win32") {
+    // Exact command-line prefix: `"<exe>" agentapi send-message <convId(<=256)> ` + NUL + safety margin
+    const prefixChars = measureWin32QuotedArgvChars(exe) + 256 + 128;
+    const maxArgvChars = Math.max(2_048, WIN32_CREATEPROCESS_LIMIT - prefixChars);
+    return {
+      resolveSessions: true,
+      argvEncoding: "win32_createprocess",
+      maxArgvChars,
+      maxBodyBytes: SIDECAR_MAX_BODY_BYTES,
+    };
+  }
+  return {
+    resolveSessions: true,
+    argvEncoding: "posix_utf8_arg",
+    maxArgvBytes: POSIX_MAX_ARG_STRLEN - 1_024,
+    maxBodyBytes: SIDECAR_MAX_BODY_BYTES,
+  };
+}
+
+function checkPreExecArgvBudget(opts: {
+  message: string;
+  sessionId: string;
+  env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
+  capabilities: HostBridgeCapabilities;
+}): { ok: true } | { ok: false; maxContentChars?: number; maxContentBytes?: number } {
+  const exe = opts.env.ANTIGRAVITY_AGENTAPI_EXE?.trim() || "agentapi";
+  if (opts.platform === "win32") {
+    const fixedPrefixChars =
+      measureWin32QuotedArgvChars(exe) +
+      (opts.env.ANTIGRAVITY_AGENTAPI_EXE?.trim() ? " agentapi".length : 0) +
+      " send-message ".length +
+      measureWin32QuotedArgvChars(opts.sessionId) +
+      1;
+    const msgQuotedChars = measureWin32QuotedArgvChars(opts.message);
+    const maxAllowed = opts.capabilities.maxArgvChars ?? WIN32_CREATEPROCESS_LIMIT - fixedPrefixChars - 64;
+    if (fixedPrefixChars + msgQuotedChars + 1 > WIN32_CREATEPROCESS_LIMIT || msgQuotedChars > maxAllowed) {
+      const safeChars = Math.max(1_024, Math.min(maxAllowed, WIN32_CREATEPROCESS_LIMIT - fixedPrefixChars - 64));
+      return { ok: false, maxContentChars: safeChars };
+    }
+    return { ok: true };
+  }
+  const msgBytes = Buffer.byteLength(opts.message, "utf8") + 1;
+  const maxBytes = opts.capabilities.maxArgvBytes ?? POSIX_MAX_ARG_STRLEN - 1_024;
+  if (msgBytes > maxBytes) {
+    return { ok: false, maxContentBytes: Math.max(1_024, maxBytes - 1) };
+  }
+  return { ok: true };
+}
+
+function parseAntigravityWorkspaceUri(rawUris: string | null | undefined): string | undefined {
+  if (!rawUris) return undefined;
+  try {
+    const parsed = JSON.parse(rawUris) as unknown;
+    const first = Array.isArray(parsed) ? parsed[0] : undefined;
+    if (typeof first !== "string" || !first.trim()) return undefined;
+    if (first.startsWith("file://")) {
+      const decoded = decodeURIComponent(first.replace(/^file:\/\/\/?/, ""));
+      return process.platform === "win32" && /^[a-zA-Z]:/.test(decoded)
+        ? decoded.replace(/\//g, "\\")
+        : first.startsWith("file:///") && process.platform !== "win32"
+          ? `/${decoded}`
+          : decoded;
+    }
+    return first;
+  } catch {
+    return undefined;
+  }
+}
+
+function readConversationSummariesReadOnly(
+  dbPath: string,
+  bridgeId: string,
+  filterIds?: readonly string[],
+): {
+  ok: boolean;
+  error?: string;
+  sessions: HostSessionDescriptor[];
+  statusById: Map<string, { status: string; killed: boolean; updatedAt: number }>;
+} {
+  const sessions: HostSessionDescriptor[] = [];
+  const statusById = new Map<string, { status: string; killed: boolean; updatedAt: number }>();
+  if (!dbPath) {
+    return { ok: true, sessions, statusById };
+  }
+  if (!existsSync(dbPath)) {
+    return { ok: false, error: "summaries_db_not_found", sessions, statusById };
+  }
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows =
+      filterIds && filterIds.length > 0
+        ? (db
+            .prepare(
+              `SELECT conversation_id, title, last_modified_time, workspace_uris, status, project_id, parent_conversation_id, killed
+               FROM conversation_summaries
+               WHERE conversation_id IN (${filterIds.map(() => "?").join(",")})`,
+            )
+            .all(...filterIds) as Array<Record<string, unknown>>)
+        : (db
+            .prepare(
+              `SELECT conversation_id, title, last_modified_time, workspace_uris, status, project_id, parent_conversation_id, killed
+               FROM conversation_summaries
+               WHERE COALESCE(killed, 0) = 0
+               ORDER BY last_modified_time DESC
+               LIMIT 2000`,
+            )
+            .all() as Array<Record<string, unknown>>);
+
+    for (const row of rows) {
+      const sid = typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
+      if (!sid) continue;
+      const killed = Number(row.killed ?? 0) === 1;
+      const rawStatus = typeof row.status === "string" ? row.status.trim() : "";
+      const rawTime = row.last_modified_time;
+      const updatedAt =
+        typeof rawTime === "number" && Number.isFinite(rawTime)
+          ? rawTime > 1e12
+            ? Math.floor(rawTime)
+            : Math.floor(rawTime * 1000)
+          : typeof rawTime === "string" && rawTime.trim()
+            ? Number.isFinite(Date.parse(rawTime))
+              ? Date.parse(rawTime)
+              : Date.now()
+            : Date.now();
+      statusById.set(sid, { status: rawStatus, killed, updatedAt });
+      if (killed) continue;
+      const cwd = parseAntigravityWorkspaceUri(
+        typeof row.workspace_uris === "string" ? row.workspace_uris : undefined,
+      );
+      const title =
+        typeof row.title === "string" && row.title.trim() ? row.title.trim().slice(0, 512) : undefined;
+      const projectId =
+        typeof row.project_id === "string" && row.project_id.trim() ? row.project_id.trim() : undefined;
+      const parentId =
+        typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim()
+          ? row.parent_conversation_id.trim()
+          : undefined;
+      sessions.push({
+        sessionId: sid,
+        hostKind: "antigravity",
+        bridgeId,
+        ...(title ? { title } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(projectId ? { projectId } : {}),
+        origin: parentId ? "subagent" : "native",
+        ...(parentId ? { parentSessionId: parentId } : {}),
+        updatedAt,
+      });
+    }
+    return { ok: true, sessions, statusById };
+  } catch (err) {
+    // Propagate read/lock/schema failures explicitly so `/plexus/resolve-sessions` never reports
+    // an unreadable summaries DB as authoritative session absence.
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      sessions,
+      statusById,
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
 }
 
 function logSidecar(message: string): void {
@@ -693,12 +918,31 @@ export async function startPlexusSidecarServer(
   };
 
   const callbackToken = randomBytes(24).toString("hex");
+  const platform = options.platform ?? process.platform;
+  const transportCapabilities = computeSidecarTransportCapabilities(env, platform);
+  const summariesDbPath =
+    options.conversationSummariesDbPath ??
+    (env.ANTIGRAVITY_APP_DATA_DIR?.trim()
+      ? join(env.ANTIGRAVITY_APP_DATA_DIR.trim(), "conversation_summaries.db")
+      : !options.onWakeConversation
+        ? join(homedir(), ".gemini", "antigravity", "conversation_summaries.db")
+        : "");
+
   const deliveredWakeIds = new Set<string>();
+  const inFlightWakes = new Map<
+    string,
+    Promise<{ status: number; payload: Record<string, unknown> }>
+  >();
   const knownSessions = new Map<string, HostSessionDescriptor>();
+  const localEvictionSeqs = new Map<string, number>();
+  let localCatalogSeq = 0;
+  let catalogVersion = 0;
+  let syncBatchSeq = 0;
   let activeCwd = env.ANTIGRAVITY_WORKSPACE_CWD?.trim() || "";
   const rememberSession = (convId: string, cwd?: string, title?: string) => {
     const id = convId.trim();
     if (!id) return;
+    localEvictionSeqs.delete(id);
     const prev = knownSessions.get(id);
     knownSessions.set(id, {
       sessionId: id,
@@ -721,6 +965,8 @@ export async function startPlexusSidecarServer(
     return Boolean(candidate && tokensEqual(callbackToken, candidate));
   };
 
+  let bridgeIdRef = "";
+
   const server = createServer(async (req, res) => {
     const portNum = (server.address() as AddressInfo | null)?.port ?? requestedPort;
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${portNum}`);
@@ -734,7 +980,7 @@ export async function startPlexusSidecarServer(
         return;
       }
       try {
-        const body = await readJsonRequestBody(req);
+        const body = await readJsonRequestBody(req, SIDECAR_MAX_BODY_BYTES);
         const ownerHost = typeof body.ownerHost === "string" ? body.ownerHost.trim().toLowerCase() : "";
         if (ownerHost !== "antigravity") {
           res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
@@ -761,15 +1007,71 @@ export async function startPlexusSidecarServer(
           );
           return;
         }
-        const wakeIdHeader = req.headers["x-plexus-wake-id"];
-        const wakeId =
-          (Array.isArray(wakeIdHeader) ? wakeIdHeader[0] : wakeIdHeader)?.trim() ||
-          (typeof body.wakeId === "string" ? body.wakeId.trim() : "");
-        if (wakeId && deliveredWakeIds.has(wakeId)) {
-          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: true, duplicate: true, wakeId }));
+
+        // Pre-exec exact argv length check returning deterministic HTTP 413 so Core shrinks cleanly!
+        const argvCheck = checkPreExecArgvBudget({
+          message,
+          sessionId,
+          env,
+          platform,
+          capabilities: transportCapabilities,
+        });
+        if (!argvCheck.ok) {
+          res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "argv_too_long",
+              ...(argvCheck.maxContentChars !== undefined
+                ? { maxContentChars: argvCheck.maxContentChars }
+                : {}),
+              ...(argvCheck.maxContentBytes !== undefined
+                ? { maxContentBytes: argvCheck.maxContentBytes }
+                : {}),
+              error: "Message exceeds OS subprocess argv ceiling",
+            }),
+          );
           return;
         }
+
+        // `body.wakeId` is strictly authoritative (UTF-8 safe for Unicode session IDs); header is legacy fallback.
+        const wakeIdHeader = req.headers["x-plexus-wake-id"];
+        const wakeId =
+          (typeof body.wakeId === "string" ? body.wakeId.trim() : "") ||
+          (Array.isArray(wakeIdHeader) ? wakeIdHeader[0] : wakeIdHeader)?.trim() ||
+          "";
+
+        if (wakeId && deliveredWakeIds.has(wakeId)) {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: true, duplicate: true, deduplicated: true, wakeId, delivered: "sent" }));
+          return;
+        }
+
+        // Synchronous in-flight `wakeId` coalescing BEFORE any `await` (mirrors Kettu's inFlightWakes).
+        if (wakeId) {
+          const existingInFlight = inFlightWakes.get(wakeId);
+          if (existingInFlight) {
+            const firstResult = await existingInFlight;
+            if (firstResult.status >= 200 && firstResult.status < 300) {
+              res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+              res.end(
+                JSON.stringify({
+                  ok: true,
+                  duplicate: true,
+                  deduplicated: true,
+                  wakeId,
+                  sessionId,
+                  delivered: "sent",
+                }),
+              );
+              return;
+            }
+            res.writeHead(firstResult.status, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify(firstResult.payload));
+            return;
+          }
+        }
+
         const metaObj =
           body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
             ? (body.metadata as Record<string, unknown>)
@@ -778,35 +1080,149 @@ export async function startPlexusSidecarServer(
           typeof metaObj?.projectId === "string" && metaObj.projectId.trim()
             ? metaObj.projectId.trim()
             : undefined;
-        await wakeHandler({
-          conversationId: sessionId,
-          message,
-          ...(explicitProjectId ? { projectId: explicitProjectId } : {}),
-        });
+
+        const work = (async (): Promise<{ status: number; payload: Record<string, unknown> }> => {
+          try {
+            await wakeHandler({
+              conversationId: sessionId,
+              message,
+              ...(explicitProjectId ? { projectId: explicitProjectId } : {}),
+            });
+            if (wakeId) {
+              deliveredWakeIds.add(wakeId);
+              if (deliveredWakeIds.size > 512) {
+                const oldest = deliveredWakeIds.values().next().value;
+                if (oldest !== undefined) deliveredWakeIds.delete(oldest);
+              }
+            }
+            logSidecar(`Delivered Core wakeup wakeId=${wakeId || "none"} target=${sessionId}`);
+            return {
+              status: 200,
+              payload: { ok: true, wakeId: wakeId || null, sessionId, delivered: "sent" },
+            };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (isConversationNotFoundError(err)) {
+              const sourceSeq = ++localCatalogSeq;
+              knownSessions.delete(sessionId);
+              localEvictionSeqs.set(sessionId, sourceSeq);
+              return {
+                status: 410,
+                payload: { ok: false, code: "session_not_found", sourceSeq, error: msg },
+              };
+            }
+            return {
+              status: 502,
+              payload: { ok: false, code: "delivery_failed", error: msg },
+            };
+          }
+        })();
+
         if (wakeId) {
-          deliveredWakeIds.add(wakeId);
-          if (deliveredWakeIds.size > 512) {
-            const oldest = deliveredWakeIds.values().next().value;
-            if (oldest !== undefined) deliveredWakeIds.delete(oldest);
+          inFlightWakes.set(wakeId, work);
+        }
+        try {
+          const result = await work;
+          res.writeHead(result.status, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(result.payload));
+        } finally {
+          if (wakeId && inFlightWakes.get(wakeId) === work) {
+            inFlightWakes.delete(wakeId);
           }
         }
-        logSidecar(`Delivered Core wakeup wakeId=${wakeId || "none"} target=${sessionId}`);
-        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, wakeId: wakeId || null, sessionId }));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (isConversationNotFoundError(err)) {
-          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, code: "session_not_found", error: msg }));
+        if (msg === "Request body too large") {
+          res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "payload_too_large",
+              maxBodyBytes: SIDECAR_MAX_BODY_BYTES,
+              error: msg,
+            }),
+          );
           return;
         }
-        res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, code: "delivery_failed", error: msg }));
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, code: "invalid_request", error: msg }));
       }
       return;
     }
 
-    // Callback Endpoint 2: Loopback Bearer-authenticated health check for HostBridgeRegistry.
+    // Callback Endpoint 2: Loopback Bearer-authenticated session resolution (`HostBridgeResolveSessionResult`).
+    if (req.method === "POST" && url.pathname === "/plexus/resolve-sessions") {
+      if (!isCallbackAuthorized(req)) {
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Unauthorized callback token" }));
+        return;
+      }
+      try {
+        const body = await readJsonRequestBody(req);
+        const sessionIds = Array.isArray(body.sessionIds)
+          ? body.sessionIds
+              .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+              .map((s) => s.trim())
+              .slice(0, 100)
+          : [];
+        const dbSnap = summariesDbPath
+          ? readConversationSummariesReadOnly(summariesDbPath, bridgeIdRef, sessionIds)
+          : {
+              ok: true,
+              sessions: [],
+              statusById: new Map<string, { status: string; killed: boolean; updatedAt: number }>(),
+            };
+        const dbById = new Map(dbSnap.sessions.map((s) => [s.sessionId, s]));
+        const resolved: HostBridgeResolveSessionResult[] = [];
+        let anyUnresolvedInMemory = false;
+        for (const sid of sessionIds) {
+          const dbRow = dbById.get(sid);
+          const dbStat = dbSnap.statusById.get(sid);
+          if (dbStat?.killed) continue;
+          const memRow = knownSessions.get(sid);
+          if (!dbRow && !memRow) {
+            anyUnresolvedInMemory = true;
+            continue;
+          }
+          const base = dbRow ?? memRow!;
+          // Derive runtimeState strictly from verifiable live status; explicitly "unknown" when unverifiable!
+          let runtimeState: "busy" | "idle" | "unknown" = "unknown";
+          const stUpper = (dbStat?.status ?? "").toUpperCase();
+          if (stUpper.includes("RUNNING") || stUpper.includes("ACTIVE") || stUpper.includes("BUSY")) {
+            runtimeState = "busy";
+          } else if (stUpper === "CASCADE_RUN_STATUS_IDLE" || stUpper === "IDLE") {
+            // DB summary may lag real-time execution; treat as "unknown" unless verifiable live,
+            // never forging "idle" solely from a potentially stale disk summary!
+            runtimeState = "unknown";
+          }
+          resolved.push({
+            ...base,
+            bridgeId: bridgeIdRef || base.bridgeId,
+            runtimeState,
+          });
+        }
+        // Never report an unreadable/locked/missing summaries DB as authoritative absence!
+        if (anyUnresolvedInMemory && summariesDbPath && !dbSnap.ok) {
+          res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: "summaries_db_unavailable",
+              error: dbSnap.error ?? "Conversation summaries DB unavailable",
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true, sessions: resolved }));
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
+    }
+
+    // Callback Endpoint 3: Loopback Bearer-authenticated health check for HostBridgeRegistry.
     if (req.method === "GET" && url.pathname === "/plexus/health") {
       if (!isCallbackAuthorized(req)) {
         res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
@@ -818,6 +1234,7 @@ export async function startPlexusSidecarServer(
         JSON.stringify({
           ok: true,
           hostKind: "antigravity",
+          catalogVersion,
           sessionCount: knownSessions.size,
         }),
       );
@@ -1107,15 +1524,66 @@ export async function startPlexusSidecarServer(
 
   const boundPort = (server.address() as AddressInfo).port;
   const bridgeId = `antigravity-sidecar-${process.pid}-${boundPort}`;
-  const heartbeatIntervalMs = Math.max(5_000, Math.trunc(options.heartbeatIntervalMs ?? 60_000));
+  bridgeIdRef = bridgeId;
+  const heartbeatIntervalMs = Math.max(250, Math.trunc(options.heartbeatIntervalMs ?? 60_000));
   const shouldEnableWakeup =
     options.enableDaemonWakeup ?? Boolean(options.onWakeConversation || env.ANTIGRAVITY_AGENTAPI_EXE?.trim());
 
   let stopped = false;
   let registered = false;
   let bridgeEpoch = 0;
+  let backoffIdx = 0;
+  let syncInFlight: Promise<boolean> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let retryRegisterTimer: ReturnType<typeof setTimeout> | undefined;
+  let watchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let plexusHomeWatcher: FSWatcher | undefined;
+
+  const adoptCoreMeta = (data: Record<string, unknown>) => {
+    const bridgeObj = data.bridge as { epoch?: unknown; catalogVersion?: unknown } | undefined;
+    if (typeof bridgeObj?.epoch === "number") bridgeEpoch = bridgeObj.epoch;
+    const nextVer =
+      typeof data.catalogVersion === "number"
+        ? data.catalogVersion
+        : typeof bridgeObj?.catalogVersion === "number"
+          ? bridgeObj.catalogVersion
+          : undefined;
+    if (typeof nextVer === "number" && Number.isInteger(nextVer) && nextVer >= 0) {
+      catalogVersion = Math.max(catalogVersion, nextVer);
+    }
+  };
+
+  const collectMergedSessionSnapshot = (): {
+    sessions: HostSessionDescriptor[];
+    baseCatalogVersion: number;
+    sourceSeq: number;
+  } => {
+    const baseCatalogVersion = catalogVersion;
+    const sourceSeq = ++localCatalogSeq;
+    const merged = new Map<string, HostSessionDescriptor>();
+    if (summariesDbPath) {
+      const dbSnap = readConversationSummariesReadOnly(summariesDbPath, bridgeId);
+      for (const s of dbSnap.sessions) {
+        merged.set(s.sessionId, s);
+      }
+    }
+    for (const [sid, s] of knownSessions.entries()) {
+      const prev = merged.get(sid);
+      merged.set(sid, {
+        ...(prev ?? {}),
+        ...s,
+        bridgeId,
+        updatedAt: Math.max(prev?.updatedAt ?? 0, s.updatedAt),
+      });
+    }
+    const sessions = [...merged.values()]
+      .filter((s) => {
+        const evSeq = localEvictionSeqs.get(s.sessionId);
+        return evSeq === undefined || evSeq <= sourceSeq;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    return { sessions, baseCatalogVersion, sourceSeq };
+  };
 
   const pushHostRuntimeContext = async (daemon: SidecarDaemonEndpoint) => {
     await postDaemonJson(daemon, "/api/host/context", {
@@ -1140,104 +1608,217 @@ export async function startPlexusSidecarServer(
     }).catch(() => {});
   };
 
+  const postStagedCatalog = async (
+    daemon: SidecarDaemonEndpoint,
+    snap: { sessions: HostSessionDescriptor[]; baseCatalogVersion: number; sourceSeq: number },
+  ): Promise<{ ok: boolean; status?: number }> => {
+    const syncBatchId = `agy_sync_${bridgeEpoch}_${++syncBatchSeq}`;
+    const total = snap.sessions.length;
+    if (total === 0) {
+      const res = await postDaemonJson(
+        daemon,
+        `/api/host/bridges/${encodeURIComponent(bridgeId)}/sessions`,
+        {
+          epoch: bridgeEpoch,
+          syncBatchId,
+          replace: true,
+          final: true,
+          updateKind: "catalog_batch",
+          baseCatalogVersion: snap.baseCatalogVersion,
+          sourceSeq: snap.sourceSeq,
+          sessions: [],
+        },
+      );
+      if (res.status >= 200 && res.status < 300) {
+        adoptCoreMeta(res.data);
+        return { ok: true, status: res.status };
+      }
+      return { ok: false, status: res.status };
+    }
+    for (let offset = 0; offset < total; offset += SIDECAR_BATCH_LIMIT) {
+      const slice = snap.sessions.slice(offset, offset + SIDECAR_BATCH_LIMIT);
+      const isFirst = offset === 0;
+      const isFinal = offset + SIDECAR_BATCH_LIMIT >= total;
+      const res = await postDaemonJson(
+        daemon,
+        `/api/host/bridges/${encodeURIComponent(bridgeId)}/sessions`,
+        {
+          epoch: bridgeEpoch,
+          syncBatchId,
+          replace: isFirst,
+          final: isFinal,
+          updateKind: "catalog_batch",
+          baseCatalogVersion: snap.baseCatalogVersion,
+          sourceSeq: snap.sourceSeq,
+          sessions: slice,
+        },
+      );
+      if (res.status < 200 || res.status >= 300) {
+        return { ok: false, status: res.status };
+      }
+      adoptCoreMeta(res.data);
+    }
+    return { ok: true, status: 200 };
+  };
+
+  const scheduleReconnectBackoff = () => {
+    if (stopped || !shouldEnableWakeup || retryRegisterTimer) return;
+    const delayMs = RECONNECT_BACKOFF_MS[Math.min(backoffIdx, RECONNECT_BACKOFF_MS.length - 1)]!;
+    backoffIdx = Math.min(backoffIdx + 1, RECONNECT_BACKOFF_MS.length - 1);
+    retryRegisterTimer = setTimeout(() => {
+      retryRegisterTimer = undefined;
+      void runSingleFlightSync({ syncCatalog: true });
+    }, delayMs);
+    retryRegisterTimer.unref?.();
+  };
+
   const registerWithCore = async (daemon: SidecarDaemonEndpoint): Promise<boolean> => {
     try {
+      const snap = collectMergedSessionSnapshot();
       const res = await postDaemonJson(daemon, "/api/host/bridges/register", {
         bridgeId,
         hostKind: "antigravity",
         callbackUrl: `http://127.0.0.1:${boundPort}/plexus/wakeup`,
         callbackToken,
         pid: process.pid,
-        heartbeatIntervalMs,
-        sessions: [...knownSessions.values()],
+        version: PLEXUS_VERSION,
+        heartbeatIntervalMs: Math.max(5_000, heartbeatIntervalMs),
+        capabilities: transportCapabilities,
+        sessions: snap.sessions.slice(0, SIDECAR_BATCH_LIMIT),
       });
       if (res.status >= 200 && res.status < 300) {
-        const bridgeObj = res.data.bridge as { epoch?: unknown } | undefined;
-        if (typeof bridgeObj?.epoch === "number") bridgeEpoch = bridgeObj.epoch;
+        adoptCoreMeta(res.data);
+        if (snap.sessions.length > SIDECAR_BATCH_LIMIT) {
+          const staged = await postStagedCatalog(daemon, {
+            ...snap,
+            baseCatalogVersion: catalogVersion,
+          });
+          if (!staged.ok) {
+            registered = false;
+            scheduleReconnectBackoff();
+            return false;
+          }
+        }
         registered = true;
+        backoffIdx = 0;
+        if (retryRegisterTimer) {
+          clearTimeout(retryRegisterTimer);
+          retryRegisterTimer = undefined;
+        }
         await pushHostRuntimeContext(daemon);
         return true;
       }
     } catch {
-      // Retry on next cycle.
+      // Retry via backoff below.
     }
     registered = false;
+    scheduleReconnectBackoff();
     return false;
   };
 
-  async function syncBridgeSessionsToCore(daemon: SidecarDaemonEndpoint): Promise<void> {
-    if (!shouldEnableWakeup || stopped) return;
-    if (!registered) {
-      await registerWithCore(daemon);
-      return;
-    }
-    try {
-      const res = await postDaemonJson(
-        daemon,
-        `/api/host/bridges/${encodeURIComponent(bridgeId)}/sessions`,
-        {
-          epoch: bridgeEpoch,
-          replace: true,
-          sessions: [...knownSessions.values()],
-        },
-      );
-      if (res.status === 404) {
+  const runSingleFlightSync = (opts: {
+    daemonOverride?: SidecarDaemonEndpoint;
+    syncCatalog?: boolean;
+  } = {}): Promise<boolean> => {
+    if (stopped || !shouldEnableWakeup) return Promise.resolve(false);
+    if (syncInFlight) return syncInFlight;
+    const work = (async () => {
+      const daemon = opts.daemonOverride ?? options.getDaemonEndpoint?.();
+      if (!daemon) {
         registered = false;
-        await registerWithCore(daemon);
+        scheduleReconnectBackoff();
+        return false;
       }
-    } catch {
-      registered = false;
-    }
-  }
-
-  const runHeartbeatTick = async () => {
-    if (stopped || !shouldEnableWakeup) return;
-    const daemon = options.getDaemonEndpoint?.();
-    if (!daemon) {
-      registered = false;
-      return;
-    }
-    if (!registered) {
-      await registerWithCore(daemon);
-      return;
-    }
-    try {
-      const res = await postDaemonJson(
-        daemon,
-        `/api/host/bridges/${encodeURIComponent(bridgeId)}/heartbeat`,
-        {
-          epoch: bridgeEpoch,
-          sessions: [...knownSessions.values()],
-        },
-      );
-      if (res.status === 404) {
+      if (!registered) {
+        return registerWithCore(daemon);
+      }
+      try {
+        // Pure lease-only heartbeat (NEVER sends `sessions` inside `/heartbeat`!)
+        const hbRes = await postDaemonJson(
+          daemon,
+          `/api/host/bridges/${encodeURIComponent(bridgeId)}/heartbeat`,
+          { epoch: bridgeEpoch },
+        );
+        if (hbRes.status === 404) {
+          registered = false;
+          return registerWithCore(daemon);
+        }
+        if (hbRes.status < 200 || hbRes.status >= 300) {
+          registered = false;
+          scheduleReconnectBackoff();
+          return false;
+        }
+        adoptCoreMeta(hbRes.data);
+        if (opts.syncCatalog) {
+          const snap = collectMergedSessionSnapshot();
+          const staged = await postStagedCatalog(daemon, snap);
+          if (!staged.ok) {
+            registered = false;
+            if (staged.status === 404) {
+              return registerWithCore(daemon);
+            }
+            scheduleReconnectBackoff();
+            return false;
+          }
+        }
+        backoffIdx = 0;
+        return true;
+      } catch {
         registered = false;
-        await registerWithCore(daemon);
+        scheduleReconnectBackoff();
+        return false;
       }
-    } catch {
-      registered = false;
-    }
+    })().finally(() => {
+      syncInFlight = null;
+    });
+    syncInFlight = work;
+    return work;
   };
+
+  async function syncBridgeSessionsToCore(daemon: SidecarDaemonEndpoint): Promise<void> {
+    await runSingleFlightSync({ daemonOverride: daemon, syncCatalog: true });
+  }
 
   logSidecar(
     `Started pid=${process.pid} port=${boundPort} wakeup=${shouldEnableWakeup ? "callback" : "off"} agentapi=${env.ANTIGRAVITY_AGENTAPI_EXE?.trim() ? "env" : "none"}`,
   );
 
   if (shouldEnableWakeup) {
-    const initialDaemon = options.getDaemonEndpoint?.();
-    if (initialDaemon) {
-      const ok = await registerWithCore(initialDaemon);
-      if (!ok && !stopped) {
-        retryRegisterTimer = setTimeout(() => {
-          void runHeartbeatTick();
-        }, 2_000);
-        retryRegisterTimer.unref?.();
-      }
-    }
+    await runSingleFlightSync({ syncCatalog: true });
     heartbeatTimer = setInterval(() => {
-      void runHeartbeatTick();
+      void runSingleFlightSync({ syncCatalog: false });
     }, heartbeatIntervalMs);
     heartbeatTimer.unref?.();
+
+    // Watch `PLEXUS_HOME` for daemon lock/token creation or restart to trigger sub-second single-flight reconnect.
+    const watchDir = resolvePlexusHomeDir(env);
+    try {
+      if (existsSync(watchDir)) {
+        plexusHomeWatcher = watch(watchDir, (_eventType, filename) => {
+          if (stopped) return;
+          if (
+            filename &&
+            filename !== "daemon.lock.json" &&
+            filename !== "daemon.token"
+          ) {
+            return;
+          }
+          if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
+          watchDebounceTimer = setTimeout(() => {
+            watchDebounceTimer = undefined;
+            if (stopped) return;
+            backoffIdx = 0;
+            void runSingleFlightSync({ syncCatalog: true });
+          }, 300);
+          watchDebounceTimer.unref?.();
+        });
+        plexusHomeWatcher.on("error", () => {
+          // Tolerate missing/deleted directory errors cleanly.
+        });
+      }
+    } catch {
+      // Tolerate platforms/tests where watchDir cannot be watched.
+    }
   }
 
   return {
@@ -1245,6 +1826,18 @@ export async function startPlexusSidecarServer(
     port: boundPort,
     stop: async () => {
       stopped = true;
+      if (plexusHomeWatcher) {
+        try {
+          plexusHomeWatcher.close();
+        } catch {
+          // Ignore close errors.
+        }
+        plexusHomeWatcher = undefined;
+      }
+      if (watchDebounceTimer) {
+        clearTimeout(watchDebounceTimer);
+        watchDebounceTimer = undefined;
+      }
       if (heartbeatTimer) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = undefined;

@@ -43,6 +43,7 @@ import {
   spawnIsolatedProcess,
   terminateIsolatedProcessTree,
 } from "./process-isolation.js";
+import { RuntimeProcessSupervisor } from "./process-supervisor.js";
 import { resolveHarnessSessionIsolation } from "./harness-session-isolation.js";
 import { buildTurnPromptWithFiles, extractToolOutputPreview, extractToolTarget } from "./turn-utils.js";
 
@@ -62,11 +63,24 @@ export interface ClaudeStreamJsonDriverOptions {
     signal: AbortSignal,
   ) => Promise<RuntimeUserInputResponse>;
   onBeforeFileWrite?: (sessionId: string, absPath: string) => void;
-  onSessionClosed?: (sessionId: string) => void;
+  isAcquisitionAuthoritative?: AcpDriverOptions["isAcquisitionAuthoritative"];
+  onRuntimeInstanceBound?: (sessionId: string, runtimeInstanceId: string) => boolean;
+  onRuntimeInstanceReplaced?: (
+    sessionId: string,
+    expectedPreviousInstanceId: string,
+    nextInstanceId: string,
+  ) => boolean;
+  onNativeSessionIdBound?: (
+    sessionId: string,
+    nativeSessionId: string,
+    runtimeInstanceId: string,
+  ) => void;
+  onSessionClosed?: (sessionId: string, runtimeInstanceId: string) => void;
   env?: NodeJS.ProcessEnv;
 }
 
 interface ActiveClaudeSession {
+  readonly runtimeInstanceId: string;
   record: SessionRecord;
   child: ChildProcessWithoutNullStreams;
   permission: PermissionCeiling;
@@ -77,6 +91,10 @@ interface ActiveClaudeSession {
   systemPrompt?: string;
   firstTurnSent: boolean;
   closed: boolean;
+  closingPromise?: Promise<void>;
+  boundNotified?: boolean;
+  closedNotified: boolean;
+  suppressClosedHook?: boolean;
   stderrTail: string[];
   pendingControlAborts: Map<string, AbortController>;
   activeTurn?: {
@@ -269,9 +287,14 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
   private readonly onPermissionRequest?: ClaudeStreamJsonDriverOptions["onPermissionRequest"];
   private readonly onUserInputRequest?: ClaudeStreamJsonDriverOptions["onUserInputRequest"];
   private readonly onBeforeFileWrite?: ClaudeStreamJsonDriverOptions["onBeforeFileWrite"];
+  private readonly isAcquisitionAuthoritative?: ClaudeStreamJsonDriverOptions["isAcquisitionAuthoritative"];
+  private readonly onRuntimeInstanceBound?: ClaudeStreamJsonDriverOptions["onRuntimeInstanceBound"];
+  private readonly onRuntimeInstanceReplaced?: ClaudeStreamJsonDriverOptions["onRuntimeInstanceReplaced"];
+  private readonly onNativeSessionIdBound?: ClaudeStreamJsonDriverOptions["onNativeSessionIdBound"];
   private readonly onSessionClosed?: ClaudeStreamJsonDriverOptions["onSessionClosed"];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly sessions = new Map<string, ActiveClaudeSession>();
+  private readonly processSupervisor = new RuntimeProcessSupervisor<ActiveClaudeSession>();
   private cachedModels: RuntimeCatalogModel[] = [];
 
   readonly runtime: RuntimeDriver;
@@ -286,8 +309,14 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     this.onPermissionRequest = opts.onPermissionRequest;
     this.onUserInputRequest = opts.onUserInputRequest;
     this.onBeforeFileWrite = opts.onBeforeFileWrite;
+    this.isAcquisitionAuthoritative = opts.isAcquisitionAuthoritative;
+    this.onRuntimeInstanceBound = opts.onRuntimeInstanceBound;
+    this.onRuntimeInstanceReplaced = opts.onRuntimeInstanceReplaced;
+    this.onNativeSessionIdBound = opts.onNativeSessionIdBound;
     this.onSessionClosed = opts.onSessionClosed;
     this.baseEnv = opts.env ?? process.env;
+    (this as unknown as Record<symbol, boolean>)[Symbol.for("plexus.preRpcAcquisitionFenced")] =
+      Boolean(opts.isAcquisitionAuthoritative);
 
     this.runtime = {
       harnessId: this.profile.id,
@@ -333,12 +362,26 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     };
   }
 
+  private emitSessionClosedOnce(state: ActiveClaudeSession): void {
+    if (state.closedNotified || state.suppressClosedHook || !state.boundNotified) return;
+    state.closedNotified = true;
+    try {
+      this.onSessionClosed?.(state.record.sessionId, state.runtimeInstanceId);
+    } catch {
+      // Ignore session closed hook errors.
+    }
+  }
+
   private async startSession(
     input: SpawnSessionInput,
     nativeSessionId?: string,
     nativeUnrestricted = false,
     forkSession = false,
   ): Promise<SessionRecord> {
+    if (this.sessions.has(input.sessionId)) {
+      await this.terminateSession(input.sessionId);
+    }
+
     const resolvedCmd = resolveExecutableOnPath(this.profile.command, this.baseEnv);
     if (!resolvedCmd) {
       throw new Error(`Claude executable "${this.profile.command}" not found on PATH`);
@@ -369,6 +412,26 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
         });
 
     const cleanups: Array<() => void> = [];
+    const runCleanups = () => {
+      while (cleanups.length > 0) {
+        try {
+          cleanups.pop()!();
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
+    };
+    const assertAcquisitionAuthoritative = () => {
+      if (this.isAcquisitionAuthoritative && !this.isAcquisitionAuthoritative(input.sessionId)) {
+        runCleanups();
+        const err = new Error(
+          `Claude stream-json acquisition invalidated for session "${input.sessionId}"`,
+        ) as Error & { code?: string };
+        err.code = "runtime_instance_rejected";
+        throw err;
+      }
+    };
+    assertAcquisitionAuthoritative();
     let mcpConfigPath: string | undefined;
     if (this.profile.injectPlexusMcp !== false && this.getMcpServers) {
       const mcpResolved = await this.getMcpServers({
@@ -381,12 +444,14 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
       if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
         cleanups.push(mcpResolved.cleanup);
       }
+      assertAcquisitionAuthoritative();
       const written = writeClaudeEphemeralMcpConfig(servers, input.sessionId, this.harnessStateDir);
       if (written) {
         mcpConfigPath = written.filePath;
         cleanups.push(written.cleanup);
       }
     }
+    assertAcquisitionAuthoritative();
     const mcpCleanup =
       cleanups.length > 0
         ? () => {
@@ -447,6 +512,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     };
 
     const state: ActiveClaudeSession = {
+      runtimeInstanceId: `rt_${randomUUID()}`,
       record,
       child,
       permission,
@@ -457,10 +523,33 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
       systemPrompt: input.systemPrompt,
       firstTurnSent: Boolean(nativeSessionId),
       closed: false,
+      closedNotified: false,
       stderrTail: [],
       pendingControlAborts: new Map(),
     };
+
+    if (
+      this.onRuntimeInstanceBound &&
+      !this.onRuntimeInstanceBound(input.sessionId, state.runtimeInstanceId)
+    ) {
+      state.suppressClosedHook = true;
+      await this.terminateChildProcess(state);
+      const err = new Error(
+        `Claude stream-json runtime instance binding rejected for session "${input.sessionId}"`,
+      ) as Error & { code?: string };
+      err.code = "runtime_instance_rejected";
+      throw err;
+    }
+
+    state.boundNotified = true;
     this.sessions.set(input.sessionId, state);
+    if (record.nativeSessionId && this.onNativeSessionIdBound) {
+      try {
+        this.onNativeSessionIdBound(input.sessionId, record.nativeSessionId, state.runtimeInstanceId);
+      } catch {
+        // Ignore callback error.
+      }
+    }
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
@@ -490,23 +579,34 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
 
     child.once("close", (code, signal) => {
       state.closed = true;
+      if (this.sessions.get(input.sessionId) === state) {
+        this.sessions.delete(input.sessionId);
+      }
+      if (state.gatewayToken) {
+        this.gateway.revokeSessionToken(state.gatewayToken);
+        state.gatewayToken = undefined;
+      }
       if (state.mcpCleanup) {
         state.mcpCleanup();
         state.mcpCleanup = undefined;
       }
       for (const ac of state.pendingControlAborts.values()) ac.abort();
       state.pendingControlAborts.clear();
+      this.emitSessionClosedOnce(state);
       const turn = state.activeTurn;
       if (turn && !turn.settled) {
         turn.settled = true;
         state.activeTurn = undefined;
         const tail = state.stderrTail.slice(-4).join(" | ");
         const msg = `Claude stream-json exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "none"})${tail ? `: ${tail}` : ""}`;
+        const classified = classifyRuntimeError(msg);
         turn.resolve({
           status: "failed",
           text: turn.text,
-          error: msg,
-          ...classifyRuntimeError(msg),
+          ...(state.record.nativeSessionId ? { nativeSessionId: state.record.nativeSessionId } : {}),
+          error: classified.message,
+          errorClass: classified.kind,
+          runtimeError: classified,
         });
       }
     });
@@ -565,11 +665,23 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
 
     if (type === "system" && msg.subtype === "init") {
       if (typeof msg.session_id === "string" && msg.session_id.trim()) {
+        const boundNativeId = msg.session_id.trim();
         state.record = {
           ...state.record,
-          nativeSessionId: msg.session_id.trim(),
+          nativeSessionId: boundNativeId,
           updatedAt: Date.now(),
         };
+        if (state.boundNotified && this.onNativeSessionIdBound) {
+          try {
+            this.onNativeSessionIdBound(
+              state.record.sessionId,
+              boundNativeId,
+              state.runtimeInstanceId,
+            );
+          } catch {
+            // Ignore native session callback errors.
+          }
+        }
       }
       const models = extractModelsFromInit(msg, this.profile.id);
       if (models.length > 0) this.cachedModels = models;
@@ -687,6 +799,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
         turn.resolve({
           status: "failed",
           text: turn.text,
+          ...(state.record.nativeSessionId ? { nativeSessionId: state.record.nativeSessionId } : {}),
           inputTokens: turn.inputTokens,
           outputTokens: turn.outputTokens,
           cachedReadTokens: turn.cachedReadTokens,
@@ -709,6 +822,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
         turn.resolve({
           status: "failed",
           text: "",
+          ...(state.record.nativeSessionId ? { nativeSessionId: state.record.nativeSessionId } : {}),
           inputTokens: turn.inputTokens,
           outputTokens: turn.outputTokens,
           cachedReadTokens: turn.cachedReadTokens,
@@ -727,6 +841,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
       turn.resolve({
         status: "completed",
         text: turn.text,
+        ...(state.record.nativeSessionId ? { nativeSessionId: state.record.nativeSessionId } : {}),
         ...(structuredResult !== undefined ? { structuredResult } : {}),
         inputTokens: turn.inputTokens,
         outputTokens: turn.outputTokens,
@@ -941,6 +1056,10 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     if (!state || state.closed) {
       throw new Error(`Claude stream-json session "${input.sessionId}" is not active`);
     }
+    // Never mutate `state.record` or overwrite `state.activeTurn` if caller signal already aborted.
+    if (input.signal?.aborted) {
+      return { status: "cancelled", text: "" };
+    }
 
     let prompt = buildTurnPromptWithFiles([input.prompt], input.files);
     if (input.outputSchema && !prompt.includes(TYPED_ASK_SCHEMA_EPILOGUE_MARKER)) {
@@ -950,7 +1069,7 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     state.record = { ...state.record, status: "running", updatedAt: Date.now() };
 
     return new Promise<TurnOutcome>((resolve, reject) => {
-      state.activeTurn = {
+      const turnRef: NonNullable<ActiveClaudeSession["activeTurn"]> = {
         text: "",
         onEvent,
         outputSchema: input.outputSchema,
@@ -962,14 +1081,20 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
         cachedReadTokens: 0,
         cachedWriteTokens: 0,
       };
+      state.activeTurn = turnRef;
 
       const onAbort = () => {
-        const turn = state.activeTurn;
-        if (!turn || turn.settled) return;
-        turn.settled = true;
+        if (state.activeTurn !== turnRef || turnRef.settled) return;
+        turnRef.settled = true;
         state.activeTurn = undefined;
-        void this.terminateSession(input.sessionId);
-        resolve({ status: "cancelled", text: turn.text });
+        // Observe rejection so an unconfirmed child exit never triggers an unhandled rejection
+        // while keeping the state tracked in RuntimeProcessSupervisor.unconfirmedExitStates.
+        void this.terminateSession(input.sessionId).catch(() => {});
+        resolve({
+          status: "cancelled",
+          text: turnRef.text,
+          ...(state.record.nativeSessionId ? { nativeSessionId: state.record.nativeSessionId } : {}),
+        });
       };
       if (input.signal) {
         if (input.signal.aborted) {
@@ -994,44 +1119,75 @@ export class ClaudeStreamJsonHarnessAdapter implements HarnessAdapter {
     });
   }
 
-  private async steerTurnImpl(sessionId: string, prompt: string): Promise<void> {
+  private async steerTurnImpl(sessionId: string, prompt: string): Promise<boolean> {
     const state = this.sessions.get(sessionId);
     if (!state || state.closed) {
-      throw new Error(`Cannot steer closed Claude stream-json session "${sessionId}"`);
+      return false;
     }
     writeNdjson(state.child, {
       type: "user",
       message: { role: "user", content: prompt },
     });
+    return true;
+  }
+
+  private terminateChildProcess(state: ActiveClaudeSession): Promise<void> {
+    return this.processSupervisor.closeState(state, async () => {
+      if (state.gatewayToken) {
+        this.gateway.revokeSessionToken(state.gatewayToken);
+        state.gatewayToken = undefined;
+      }
+      if (state.mcpCleanup) {
+        try {
+          state.mcpCleanup();
+        } catch {
+          // Ignore cleanup errors.
+        }
+        state.mcpCleanup = undefined;
+      }
+      for (const ac of state.pendingControlAborts.values()) ac.abort();
+      state.pendingControlAborts.clear();
+      const needsTermination =
+        !state.closed || (state.child.exitCode === null && state.child.signalCode === null);
+      state.closed = true;
+      if (needsTermination) {
+        await terminateIsolatedProcessTree(state.child, 1_500);
+      }
+      this.emitSessionClosedOnce(state);
+    });
   }
 
   async terminateSession(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
-    this.sessions.delete(sessionId);
-    if (state.gatewayToken) {
-      this.gateway.revokeSessionToken(state.gatewayToken);
-      state.gatewayToken = undefined;
+    if (state) {
+      this.sessions.delete(sessionId);
     }
-    for (const ac of state.pendingControlAborts.values()) ac.abort();
-    state.pendingControlAborts.clear();
-    if (!state.closed) {
-      state.closed = true;
-      await terminateIsolatedProcessTree(state.child, 1_500);
-    }
-    this.onSessionClosed?.(sessionId);
+    await this.processSupervisor.closeSessionTargets(
+      sessionId,
+      state ? [state] : [],
+      (s) => this.terminateChildProcess(s),
+    );
   }
 
   private async cancelSessionImpl(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
-    await this.terminateSession(sessionId);
-    state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+    try {
+      await this.processSupervisor.closeSessionTargets(
+        sessionId,
+        state ? [state] : [],
+        (s) => this.terminateChildProcess(s),
+      );
+    } finally {
+      if (state) {
+        state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+      }
+    }
   }
 
   async dispose(): Promise<void> {
-    const ids = [...this.sessions.keys()];
-    await Promise.all(ids.map((id) => this.terminateSession(id)));
+    const activeStates = [...this.sessions.values()];
+    this.sessions.clear();
+    await this.processSupervisor.disposeAll(activeStates, (s) => this.terminateChildProcess(s));
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

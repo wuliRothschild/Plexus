@@ -171,7 +171,7 @@ export function parseStructuredUpstreamError(
   // Separate display fallback (`finalCleanMessage`) from trusted error message text (`trustedMessageText`):
   // when the input IS a JSON object, NEVER fall back to raw serialized JSON `trimmed` for error
   // classification regexes so unrelated business properties (e.g. `"insufficient_quota":false` or
-  // `"example":"HTTP 402 Payment Required"`) can never trigger `isHardQuota` (G2-R6-02).
+  // `"example":"HTTP 402 Payment Required"`) can never trigger `isHardQuota`.
   const finalCleanMessage = (cleanMessage || trimmed).trim();
   const trustedMessageText = isWholeJson ? (cleanMessage ?? "").trim() : finalCleanMessage;
   const hasAuthoritative402 =
@@ -399,7 +399,7 @@ function isKnownProviderMachineToken(token: string): boolean {
  * machine token)—NEVER scanning unrelated business objects like `{"type":"report","insufficient_quota":false}`,
  * sibling JSON keys like `"cancelled":false`, or bare prose numbers like `"below 402 MB"`—and maps
  * structured HTTP statuses, explicit HTTP error messages, and normalized machine tokens directly into
- * a `RuntimeError` in one pass (G2-R4-01 / G2-R5-01 / G2-R5-02 / G2-R6-01 / G2-R6-02).
+ * a `RuntimeError` in one pass.
  */
 function classifyStructuredUpstreamErrorJson(trimmed: string): RuntimeError | undefined {
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
@@ -760,7 +760,7 @@ function isUnescapedJsonQuote(source: string, idx: number): boolean {
  * boundaries via backslash parity) so nested inner objects (e.g., 128+ items in `error.details[]`)
  * never exhaust any candidate cap, and verifies that the matched outermost `"{"` starts cleanly
  * on its own line so inline prose examples like `See {"error":...}` never false-positive
- * (G3-01 / G3-R2-01).
+ *.
  */
 function extractTrailingStandaloneJsonObject(text: string): string | undefined {
   const unfenced = extractUnfencedTrailingText(text);
@@ -830,7 +830,7 @@ export function detectProviderErrorBannerInText(text: string | undefined): Runti
   if (!trimmed) return undefined;
 
   // 1. Whole-text structured JSON error envelope path (independent of short-text line/char caps,
-  //    bounded by STRUCTURED_ERROR_JSON_MAX_CHARS) (G3-01).
+  // bounded by STRUCTURED_ERROR_JSON_MAX_CHARS).
   if (
     trimmed.startsWith("{") &&
     trimmed.endsWith("}") &&
@@ -855,7 +855,7 @@ export function detectProviderErrorBannerInText(text: string | undefined): Runti
     }
   }
 
-  // 3. Unfenced standalone trailing structured JSON error envelope path (any line count, up to 64 KiB) (G3-01).
+  // 3. Unfenced standalone trailing structured JSON error envelope path (any line count, up to 64 KiB).
   const trailingJson = extractTrailingStandaloneJsonObject(trimmed);
   if (trailingJson && trailingJson !== trimmed) {
     const trailingJsonMatch = classifyStructuredUpstreamErrorJson(trailingJson);

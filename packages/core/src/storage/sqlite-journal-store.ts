@@ -488,7 +488,7 @@ export class SqliteJournalStore implements JournalStorePort {
 
   /**
    * Atomically links a predecessor run to a single amending successor (`WHERE superseded_by IS NULL`)
-   * while preserving terminal `completed` and `errored` states/artifacts/failures untouched (P0-4, P0-8).
+   * while preserving terminal `completed` and `errored` states/artifacts/failures untouched.
    */
   markRunSupersededPreservingTerminal(predRunId: string, newRunId: string): boolean {
     const now = Date.now();
@@ -1210,7 +1210,7 @@ export class SqliteJournalStore implements JournalStorePort {
       const { changes } = this.db.run(`DELETE FROM dwf_run WHERE run_id = ?`, runId);
       if (Number(changes) === 0) return false;
 
-      // Cancel any pending/running host wakeups belonging to the deleted run atomically (P1-16).
+      // Cancel any pending/running host wakeups belonging to the deleted run atomically.
       this.db.run(
         `UPDATE plexus_outbox
          SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?

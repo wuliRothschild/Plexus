@@ -5,6 +5,7 @@ import {
   type AgentMessage,
   type BusEventEnvelope,
   type CardLease,
+  type GroupMember,
   type GroupMemberState,
   type GroupMessage,
   type GroupRoom,
@@ -100,11 +101,44 @@ export interface GroupMemberLiveStreamTool {
 
 export interface GroupMemberLiveStream {
   alias: string;
+  memberInstanceId?: string;
   channel: string;
   text: string;
   reasoning: string;
   tools: GroupMemberLiveStreamTool[];
   updatedAt: number;
+}
+
+function reconcileGroupStreamsForGroup(
+  prevStreams: Record<string, GroupMemberLiveStream> | undefined,
+  group: GroupRoom,
+  joinedMember?: GroupMember,
+): Record<string, GroupMemberLiveStream> | undefined {
+  if (!prevStreams) return undefined;
+  let changed = false;
+  const next: Record<string, GroupMemberLiveStream> = {};
+  for (const [alias, stream] of Object.entries(prevStreams)) {
+    const member = group.members.find((m) => m.alias === alias && m.state !== "removed");
+    const conflictsWithCurrent =
+      !member ||
+      Boolean(
+        stream.memberInstanceId &&
+          member.memberInstanceId &&
+          stream.memberInstanceId !== member.memberInstanceId,
+      ) ||
+      Boolean(
+        joinedMember &&
+          joinedMember.alias === alias &&
+          joinedMember.memberInstanceId &&
+          stream.memberInstanceId !== joinedMember.memberInstanceId,
+      );
+    if (conflictsWithCurrent) {
+      changed = true;
+      continue;
+    }
+    next[alias] = stream;
+  }
+  return changed ? next : prevStreams;
 }
 
 function readStorageJsonMap<T extends Record<string, unknown>>(key: string): T {
@@ -137,6 +171,7 @@ export interface PlexusUiState {
   connected: boolean;
   lastSeq: number;
   hydratedSeq: number | null;
+  hostBridgeRevision: number;
   deletedSessionIds: Record<string, true>;
   deletedRunIds: Record<string, true>;
   deletedBoardIds: Record<string, true>;
@@ -334,6 +369,7 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
   connected: false,
   lastSeq: 0,
   hydratedSeq: null,
+  hostBridgeRevision: 0,
   deletedSessionIds: {},
   deletedRunIds: {},
   deletedBoardIds: {},
@@ -477,7 +513,18 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
   removeKanbanBoard: (boardId) => set((s) => stripDeletedKanbanBoard(s, boardId)),
   setKanbanCards: (boardId, cards) =>
     set((s) => ({ kanbanCards: { ...s.kanbanCards, [boardId]: cards } })),
-  setGroups: (groups) => set({ groups }),
+  setGroups: (groups) =>
+    set((s) => {
+      let nextGroupStreams = s.groupStreams;
+      for (const group of groups) {
+        const reconciled = reconcileGroupStreamsForGroup(nextGroupStreams[group.id], group);
+        if (reconciled !== undefined && reconciled !== nextGroupStreams[group.id]) {
+          if (nextGroupStreams === s.groupStreams) nextGroupStreams = { ...s.groupStreams };
+          nextGroupStreams[group.id] = reconciled;
+        }
+      }
+      return nextGroupStreams === s.groupStreams ? { groups } : { groups, groupStreams: nextGroupStreams };
+    }),
   upsertGroup: (group) =>
     set((s) => {
       const idx = s.groups.findIndex((g) => g.id === group.id);
@@ -485,6 +532,10 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         idx >= 0
           ? s.groups.map((g, i) => (i === idx ? group : g))
           : [group, ...s.groups];
+      const reconciled = reconcileGroupStreamsForGroup(s.groupStreams[group.id], group);
+      if (reconciled !== undefined && reconciled !== s.groupStreams[group.id]) {
+        return { groups: next, groupStreams: { ...s.groupStreams, [group.id]: reconciled } };
+      }
       return { groups: next };
     }),
   removeGroup: (groupId, opts) => set((s) => stripDeletedGroup(s, groupId, opts)),
@@ -621,6 +672,11 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
       const updates: Partial<PlexusUiState> = {
         lastSeq: Math.max(s.lastSeq, envelope.sequence),
       };
+
+      if (envelope.type === "host.bridge_changed") {
+        updates.hostBridgeRevision = s.hostBridgeRevision + 1;
+        return updates;
+      }
 
       if (envelope.type === "workflow.approval_pending") {
         const p = envelope.payload as {
@@ -1090,11 +1146,13 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
         const p = envelope.payload as {
           groupId?: string;
           group?: GroupRoom;
+          member?: GroupMember;
           deletedBoardId?: string;
           removedMirrorSessionIds?: string[];
           message?: GroupMessage;
           alias?: string;
           oldAlias?: string;
+          memberInstanceId?: string;
           mirrorSessionId?: string;
           oldMirrorSessionId?: string;
           state?: GroupMemberState;
@@ -1126,11 +1184,26 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
             idx >= 0
               ? s.groups.map((g, i) => (i === idx ? p.group! : g))
               : [p.group, ...s.groups];
+          let nextStreamsForGroup = s.groupStreams[p.group.id];
           if (envelope.type === "group.member_removed" && p.groupId) {
-            if (p.alias && s.groupStreams[p.groupId]?.[p.alias]) {
-              const nextGroupStream = { ...s.groupStreams[p.groupId] };
+            const liveStream = p.alias ? nextStreamsForGroup?.[p.alias] : undefined;
+            const aliasReusedByNewMember = Boolean(
+              p.alias &&
+                p.group?.members.some(
+                  (m) =>
+                    m.alias === p.alias &&
+                    (!p.memberInstanceId || m.memberInstanceId !== p.memberInstanceId),
+                ),
+            );
+            const matchesRemovedInstance =
+              !p.memberInstanceId ||
+              (liveStream?.memberInstanceId
+                ? liveStream.memberInstanceId === p.memberInstanceId
+                : !aliasReusedByNewMember);
+            if (p.alias && liveStream && matchesRemovedInstance) {
+              const nextGroupStream = { ...nextStreamsForGroup };
               delete nextGroupStream[p.alias];
-              updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
+              nextStreamsForGroup = nextGroupStream;
             }
             if (p.mirrorSessionId) {
               updates.deletedSessionIds = {
@@ -1146,13 +1219,12 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
             p.alias &&
             p.oldAlias !== p.alias
           ) {
-            const prevStreams = s.groupStreams[p.groupId];
-            if (prevStreams && prevStreams[p.oldAlias]) {
-              const nextGroupStream = { ...prevStreams };
+            if (nextStreamsForGroup && nextStreamsForGroup[p.oldAlias]) {
+              const nextGroupStream = { ...nextStreamsForGroup };
               const carried = nextGroupStream[p.oldAlias]!;
               delete nextGroupStream[p.oldAlias];
               nextGroupStream[p.alias] = { ...carried, alias: p.alias };
-              updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
+              nextStreamsForGroup = nextGroupStream;
             }
             if (p.oldMirrorSessionId && p.mirrorSessionId) {
               updates.sessions = s.sessions.map((sess) =>
@@ -1162,19 +1234,34 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
               );
             }
           }
+          const reconciled = reconcileGroupStreamsForGroup(
+            nextStreamsForGroup,
+            p.group,
+            envelope.type === "group.member_joined" ? p.member : undefined,
+          );
+          if (reconciled !== undefined && reconciled !== s.groupStreams[p.group.id]) {
+            updates.groupStreams = { ...s.groupStreams, [p.group.id]: reconciled };
+          }
         } else if (envelope.type === "group.member_state" && p.groupId && p.alias && p.state) {
           updates.groups = s.groups.map((g) => {
             if (g.id !== p.groupId) return g;
             return {
               ...g,
               members: g.members.map((m) =>
-                m.alias === p.alias
+                (p.memberInstanceId
+                  ? m.memberInstanceId === p.memberInstanceId
+                  : m.alias === p.alias)
                   ? { ...m, state: p.state!, updatedAt: p.updatedAt ?? envelope.createdAt }
                   : m,
               ),
             };
           });
-          if (p.state !== "working" && s.groupStreams[p.groupId]?.[p.alias]) {
+          const liveStream = s.groupStreams[p.groupId]?.[p.alias];
+          const matchesStreamInstance =
+            !p.memberInstanceId ||
+            !liveStream?.memberInstanceId ||
+            liveStream.memberInstanceId === p.memberInstanceId;
+          if (p.state !== "working" && liveStream && matchesStreamInstance) {
             const nextGroupStream = { ...s.groupStreams[p.groupId] };
             delete nextGroupStream[p.alias];
             updates.groupStreams = { ...s.groupStreams, [p.groupId]: nextGroupStream };
@@ -1199,17 +1286,28 @@ export const usePlexusStore = create<PlexusUiState>((set, get) => ({
           }
         } else if (envelope.type === "group.member_stream" && p.groupId && p.alias && p.kind) {
           const prevMap = s.groupStreams[p.groupId] ?? {};
-          const prev: GroupMemberLiveStream = prevMap[p.alias] ?? {
-            alias: p.alias,
-            channel: p.channel ?? "main",
-            text: "",
-            reasoning: "",
-            tools: [],
-            updatedAt: envelope.createdAt,
-          };
+          const existingStream = prevMap[p.alias];
+          const isSameInstance =
+            !existingStream ||
+            !p.memberInstanceId ||
+            !existingStream.memberInstanceId ||
+            existingStream.memberInstanceId === p.memberInstanceId;
+          const prev: GroupMemberLiveStream =
+            existingStream && isSameInstance
+              ? existingStream
+              : {
+                  alias: p.alias,
+                  ...(p.memberInstanceId ? { memberInstanceId: p.memberInstanceId } : {}),
+                  channel: p.channel ?? "main",
+                  text: "",
+                  reasoning: "",
+                  tools: [],
+                  updatedAt: envelope.createdAt,
+                };
           const data = p.data ?? {};
           let nextStream: GroupMemberLiveStream = {
             ...prev,
+            ...(p.memberInstanceId ? { memberInstanceId: p.memberInstanceId } : {}),
             channel: p.channel ?? prev.channel,
             updatedAt: envelope.createdAt,
           };

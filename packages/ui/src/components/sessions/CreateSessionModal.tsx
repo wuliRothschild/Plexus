@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Terminal, X } from "lucide-react";
+import { Terminal } from "lucide-react";
 import type { RuntimeModelCatalogEntry } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ModalShell } from "../layout/ModalShell.js";
 import { RuntimeModelSelector } from "./RuntimeModelSelector.js";
 
 export interface CreateSessionModalProps {
@@ -96,94 +97,86 @@ export function CreateSessionModal({
   };
 
   return (
-    <div
-      className="plexus-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={msg.newSessionTitle}
-      data-testid="create-session-modal"
-    >
-      <form className="plexus-modal-card" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="plexus-row-between">
-          <div className="plexus-row-gap" style={{ gap: 6 }}>
-            <Terminal size={15} style={{ color: "var(--plexus-accent)" }} />
-            <strong>{msg.newSessionTitle}</strong>
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={msg.newSessionTitle}
+      testId="create-session-modal"
+      size="md"
+      busy={busy}
+      icon={<Terminal size={15} style={{ color: "var(--plexus-accent)" }} />}
+      title={msg.newSessionTitle}
+      closeLabel={wfMsg.cancelBtn}
+      onSubmit={(e) => void handleSubmit(e)}
+      footer={
+        <>
+          <span />
+          <div className="plexus-row-gap" style={{ gap: 8 }}>
+            <button type="button" className="plexus-btn-secondary" onClick={onClose} disabled={busy}>
+              {wfMsg.cancelBtn}
+            </button>
+            <button
+              type="submit"
+              className="plexus-btn-primary"
+              data-testid="create-session-submit-btn"
+              disabled={busy}
+            >
+              {msg.createSessionBtn}
+            </button>
           </div>
-          <button
-            type="button"
-            className="plexus-icon-btn"
-            onClick={onClose}
-            aria-label={wfMsg.cancelBtn}
-          >
-            <X size={14} />
-          </button>
-        </div>
+        </>
+      }
+    >
+      <div className="plexus-confirm-section" style={{ gap: 10 }}>
+        <RuntimeModelSelector
+          value={modelTarget}
+          onChange={setModelTarget}
+          runtimeCatalog={runtimeCatalog}
+          availableModels={availableModels}
+          catalogLoading={catalogLoading}
+          onRefreshCatalog={onRefreshCatalog}
+          disabled={busy}
+        />
 
-        <div className="plexus-confirm-section" style={{ gap: 10 }}>
-          <RuntimeModelSelector
-            value={modelTarget}
-            onChange={setModelTarget}
-            runtimeCatalog={runtimeCatalog}
-            availableModels={availableModels}
-            catalogLoading={catalogLoading}
-            onRefreshCatalog={onRefreshCatalog}
+        <label className="plexus-field">
+          <span className="plexus-field-label">{msg.sessionNameLabel}</span>
+          <input
+            type="text"
+            className="plexus-input"
+            data-testid="create-session-title-input"
+            placeholder={msg.sessionNamePlaceholder}
+            value={title}
             disabled={busy}
+            onChange={(e) => setTitle(e.target.value)}
           />
+        </label>
 
-          <label className="plexus-field">
-            <span className="plexus-field-label">{msg.sessionNameLabel}</span>
-            <input
-              type="text"
-              className="plexus-input"
-              data-testid="create-session-title-input"
-              placeholder={msg.sessionNamePlaceholder}
-              value={title}
-              disabled={busy}
-              onChange={(e) => setTitle(e.target.value)}
-            />
-          </label>
-
-          <label className="plexus-field">
-            <span className="plexus-field-label">{msg.sessionCwdLabel}</span>
-            <input
-              type="text"
-              className="plexus-input"
-              data-testid="create-session-cwd-input"
-              value={cwd}
-              disabled={busy}
-              onChange={(e) => setCwd(e.target.value)}
-            />
-          </label>
-
-          <label className="plexus-field">
-            <span className="plexus-field-label">{msg.sessionSystemPromptLabel}</span>
-            <textarea
-              className="plexus-input"
-              rows={2}
-              style={{ height: "auto", minHeight: 54, paddingTop: 6, paddingBottom: 6, resize: "vertical" }}
-              value={systemPrompt}
-              disabled={busy}
-              onChange={(e) => setSystemPrompt(e.target.value)}
-            />
-          </label>
-        </div>
-
-        {error ? <div className="plexus-inline-error">{error}</div> : null}
-
-        <div className="plexus-row-between" style={{ justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" className="plexus-btn-xs" onClick={onClose} disabled={busy}>
-            {wfMsg.cancelBtn}
-          </button>
-          <button
-            type="submit"
-            className="plexus-btn-primary"
-            data-testid="create-session-submit-btn"
+        <label className="plexus-field">
+          <span className="plexus-field-label">{msg.sessionCwdLabel}</span>
+          <input
+            type="text"
+            className="plexus-input"
+            data-testid="create-session-cwd-input"
+            value={cwd}
             disabled={busy}
-          >
-            {msg.createSessionBtn}
-          </button>
-        </div>
-      </form>
-    </div>
+            onChange={(e) => setCwd(e.target.value)}
+          />
+        </label>
+
+        <label className="plexus-field">
+          <span className="plexus-field-label">{msg.sessionSystemPromptLabel}</span>
+          <textarea
+            className="plexus-input"
+            rows={2}
+            style={{ height: "auto", minHeight: 54, paddingTop: 6, paddingBottom: 6, resize: "vertical" }}
+            value={systemPrompt}
+            disabled={busy}
+            onChange={(e) => setSystemPrompt(e.target.value)}
+          />
+        </label>
+      </div>
+
+      {error ? <div className="plexus-inline-error">{error}</div> : null}
+    </ModalShell>
   );
 }

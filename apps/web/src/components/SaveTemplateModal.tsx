@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { X } from "lucide-react";
-import { getMessages, usePlexusStore } from "@plexus/ui";
+import { ModalShell, getMessages, usePlexusStore } from "@plexus/ui";
 
 export interface SaveTemplateModalProps {
   open: boolean;
@@ -80,107 +79,101 @@ export function SaveTemplateModal({
   };
 
   return (
-    <div
-      className="plexus-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={msg.app.saveTemplateTitle}
-      data-testid="save-template-modal"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={msg.app.saveTemplateTitle}
+      testId="save-template-modal"
+      size="md"
+      busy={busy}
+      title={msg.app.saveTemplateTitle}
+      closeLabel={msg.workflow.cancelBtn}
+      onSubmit={(e) => void handleSubmit(e)}
+      footer={
+        <>
+          <span />
+          <div className="plexus-row-gap" style={{ gap: 8 }}>
+            <button type="button" className="plexus-btn-secondary" onClick={onClose} disabled={busy}>
+              {msg.workflow.cancelBtn}
+            </button>
+            <button
+              type="submit"
+              className="plexus-btn plexus-btn-primary"
+              disabled={busy}
+              data-testid="save-template-submit"
+            >
+              {msg.app.saveTemplateBtn}
+            </button>
+          </div>
+        </>
+      }
     >
-      <form className="plexus-modal-card" onSubmit={handleSubmit}>
-        <div className="plexus-row-between">
-          <strong>{msg.app.saveTemplateTitle}</strong>
-          <button
-            type="button"
-            className="plexus-btn-xs"
-            onClick={onClose}
-            aria-label={msg.workflow.cancelBtn}
-          >
-            <X size={13} />
-          </button>
-        </div>
+      <label className="plexus-field-label">
+        <span>{msg.app.templateNameLabel}</span>
+        <input
+          type="text"
+          className="plexus-input"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="my-workflow"
+          data-testid="save-template-name-input"
+        />
+      </label>
 
+      <div className="plexus-row-gap" style={{ gap: 10 }}>
+        <label className="plexus-row-gap" style={{ gap: 5, fontSize: 12.5, cursor: "pointer" }}>
+          <input
+            type="radio"
+            name="tpl-scope"
+            checked={scope === "project"}
+            onChange={() => setScope("project")}
+          />
+          <span>{msg.app.templateScopeProject}</span>
+        </label>
+        <label className="plexus-row-gap" style={{ gap: 5, fontSize: 12.5, cursor: "pointer" }}>
+          <input
+            type="radio"
+            name="tpl-scope"
+            checked={scope === "global"}
+            onChange={() => setScope("global")}
+          />
+          <span>{msg.app.templateScopeGlobal}</span>
+        </label>
+      </div>
+
+      <label className="plexus-field-label">
+        <span>{msg.app.templateDescLabel}</span>
+        <input
+          type="text"
+          className="plexus-input"
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+        />
+      </label>
+
+      {!runId ? (
         <label className="plexus-field-label">
-          <span>{msg.app.templateNameLabel}</span>
-          <input
-            type="text"
-            className="plexus-input"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="my-workflow"
-            data-testid="save-template-name-input"
+          <span>{msg.workflow.sourceScriptTitle}</span>
+          <textarea
+            className="plexus-textarea"
+            rows={5}
+            value={scriptText}
+            onChange={(e) => setScriptText(e.target.value)}
+            placeholder={msg.workflow.quickScriptPlaceholder}
           />
         </label>
+      ) : null}
 
-        <div className="plexus-row-gap" style={{ gap: 10 }}>
-          <label className="plexus-row-gap" style={{ gap: 5, fontSize: 12.5, cursor: "pointer" }}>
-            <input
-              type="radio"
-              name="tpl-scope"
-              checked={scope === "project"}
-              onChange={() => setScope("project")}
-            />
-            <span>{msg.app.templateScopeProject}</span>
-          </label>
-          <label className="plexus-row-gap" style={{ gap: 5, fontSize: 12.5, cursor: "pointer" }}>
-            <input
-              type="radio"
-              name="tpl-scope"
-              checked={scope === "global"}
-              onChange={() => setScope("global")}
-            />
-            <span>{msg.app.templateScopeGlobal}</span>
-          </label>
-        </div>
+      <label className="plexus-row-gap" style={{ gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+        <input
+          type="checkbox"
+          checked={overwrite}
+          onChange={(e) => setOverwrite(e.target.checked)}
+        />
+        <span>{msg.app.templateOverwriteLabel}</span>
+      </label>
 
-        <label className="plexus-field-label">
-          <span>{msg.app.templateDescLabel}</span>
-          <input
-            type="text"
-            className="plexus-input"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </label>
-
-        {!runId ? (
-          <label className="plexus-field-label">
-            <span>{msg.workflow.sourceScriptTitle}</span>
-            <textarea
-              className="plexus-textarea"
-              rows={5}
-              value={scriptText}
-              onChange={(e) => setScriptText(e.target.value)}
-              placeholder={msg.workflow.quickScriptPlaceholder}
-            />
-          </label>
-        ) : null}
-
-        <label className="plexus-row-gap" style={{ gap: 6, fontSize: 12.5, cursor: "pointer" }}>
-          <input
-            type="checkbox"
-            checked={overwrite}
-            onChange={(e) => setOverwrite(e.target.checked)}
-          />
-          <span>{msg.app.templateOverwriteLabel}</span>
-        </label>
-
-        {error ? <div className="plexus-inline-error">{error}</div> : null}
-
-        <div className="plexus-row-between" style={{ justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" className="plexus-btn" onClick={onClose} disabled={busy}>
-            {msg.workflow.cancelBtn}
-          </button>
-          <button
-            type="submit"
-            className="plexus-btn plexus-btn-primary"
-            disabled={busy}
-            data-testid="save-template-submit"
-          >
-            {msg.app.saveTemplateBtn}
-          </button>
-        </div>
-      </form>
-    </div>
+      {error ? <div className="plexus-inline-error">{error}</div> : null}
+    </ModalShell>
   );
 }

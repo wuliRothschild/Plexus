@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, statfsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { runV017Migrations } from "./migrations-v017.js";
 
 export interface DatabaseReclaimResult {
   readonly dbSizeBeforeBytes: number;
@@ -740,6 +741,7 @@ export class PlexusDatabase {
       if (!bridgeColNames.has("diff_stat")) {
         this.db.exec(`ALTER TABLE plexus_bridge_tasks ADD COLUMN diff_stat TEXT`);
       }
+      runV017Migrations(this);
     });
   }
 

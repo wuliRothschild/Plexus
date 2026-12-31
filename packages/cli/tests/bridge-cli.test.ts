@@ -269,5 +269,55 @@ describe("@plexus/cli zero-ceremony universal bridge commands & non-invasive ski
     const removed = await run(["group", "remove", createdGroup.id, "reviewer"]);
     expect(removed.code).toBe(0);
     expect(JSON.parse(removed.stdout).group.members).toHaveLength(0);
+
+    // v0.1.7 CLI commands: fallbackCwd when --cwd omitted, get, history, stop, attach/detach, group read pagination
+    const noCwdSpawn = await run(["spawn", "codex", "fallback cwd check", "--name", "fb-worker", "--no-report"]);
+    expect(noCwdSpawn.code).toBe(0);
+    const fbTask = JSON.parse(noCwdSpawn.stdout).task;
+    expect(fbTask.reportOnTurnEnd).toBe(false);
+    expect(fbTask.cwd.toLowerCase()).toBe(process.cwd().toLowerCase());
+    await run(["wait", "--task", "fb-worker", "--wait-all", "--timeout", "10s"]);
+
+    const getRes = await run(["get", "fb-worker", "--reply-offset", "0", "--reply-limit", "5"]);
+    expect(getRes.code).toBe(0);
+    const getBody = JSON.parse(getRes.stdout);
+    expect(getBody.reply).toBe("cli-o");
+    expect(getBody.replyHasMore).toBe(true);
+    expect(getBody.task.lastResult).toBeUndefined();
+
+    const histRes = await run(["history", "fb-worker", "--limit", "5"]);
+    expect(histRes.code).toBe(0);
+    expect(JSON.parse(histRes.stdout).turns.length).toBeGreaterThanOrEqual(1);
+
+    const stopRes = await run(["stop", "fb-worker"]);
+    expect(stopRes.code).toBe(0);
+    expect(JSON.parse(stopRes.stdout).stopped).toContain(fbTask.taskId);
+
+    const attachRes = await run(["attach", "--harness", "kettu", "--native-session", "kettu-cli-attach-1", "--name", "ext-cli"]);
+    expect(attachRes.code).toBe(0);
+    expect(JSON.parse(attachRes.stdout).origin).toBe("attached_native");
+
+    const detachRes = await run(["detach", "ext-cli"]);
+    expect(detachRes.code).toBe(0);
+    expect(JSON.parse(detachRes.stdout).ok).toBe(true);
+
+    // Paginated group read via CLI (--seq --body-offset --body-limit)
+    const longMsg = `HEAD_${"Z".repeat(500)}_TAIL`;
+    const posted = groups.postMessage(createdGroup.id, { fromKind: "user", body: longMsg });
+    const gPage = await run([
+      "group",
+      "read",
+      createdGroup.id,
+      "--seq",
+      String(posted.message.seq),
+      "--body-offset",
+      "0",
+      "--body-limit",
+      "50",
+    ]);
+    expect(gPage.code).toBe(0);
+    const gPageBody = JSON.parse(gPage.stdout);
+    expect(gPageBody.body).toHaveLength(50);
+    expect(gPageBody.bodyHasMore).toBe(true);
   });
 });

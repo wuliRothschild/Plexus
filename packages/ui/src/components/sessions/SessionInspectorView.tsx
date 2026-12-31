@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Cpu,
   ExternalLink,
@@ -10,6 +12,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Shield,
   Square,
   Terminal,
   Trash2,
@@ -36,6 +39,7 @@ import { usePersistedOrder, useSortableList } from "../layout/sortable.js";
 import { ModelSwitchModal } from "./ModelSwitchModal.js";
 import { SessionComposer } from "./SessionComposer.js";
 import { SessionTranscriptList } from "./SessionTranscriptList.js";
+import { buildSessionTree, flattenSessionTree } from "./session-tree.js";
 import { formatSessionUsageCount, summarizeSessionUsage } from "./session-usage.js";
 
 export interface SessionInspectorViewProps {
@@ -149,6 +153,7 @@ export function SessionInspectorView({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [busyOp, setBusyOp] = useState<"duplicate" | null>(null);
+  const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     setConfirmDeleteId(null);
@@ -166,11 +171,19 @@ export function SessionInspectorView({
     sessions,
     getSessionId,
   );
+  const sessionTreeRows = useMemo(
+    () => flattenSessionTree(buildSessionTree(orderedSessions), collapsedParents),
+    [orderedSessions, collapsedParents],
+  );
   const railSortable = useSortableList({
     scope: "sessions-rail",
     ids: useMemo(() => orderedSessions.map((s) => s.sessionId), [orderedSessions]),
     onReorder: (nextIds) => setOrderedSessionIds(nextIds),
   });
+
+  const toggleParentExpanded = useCallback((sessionId: string) => {
+    setCollapsedParents((prev) => ({ ...prev, [sessionId]: !prev[sessionId] }));
+  }, []);
 
   const selected =
     orderedSessions.find((s) => s.sessionId === activeSessionId) ?? orderedSessions[0];
@@ -267,63 +280,127 @@ export function SessionInspectorView({
       ) : (
         <div className={`sc-shell ${hideSessionRail ? "is-rail-hidden" : ""}`}>
           {!hideSessionRail ? (
-            <aside className="sc-session-rail" aria-label={msg.title}>
-              {orderedSessions.map((s) => {
+            <aside className="sc-session-rail" aria-label={msg.title} data-testid="sessions-tree-rail">
+              {sessionTreeRows.map((row) => {
+                const s = row.session;
                 const isSelected = selected?.sessionId === s.sessionId;
                 const title = s.role?.trim() || s.sessionId;
+                const isBridge = s.mode === "bridge" || Boolean(s.bridgeTaskId);
+                const isGroupMirror = s.mode === "group";
                 return (
-                  <button
+                  <div
                     key={s.sessionId}
-                    type="button"
-                    className={`sc-session-item plexus-sortable-item ${isSelected ? "is-active" : ""}`}
-                    {...railSortable.getItemProps(s.sessionId)}
-                    onClick={() => onSelectSession?.(s.sessionId)}
-                    onContextMenu={(e) => {
-                      if (
-                        !onDeleteSession &&
-                        !onCancelSession &&
-                        !onRenameSession &&
-                        !onDuplicateSession
-                      ) {
-                        return;
-                      }
-                      e.preventDefault();
-                      setRailMenu({ sessionId: s.sessionId, x: e.clientX, y: e.clientY });
-                    }}
+                    className={`sc-session-tree-row${row.depth > 0 ? " is-child" : ""}`}
+                    style={
+                      row.depth > 0
+                        ? { paddingLeft: Math.min(row.depth, 4) * 16 }
+                        : undefined
+                    }
+                    data-testid={`session-tree-row-${s.sessionId}`}
+                    data-depth={row.depth}
                   >
-                    <div className="plexus-row-between" style={{ gap: 6 }}>
-                      <span className="plexus-row-nowrap" style={{ gap: 4, flex: 1 }}>
-                        <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
-                        <strong
-                          className="plexus-row-title-ellipsis"
-                          style={{ fontSize: 12.5 }}
-                        >
-                          {title}
-                        </strong>
-                      </span>
+                    {row.depth > 0 ? (
                       <span
-                        className="plexus-badge"
-                        data-status={s.status}
-                        style={{ flexShrink: 0 }}
-                      >
-                        {statusLabel(s.status)}
-                      </span>
-                    </div>
-                    <div className="plexus-row-between" style={{ gap: 6 }}>
+                        className={`sc-session-tree-connector${row.isLastChild ? " is-last" : ""}`}
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      className={`sc-session-item plexus-sortable-item ${isSelected ? "is-active" : ""}`}
+                      {...railSortable.getItemProps(s.sessionId)}
+                      onClick={() => onSelectSession?.(s.sessionId)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onSelectSession?.(s.sessionId);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        if (
+                          !onDeleteSession &&
+                          !onCancelSession &&
+                          !onRenameSession &&
+                          !onDuplicateSession
+                        ) {
+                          return;
+                        }
+                        e.preventDefault();
+                        setRailMenu({ sessionId: s.sessionId, x: e.clientX, y: e.clientY });
+                      }}
+                    >
+                      <div className="plexus-row-between" style={{ gap: 6 }}>
+                        <span className="plexus-row-nowrap" style={{ gap: 4, flex: 1 }}>
+                          {row.hasChildren ? (
+                            <button
+                              type="button"
+                              className="sc-session-tree-toggle"
+                              aria-expanded={row.isExpanded}
+                              aria-label={row.isExpanded ? msg.collapseSubagents : msg.expandSubagents}
+                              data-testid={`session-tree-toggle-${s.sessionId}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleParentExpanded(s.sessionId);
+                              }}
+                            >
+                              {row.isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                            </button>
+                          ) : (
+                            <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                          )}
+                          <strong
+                            className="plexus-row-title-ellipsis"
+                            style={{ fontSize: 12.5 }}
+                          >
+                            {title}
+                          </strong>
+                          {row.hasChildren ? (
+                            <span
+                              className="plexus-badge sc-session-child-count"
+                              title={msg.subagentCountBadge.replace("{count}", String(row.descendantCount))}
+                            >
+                              {row.descendantCount}
+                            </span>
+                          ) : null}
+                          {isBridge ? (
+                            <span className="plexus-badge" style={{ fontSize: 9.5, padding: "0 5px" }}>
+                              {msg.bridgeSubagentBadge}
+                            </span>
+                          ) : isGroupMirror ? (
+                            <span
+                              className="plexus-badge"
+                              data-variant="native"
+                              style={{ fontSize: 9.5, padding: "0 5px" }}
+                            >
+                              {msg.groupManagedBadge}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span
+                          className="plexus-badge"
+                          data-status={s.status}
+                          style={{ flexShrink: 0 }}
+                        >
+                          {statusLabel(s.status)}
+                        </span>
+                      </div>
+                      <div className="plexus-row-between" style={{ gap: 6 }}>
+                        <span
+                          className="plexus-mono-muted plexus-row-title-ellipsis"
+                          style={{ fontSize: 11 }}
+                        >
+                          {modelLabel(s)}
+                        </span>
+                      </div>
                       <span
                         className="plexus-mono-muted plexus-row-title-ellipsis"
-                        style={{ fontSize: 11 }}
+                        style={{ fontSize: 10.5, minHeight: 15, lineHeight: "15px" }}
                       >
-                        {modelLabel(s)}
+                        {s.parentSessionId ? s.parentSessionId.slice(0, 18) : "\u00A0"}
                       </span>
                     </div>
-                    <span
-                      className="plexus-mono-muted plexus-row-title-ellipsis"
-                      style={{ fontSize: 10.5, minHeight: 15, lineHeight: "15px" }}
-                    >
-                      {s.parentSessionId ? s.parentSessionId.slice(0, 18) : "\u00A0"}
-                    </span>
-                  </button>
+                  </div>
                 );
               })}
             </aside>
@@ -383,13 +460,28 @@ export function SessionInspectorView({
                           className="sc-head-title"
                           data-testid="session-head-title"
                           onDoubleClick={() => {
-                            if (!onRenameSession) return;
+                            if (!onRenameSession || selected.mode === "group") return;
                             setTitleDraft(selected.role?.trim() || selected.sessionId);
                             setEditingTitle(true);
                           }}
                         >
                           {selected.role?.trim() || selected.sessionId}
                         </strong>
+                        {selected.mode === "group" ? (
+                          <span
+                            className="plexus-badge"
+                            data-variant="native"
+                            title={msg.groupManagedHint}
+                            data-testid="session-group-managed-badge"
+                          >
+                            <Shield size={10} />
+                            <span>{msg.groupManagedBadge}</span>
+                          </span>
+                        ) : selected.mode === "bridge" || selected.bridgeTaskId ? (
+                          <span className="plexus-badge" data-testid="session-bridge-badge">
+                            {msg.bridgeSubagentBadge}
+                          </span>
+                        ) : null}
                         {onRenameSession ? (
                           <button
                             type="button"
@@ -397,8 +489,10 @@ export function SessionInspectorView({
                             style={{ width: 22, height: 22 }}
                             data-testid="session-rename-btn"
                             aria-label={msg.renameBtn}
-                            title={msg.renameBtn}
+                            disabled={selected.mode === "group"}
+                            title={selected.mode === "group" ? msg.groupManagedHint : msg.renameBtn}
                             onClick={() => {
+                              if (selected.mode === "group") return;
                               setTitleDraft(selected.role?.trim() || selected.sessionId);
                               setEditingTitle(true);
                             }}
@@ -505,7 +599,13 @@ export function SessionInspectorView({
                     <button
                       type="button"
                       className="plexus-btn-xs"
-                      onClick={() => setSwitchModalOpen(true)}
+                      data-testid="session-switch-model-btn"
+                      disabled={selected.mode === "group"}
+                      title={selected.mode === "group" ? msg.groupManagedHint : msg.switchModelBtn}
+                      onClick={() => {
+                        if (selected.mode === "group") return;
+                        setSwitchModalOpen(true);
+                      }}
                     >
                       <Cpu size={11} />
                       <span>{msg.switchModelBtn}</span>
@@ -565,8 +665,12 @@ export function SessionInspectorView({
                         className="plexus-btn-xs"
                         data-testid="session-delete-btn"
                         aria-label={msg.deleteBtn}
-                        title={msg.deleteBtn}
-                        onClick={() => setConfirmDeleteId(selected.sessionId)}
+                        disabled={selected.mode === "group"}
+                        title={selected.mode === "group" ? msg.groupManagedHint : msg.deleteBtn}
+                        onClick={() => {
+                          if (selected.mode === "group") return;
+                          setConfirmDeleteId(selected.sessionId);
+                        }}
                       >
                         <Trash2 size={11} />
                         <span>{msg.deleteBtn}</span>
@@ -737,7 +841,7 @@ export function SessionInspectorView({
                 ariaLabel={target.role || target.sessionId}
                 onClose={() => setRailMenu(null)}
                 items={[
-                  ...(onRenameSession
+                  ...(onRenameSession && target.mode !== "group"
                     ? [
                         {
                           id: "rename",
@@ -768,7 +872,7 @@ export function SessionInspectorView({
                         },
                       ]
                     : []),
-                  ...(onDeleteSession
+                  ...(onDeleteSession && target.mode !== "group"
                     ? [
                         {
                           id: "delete",

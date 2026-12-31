@@ -15,6 +15,7 @@ export * from "./gateway/model-gateway.js";
 export * from "./gateway/timeout-policy.js";
 export * from "./gateway/upstream-http.js";
 export * from "./runtime/process-isolation.js";
+export * from "./runtime/process-supervisor.js";
 export * from "./runtime/harness-session-isolation.js";
 export * from "./runtime/native-session-discovery.js";
 export * from "./runtime/acp-driver.js";

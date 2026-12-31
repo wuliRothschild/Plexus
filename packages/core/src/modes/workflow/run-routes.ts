@@ -105,7 +105,7 @@ export function registerWorkflowRoutes(
           };
         }
         // Prefer exact `(kettu, sid)` match FIRST so a same-id Antigravity session with a newer
-        // timestamp can NEVER falsely reject a valid Kettu session (P0-1).
+        // timestamp can NEVER falsely reject a valid Kettu session.
         if (!daemon.bridges.hasSessionOnHost("kettu", sid)) {
           const isKnownAgyBridge = daemon.bridges.hasSessionOnHost("antigravity", sid);
           const isKnownAgyCtx = daemon
@@ -234,7 +234,7 @@ export function registerWorkflowRoutes(
           createdAt: Date.now(),
         };
         // Atomically supersede old pending drafts AND insert the new approval in ONE SQLite transaction
-        // so an INSERT failure NEVER drops existing pending approvals (P1-11 / P1-12).
+        // so an INSERT failure NEVER drops existing pending approvals.
         const replacedApprovals = service.replacePendingApprovalsAtomically(replaceable, approval);
         for (const existingAppr of replacedApprovals) {
           daemon.bus.publish({
@@ -381,7 +381,7 @@ export function registerWorkflowRoutes(
 
         // Launch has succeeded (point of no return): NEVER revert draft to `pending` if DB deletion
         // encounters a transient SQLITE_BUSY; keep `launching` guard active and retry deletion with
-        // capped exponential backoff until the DB recovers (never giving up after 6 attempts, P1-11).
+        // capped exponential backoff until the DB recovers (never giving up after 6 attempts).
         const tryDeleteApproved = (attempt = 0): void => {
           if (!daemon.db.isOpen) return;
           try {
@@ -587,7 +587,7 @@ export function registerWorkflowRoutes(
       const interactionId = holeInteractionId(runId, siteId);
       let existingInteraction = daemon.interactions.get(interactionId);
       if (!existingInteraction) {
-        // Verify that `siteId` is an actual currently waiting hole before accepting any decision (P1-15).
+        // Verify that `siteId` is an actual currently waiting hole before accepting any decision.
         const state = service.getLiveRunState(runId) ?? service.projectColdRunState(runId);
         const holeEntry = state?.holes?.find((h) => h.siteId === siteId);
         if (!holeEntry) {

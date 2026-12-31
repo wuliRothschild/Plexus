@@ -22,6 +22,7 @@ import {
 } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ModalShell } from "../layout/ModalShell.js";
 import { useSortableList } from "../layout/sortable.js";
 
 const SUGGESTED_REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -367,43 +368,41 @@ export function ModelConfigModal({
   };
 
   return (
-    <div
-      className="plexus-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={isEdit ? msg.modelConfigEditTitle : msg.modelConfigAddTitle}
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <form
-        className="plexus-modal-card plexus-model-config-modal"
-        onSubmit={handleSubmit}
-        noValidate
-        data-testid="model-config-modal"
-      >
-        <div className="plexus-model-config-header">
-          <div className="plexus-row-gap" style={{ gap: 8, minWidth: 0 }}>
-            <SlidersHorizontal size={15} style={{ color: "var(--plexus-accent)", flexShrink: 0 }} />
-            <strong style={{ fontSize: 14 }}>
-              {isEdit ? msg.modelConfigEditTitle : msg.modelConfigAddTitle}
-            </strong>
-            <span className="plexus-chip">
-              {providerDisplayName} · {providerProtocol}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="plexus-icon-btn"
-            onClick={onClose}
-            aria-label={msg.cancelBtn}
-          >
-            <X size={14} />
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={isEdit ? msg.modelConfigEditTitle : msg.modelConfigAddTitle}
+      testId="model-config-modal"
+      size="lg"
+      icon={<SlidersHorizontal size={15} style={{ color: "var(--plexus-accent)" }} />}
+      title={isEdit ? msg.modelConfigEditTitle : msg.modelConfigAddTitle}
+      headerBadge={
+        <span className="plexus-chip">
+          {providerDisplayName} · {providerProtocol}
+        </span>
+      }
+      closeLabel={msg.cancelBtn}
+      cardClassName="plexus-model-config-modal"
+      bodyClassName="plexus-model-config-body"
+      onSubmit={handleSubmit}
+      noValidate
+      footer={
+        <>
+          <button type="button" className="plexus-text-link-btn" onClick={handleReset}>
+            {msg.modelResetFormBtn}
           </button>
-        </div>
-
-        <div className="plexus-model-config-body">
-          {/* Enable & Default switches */}
+          <div className="plexus-row-gap" style={{ gap: 8 }}>
+            <button type="button" className="plexus-btn-secondary" onClick={onClose}>
+              {msg.cancelBtn}
+            </button>
+            <button type="submit" className="plexus-btn-primary">
+              {msg.saveBtn}
+            </button>
+          </div>
+        </>
+      }
+    >
+      {/* Enable & Default switches */}
           <div className="plexus-model-config-toggles">
             <label className="plexus-switch-row">
               <input
@@ -760,22 +759,6 @@ export function ModelConfigModal({
               {formError}
             </div>
           ) : null}
-        </div>
-
-        <div className="plexus-model-config-footer">
-          <button type="button" className="plexus-text-link-btn" onClick={handleReset}>
-            {msg.modelResetFormBtn}
-          </button>
-          <div className="plexus-row-gap" style={{ gap: 8 }}>
-            <button type="button" className="plexus-btn" onClick={onClose}>
-              {msg.cancelBtn}
-            </button>
-            <button type="submit" className="plexus-btn-primary">
-              {msg.saveBtn}
-            </button>
-          </div>
-        </div>
-      </form>
-    </div>
+    </ModalShell>
   );
 }

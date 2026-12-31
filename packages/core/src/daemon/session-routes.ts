@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -15,6 +15,7 @@ import {
   type HandoffMessage,
   type HandoffReason,
   type ModelTarget,
+  type PermissionPolicy,
   type SessionRecord,
   type SessionTranscriptEntry,
   type SessionTurnRequest,
@@ -33,6 +34,7 @@ import {
 import {
   detectIncompleteOrDegenerateTurnOutput,
   isTransientRecoverableTurnError,
+  requiresImmediateProcessTeardownAfterError,
   TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
 } from "../runtime/turn-recovery.js";
 import { recordTurnRuntimeEvent } from "../runtime/turn-utils.js";
@@ -40,6 +42,7 @@ import {
   buildNativeSessionOpenPlan,
   executeNativeSessionOpenPlan,
 } from "./native-session-opener.js";
+import { BridgeError } from "../modes/bridge/bridge-service.js";
 import type { PlexusDaemon } from "./server.js";
 
 interface ActiveStandaloneTurn {
@@ -53,15 +56,55 @@ interface ActiveStandaloneTurn {
  */
 export function registerSessionRoutes(daemon: PlexusDaemon): void {
   const activeTurns = new Map<string, ActiveStandaloneTurn>();
+  // Tracks `${digest}:${generation}` already injected onto a concrete `${sessionId}:${runtimeInstanceId}`
+  // so retries on a fresh runtime always re-inject while same-instance post-receipt retries avoid duplication.
+  const injectedHandoffByRuntimeInstance = new Map<string, string>();
+  const resolveWorkflowPhysicalAlias = (
+    sessionId: string,
+    metaRow: ReturnType<typeof daemon.sessions.getWithMetadata>,
+  ): {
+    isPhysicalAlias: boolean;
+    logicalSessionId?: string;
+    logicalRow?: ReturnType<typeof daemon.sessions.getWithMetadata>;
+    isActiveAlias: boolean;
+  } => {
+    if (metaRow?.mode !== "workflow") {
+      return { isPhysicalAlias: false, isActiveAlias: false };
+    }
+    const logicalId =
+      typeof metaRow.metadata.logicalSessionId === "string"
+        ? metaRow.metadata.logicalSessionId.trim()
+        : "";
+    if (!logicalId || logicalId === sessionId) {
+      return { isPhysicalAlias: false, isActiveAlias: false };
+    }
+    const logicalRow = daemon.sessions.getWithMetadata(logicalId);
+    const isActiveAlias = Boolean(
+      logicalRow && logicalRow.metadata.activeRuntimeSessionId === sessionId,
+    );
+    return {
+      isPhysicalAlias: true,
+      logicalSessionId: logicalId,
+      logicalRow,
+      isActiveAlias,
+    };
+  };
   // Track in-flight async turn preparations, executing turns (including post-cancel teardown),
   // session creation requests, and cancelSession calls synchronously so `POST /api/shutdown?ifIdle=1`
-  // NEVER observes idle=0 while any session mutation or teardown is still in flight (P1-22).
+  // NEVER observes idle=0 while any session mutation or teardown is still in flight.
   let preparingTurnCount = 0;
   let inFlightTurnExecutions = 0;
   let cancellingTurnCount = 0;
   daemon.registerActiveWorkCounter(
     () => activeTurns.size + preparingTurnCount + inFlightTurnExecutions + cancellingTurnCount,
   );
+  daemon.registerSessionActivityCanceller((sessionId) => {
+    const active = activeTurns.get(sessionId);
+    if (active) {
+      active.abortController.abort("session_cancelled");
+      activeTurns.delete(sessionId);
+    }
+  });
 
   const buildTranscriptHandoffPrompt = (
     sourceSession: SessionRecord,
@@ -159,11 +202,16 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       createdAt: now,
       updatedAt: now,
     };
+    const initialEffectivePolicy: PermissionPolicy =
+      daemon.getInheritedHostPermissionPolicy() ??
+      daemon.harnesses.get(harnessId)?.permissionPolicy ??
+      "auto-edit";
     daemon.sessions.upsert(record, {
       mode: "session",
       scopeId: `session:${sessionId}`,
       metadata: {
         plexusOwnedNativeSession: true,
+        effectivePermissionPolicy: initialEffectivePolicy,
         ...(parsed.systemPrompt?.trim() ? { systemPrompt: parsed.systemPrompt.trim() } : {}),
       },
     });
@@ -189,7 +237,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         preparingTurnCount = Math.max(0, preparingTurnCount - 1);
       }
     };
-    // Hand off seamlessly from route-level preparing slot so activeWorkCount never dips to 0 (P1-22).
+    // Hand off seamlessly from route-level preparing slot so activeWorkCount never dips to 0.
     opts?.onPreparingAcquired?.();
 
     try {
@@ -199,6 +247,18 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       }
 
       if (initialMetaRow.mode === "workflow") {
+        const alias = resolveWorkflowPhysicalAlias(sessionId, initialMetaRow);
+        if (alias.isPhysicalAlias) {
+          throw Object.assign(
+            new Error(
+              `Session "${sessionId}" is an internal Workflow physical runtime alias for "${alias.logicalSessionId}"; direct turns are forbidden`,
+            ),
+            {
+              status: 409,
+              code: "workflow_runtime_alias_managed_session",
+            },
+          );
+        }
         const ownerRunId =
           initialMetaRow.session.parentSessionId ??
           (initialMetaRow.scopeId.startsWith("run:") ? initialMetaRow.scopeId.slice(4) : undefined);
@@ -217,11 +277,58 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         );
       }
 
+      const isGroupMirrorInitial = initialMetaRow.mode === "group";
+      const initialGroupId =
+        isGroupMirrorInitial && typeof initialMetaRow.metadata.groupId === "string"
+          ? initialMetaRow.metadata.groupId.trim()
+          : initialMetaRow.session.parentSessionId?.trim();
+      const initialMemberInstanceId =
+        isGroupMirrorInitial && typeof initialMetaRow.metadata.memberInstanceId === "string"
+          ? initialMetaRow.metadata.memberInstanceId.trim()
+          : undefined;
+      const assertGroupMirrorLive = (signal?: AbortSignal): void => {
+        if (!isGroupMirrorInitial) return;
+        if (signal?.aborted || daemon.isGroupMirrorRemovedOrRemoving(sessionId)) {
+          throw Object.assign(
+            new Error(`Group member for mirror "${sessionId}" was removed`),
+            { status: 409, code: "group_member_removed" },
+          );
+        }
+        const gs = daemon.getGroupService();
+        if (gs && initialGroupId && initialMemberInstanceId) {
+          if (!gs.isLiveGroupMirror(initialGroupId, initialMemberInstanceId, sessionId)) {
+            throw Object.assign(
+              new Error(`Group member for mirror "${sessionId}" was removed`),
+              { status: 409, code: "group_member_removed" },
+            );
+          }
+        }
+      };
+      assertGroupMirrorLive();
+
+      const assertPrepNotCancelled = (signal?: AbortSignal): void => {
+        if (isGroupMirrorInitial) {
+          assertGroupMirrorLive(signal);
+          return;
+        }
+        if (signal?.aborted) {
+          throw Object.assign(
+            new Error(`Turn preparation for session "${sessionId}" was cancelled`),
+            { status: 409, code: "turn_cancelled" },
+          );
+        }
+      };
+
+      const prepAbortController = new AbortController();
+      const unregisterPrep = daemon.registerSessionPrepController(sessionId, prepAbortController);
+      try {
       // Fast-path steer for an already-running turn (must bypass the busy session lane).
       // Re-verifies exact captured `inflightForSteer` identity AFTER `await isAvailable()` so a
       // steer targeting a completed turn A can NEVER leak into a subsequent queued turn B (Item 8).
       const inflightForSteer = activeTurns.get(sessionId);
       if (reqBody.steer && inflightForSteer) {
+        const capturedDeleteEpoch = daemon.getSessionDeleteEpoch(sessionId);
+        const capturedSessionCreatedAt = initialMetaRow.session.createdAt;
         return await daemon.withSessionAdapter(
           sessionId,
           initialMetaRow.session.harnessId,
@@ -234,6 +341,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
                 { status: 400 },
               );
             }
+            assertPrepNotCancelled(prepAbortController.signal);
             if (activeTurns.get(sessionId) !== inflightForSteer) {
               throw Object.assign(
                 new Error(
@@ -266,6 +374,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
               buildAttachmentUrl: (fileName) =>
                 `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentBatchId)}/${encodeURIComponent(fileName)}`,
             });
+            assertPrepNotCancelled(prepAbortController.signal);
             if (activeTurns.get(sessionId) !== inflightForSteer) {
               throw Object.assign(
                 new Error(
@@ -274,23 +383,54 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
                 { status: 409, code: "turn_already_finished" },
               );
             }
-            if (!opts?.skipUserMessageAppend) {
-              const steerTurnIndex = daemon.transcripts.nextTurnIndex(sessionId);
-              daemon.transcripts.append(
-                {
-                  sessionId,
-                  turnIndex: steerTurnIndex,
-                  timestamp: Date.now(),
-                  kind: "user_message",
-                  text: reqBody.prompt,
-                  ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
-                  ...(staged.persistedImages.length > 0 ? { images: staged.persistedImages } : {}),
-                  ...(staged.persistedFiles.length > 0 ? { files: staged.persistedFiles } : {}),
-                },
-                { scopeId: initialMetaRow.scopeId },
+            const steerResult = await steerAdapter.runtime.steerTurn(sessionId, fullPrompt);
+            if (steerResult === false) {
+              throw Object.assign(
+                new Error(
+                  `Harness "${initialMetaRow.session.harnessId}" declined live steer for session "${sessionId}"`,
+                ),
+                { status: 409, code: "steer_unsupported" },
               );
             }
-            await steerAdapter.runtime.steerTurn(sessionId, fullPrompt);
+            assertGroupMirrorLive(prepAbortController.signal);
+            const stillSameSessionLifecycle = (): boolean => {
+              if (daemon.getSessionDeleteEpoch(sessionId) !== capturedDeleteEpoch) return false;
+              const liveSess = daemon.sessions.get(sessionId);
+              if (!liveSess || liveSess.createdAt !== capturedSessionCreatedAt) return false;
+              return true;
+            };
+            if (!stillSameSessionLifecycle()) {
+              throw Object.assign(
+                new Error(`Session "${sessionId}" was deleted before steer could be recorded`),
+                { status: 409, code: "session_deleted" },
+              );
+            }
+            if (!opts?.skipUserMessageAppend) {
+              const steerTurnIndex = inflightForSteer.turnIndex;
+              const appended = daemon.db.transaction(() => {
+                if (!stillSameSessionLifecycle()) return false;
+                daemon.transcripts.append(
+                  {
+                    sessionId,
+                    turnIndex: steerTurnIndex,
+                    timestamp: Date.now(),
+                    kind: "user_message",
+                    text: reqBody.prompt,
+                    ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
+                    ...(staged.persistedImages.length > 0 ? { images: staged.persistedImages } : {}),
+                    ...(staged.persistedFiles.length > 0 ? { files: staged.persistedFiles } : {}),
+                  },
+                  { scopeId: initialMetaRow.scopeId },
+                );
+                return true;
+              });
+              if (!appended) {
+                throw Object.assign(
+                  new Error(`Session "${sessionId}" was deleted before steer could be recorded`),
+                  { status: 409, code: "session_deleted" },
+                );
+              }
+            }
             return {
               ok: true,
               steered: true,
@@ -302,13 +442,66 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
 
       // Serialize runtime session opening (`isAvailable`/`getSessionStatus`/`resumeSession`/`spawnSession`)
       // AND turn dispatch inside the per-session lane while holding an `inFlightAdapterOps` reference
-      // across the entire adapter lifecycle so a concurrent hot reload NEVER disposes the adapter mid-check (P0-10).
+      // across the entire adapter lifecycle so a concurrent hot reload NEVER disposes the adapter mid-check.
       return await daemon.lanes.enqueue(`session:${sessionId}`, async () => {
+        assertPrepNotCancelled(prepAbortController.signal);
         const metaRow = daemon.sessions.getWithMetadata(sessionId);
         if (!metaRow) {
           throw Object.assign(new Error(`Session "${sessionId}" not found`), { status: 404 });
         }
+        // Reject stale Standalone /turn if ownership transitioned to Bridge while waiting on the lane.
+        if (metaRow.mode === "bridge") {
+          throw Object.assign(
+            new Error(`Session "${sessionId}" is now owned by Plexus Bridge; send through Bridge instead`),
+            { status: 409, code: "session_ownership_changed" },
+          );
+        }
         const session = metaRow.session;
+        const initialMode = metaRow.mode;
+        const initialScopeId = metaRow.scopeId;
+        // Enforce normalized `(harnessId, nativeSessionId)` writer exclusivity on Standalone direct
+        // turn admission so a native thread attached to Bridge or Group cannot be concurrently written.
+        if (initialMode !== "group" && session.nativeSessionId) {
+          daemon.bridge.assertNativeSessionWriterLockFree(
+            session.harnessId,
+            session.nativeSessionId,
+            { excludeSessionId: sessionId },
+          );
+        }
+        const isStandaloneStillAuthoritative = (): boolean => {
+          if (prepAbortController.signal.aborted) return false;
+          if (initialMode === "group") return true;
+          const cur = daemon.sessions.getWithMetadata(sessionId);
+          if (!cur || cur.mode !== initialMode || cur.scopeId !== initialScopeId) return false;
+          if (
+            cur.session.nativeSessionId &&
+            daemon.bridge.hasConflictingNativeWriter(
+              cur.session.harnessId,
+              cur.session.nativeSessionId,
+              sessionId,
+            )
+          ) {
+            return false;
+          }
+          return true;
+        };
+        const isKnownPolicy = (v: unknown): v is PermissionPolicy =>
+          v === "full-auto" || v === "auto-edit" || v === "ask" || v === "read-only";
+        const resolveEffectiveStandalonePolicy = (
+          m: typeof metaRow,
+          s: SessionRecord,
+        ): PermissionPolicy => {
+          if (m.metadata.nativeUnrestricted === true) return "full-auto";
+          if (isKnownPolicy(m.metadata.effectivePermissionPolicy)) {
+            return m.metadata.effectivePermissionPolicy;
+          }
+          return (
+            daemon.getInheritedHostPermissionPolicy() ??
+            daemon.harnesses.get(s.harnessId)?.permissionPolicy ??
+            "auto-edit"
+          );
+        };
+        const effectiveStandalonePolicy = resolveEffectiveStandalonePolicy(metaRow, session);
         return await daemon.withSessionAdapter(sessionId, session.harnessId, async (adapter) => {
           if (!adapter || !(await adapter.runtime.isAvailable())) {
             throw Object.assign(
@@ -316,6 +509,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
               { status: 400 },
             );
           }
+          assertPrepNotCancelled(prepAbortController.signal);
 
         const { requestedSkills, skillPromptPrefix } = prepareMultimodalTurnSkills(
           reqBody.prompt,
@@ -334,14 +528,289 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentBatchId)}/${encodeURIComponent(fileName)}`,
         });
 
+        const preAcquirePendingHandoff =
+          typeof metaRow.metadata.pendingHandoffContext === "string" &&
+          metaRow.metadata.pendingHandoffContext.trim()
+            ? metaRow.metadata.pendingHandoffContext.trim()
+            : undefined;
+        const pendingSystemPrompt =
+          typeof metaRow.metadata.systemPrompt === "string" &&
+          metaRow.metadata.systemPrompt.trim()
+            ? metaRow.metadata.systemPrompt.trim()
+            : undefined;
+
+        // Ensure runtime session exists in adapter memory BEFORE mutating transcript or evaluating
+        // compact-retry / handoff injection! Protected pendingHandoff* metadata is NEVER cleared here;
+        // it is preserved until strictly AFTER `outcome.status === "completed"` via atomic CAS.
+        let resumedOrReusedLiveNative = false;
+        if (metaRow.mode === "group") {
+          // Single shared native mirror acquisition — NEVER enters Standalone spawnSession(),
+          // rejects adapters lacking resumeSession with HTTP 422, and verifies live mirror identity.
+          const gs = daemon.getGroupService();
+          if (!gs || !initialGroupId || !initialMemberInstanceId) {
+            throw Object.assign(
+              new Error(`Group member for mirror "${sessionId}" is unavailable`),
+              { status: 409, code: "group_member_removed" },
+            );
+          }
+          const acquired = await gs.acquireLiveNativeMirrorRuntime({
+            groupId: initialGroupId,
+            memberInstanceId: initialMemberInstanceId,
+            mirrorSessionId: sessionId,
+            adapter,
+            signal: prepAbortController.signal,
+          });
+          assertGroupMirrorLive(prepAbortController.signal);
+          if (acquired.resumedRecord) {
+            daemon.sessions.upsert(acquired.resumedRecord, {
+              mode: "group",
+              scopeId: metaRow.scopeId,
+              metadata: {
+                ...metaRow.metadata,
+                groupId: acquired.group.id,
+                groupAlias: acquired.member.alias,
+                memberInstanceId: acquired.member.memberInstanceId,
+                nativeUnrestricted: true,
+                plexusOwnedNativeSession: false,
+              },
+            });
+          }
+          resumedOrReusedLiveNative = true;
+        } else {
+          const { liveStatus: probedStatus } = await daemon.probeLiveRuntimeAfterRetirement(
+            sessionId,
+            adapter,
+            (phase) => {
+              if (!isStandaloneStillAuthoritative()) {
+                throw Object.assign(
+                  new Error(
+                    phase === "before_status"
+                      ? `Session "${sessionId}" changed ownership before runtime status check`
+                      : `Session "${sessionId}" changed ownership during runtime status check`,
+                  ),
+                  { status: 409, code: "session_ownership_changed" },
+                );
+              }
+            },
+          );
+          let liveStatus = probedStatus;
+          // Policy-aware live runtime reuse guard: retire any live runtime whose
+          // recorded effective policy mismatches or is unverified against the restored Standalone policy.
+          if (liveStatus && liveStatus.status !== "cancelled" && liveStatus.status !== "failed") {
+            const currentInst = daemon.getSessionRuntimeInstanceId(sessionId);
+            const recordedPolicy = currentInst
+              ? daemon.getSessionRuntimePolicy(sessionId, currentInst)
+              : undefined;
+            const canReuse =
+              metaRow.metadata.nativeUnrestricted === true ||
+              recordedPolicy === effectiveStandalonePolicy;
+            if (!canReuse) {
+              await daemon.retireSessionRuntimeForPolicyChange(sessionId, session.harnessId);
+              if (!isStandaloneStillAuthoritative()) {
+                throw Object.assign(
+                  new Error(`Session "${sessionId}" changed ownership during policy runtime retirement`),
+                  { status: 409, code: "session_ownership_changed" },
+                );
+              }
+              liveStatus = undefined;
+            } else {
+              // Synchronously claim a new acquisition epoch before reusing so stale cancelled cleanup cannot touch it.
+              daemon.advanceSessionAcquireEpoch(sessionId);
+            }
+          }
+          if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
+            let resumedRecord: SessionRecord | undefined;
+            const ownedInstances = new Set<string>();
+            let lastAcquireEpoch: number | undefined;
+            if (session.nativeSessionId && adapter.runtime.resumeSession) {
+              const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
+              try {
+                resumedRecord = await daemon.withSessionAcquisitionScope(
+                  sessionId,
+                  isStandaloneStillAuthoritative,
+                  async (scope) => {
+                    lastAcquireEpoch = scope.acquireEpoch;
+                    try {
+                      return await adapter.runtime.resumeSession!({
+                        sessionId,
+                        nativeSessionId: session.nativeSessionId!,
+                        cwd: session.cwd,
+                        modelTarget: session.modelTarget,
+                        ...(!isNativeUnrestricted
+                          ? { permissionPolicy: effectiveStandalonePolicy }
+                          : { nativeUnrestricted: true }),
+                        parentSessionId: session.parentSessionId,
+                        role: session.role,
+                      });
+                    } finally {
+                      for (const id of scope.boundInstanceIds) ownedInstances.add(id);
+                    }
+                  },
+                );
+              } catch (resumeErr) {
+                if (!preAcquirePendingHandoff) {
+                  throw resumeErr;
+                }
+                resumedRecord = undefined;
+              }
+            }
+            if (resumedRecord) {
+              resumedOrReusedLiveNative = true;
+              const appliedPolicy: PermissionPolicy =
+                metaRow.metadata.nativeUnrestricted === true ? "full-auto" : effectiveStandalonePolicy;
+              const committed = daemon.db.transaction(() => {
+                if (!isStandaloneStillAuthoritative()) return false;
+                daemon.sessions.upsert(resumedRecord!, {
+                  mode: metaRow.mode,
+                  scopeId: metaRow.scopeId,
+                  metadata: {
+                    ...metaRow.metadata,
+                    effectivePermissionPolicy: appliedPolicy,
+                    plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
+                  },
+                });
+                return true;
+              });
+              if (!committed) {
+                await daemon.retireSessionRuntimeIfInstanceOwned(
+                  sessionId,
+                  adapter,
+                  ownedInstances,
+                  lastAcquireEpoch,
+                );
+                throw Object.assign(
+                  new Error(`Session "${sessionId}" changed ownership during resume`),
+                  { status: 409, code: "session_ownership_changed" },
+                );
+              }
+              daemon.recordSessionRuntimePolicy(sessionId, appliedPolicy);
+            } else {
+              resumedOrReusedLiveNative = false;
+              if (!isStandaloneStillAuthoritative()) {
+                throw Object.assign(
+                  new Error(`Session "${sessionId}" changed ownership before spawn`),
+                  { status: 409, code: "session_ownership_changed" },
+                );
+              }
+              // Native-continuity fallback is about to create replacement session `N1`: promote any
+              // `handoffFallbackOnly` pending handoff into a required handoff BEFORE `spawnSession()`
+              // so even if the driver synchronously binds `N1` via `onNativeSessionIdBound()` and the
+              // daemon crashes before `spawnSession` returns, `N1` can NEVER lose historical context.
+              if (preAcquirePendingHandoff && metaRow.metadata.handoffFallbackOnly === true) {
+                const preGen =
+                  typeof metaRow.metadata.pendingHandoffGeneration === "number" &&
+                  Number.isFinite(metaRow.metadata.pendingHandoffGeneration)
+                    ? Math.floor(metaRow.metadata.pendingHandoffGeneration)
+                    : undefined;
+                daemon.sessions.promotePendingHandoffRequiredAtomic(sessionId, preGen);
+              }
+              const spawned = await daemon.withSessionAcquisitionScope(
+                sessionId,
+                isStandaloneStillAuthoritative,
+                async (scope) => {
+                  lastAcquireEpoch = scope.acquireEpoch;
+                  try {
+                    return await adapter.runtime.spawnSession({
+                      sessionId,
+                      cwd: session.cwd,
+                      modelTarget: session.modelTarget,
+                      ...(pendingSystemPrompt ? { systemPrompt: pendingSystemPrompt } : {}),
+                      permissionPolicy: effectiveStandalonePolicy,
+                      parentSessionId: session.parentSessionId,
+                      role: session.role,
+                    });
+                  } finally {
+                    for (const id of scope.boundInstanceIds) ownedInstances.add(id);
+                  }
+                },
+              );
+              const committed = daemon.db.transaction(() => {
+                if (!isStandaloneStillAuthoritative()) return false;
+                daemon.sessions.upsert(spawned, {
+                  mode: metaRow.mode,
+                  scopeId: metaRow.scopeId,
+                  metadata: {
+                    ...metaRow.metadata,
+                    effectivePermissionPolicy: effectiveStandalonePolicy,
+                    plexusOwnedNativeSession: true,
+                  },
+                });
+                return true;
+              });
+              if (!committed) {
+                await daemon.retireSessionRuntimeIfInstanceOwned(
+                  sessionId,
+                  adapter,
+                  ownedInstances,
+                  lastAcquireEpoch,
+                );
+                throw Object.assign(
+                  new Error(`Session "${sessionId}" changed ownership during spawn`),
+                  { status: 409, code: "session_ownership_changed" },
+                );
+              }
+              daemon.recordSessionRuntimePolicy(sessionId, effectiveStandalonePolicy);
+            }
+          } else {
+            resumedOrReusedLiveNative = true;
+          }
+        }
+
+        assertPrepNotCancelled(prepAbortController.signal);
+
+        // Re-read fresh authoritative metadata RIGHT AFTER runtime acquisition + upsert() so any
+        // protected pendingHandoff* written concurrently or preserved by upsert() is observed verbatim.
+        const freshMetaRow = daemon.sessions.getWithMetadata(sessionId) ?? metaRow;
+        const freshSession = freshMetaRow.session;
+        const pendingHandoffContext =
+          metaRow.mode !== "group" &&
+          typeof freshMetaRow.metadata.pendingHandoffContext === "string" &&
+          freshMetaRow.metadata.pendingHandoffContext.trim()
+            ? freshMetaRow.metadata.pendingHandoffContext.trim()
+            : undefined;
+        const handoffFallbackOnly = freshMetaRow.metadata.handoffFallbackOnly === true;
+        const capturedDigest = pendingHandoffContext
+          ? typeof freshMetaRow.metadata.pendingHandoffDigest === "string" &&
+            freshMetaRow.metadata.pendingHandoffDigest.trim()
+            ? freshMetaRow.metadata.pendingHandoffDigest.trim()
+            : createHash("sha256").update(pendingHandoffContext, "utf8").digest("hex")
+          : undefined;
+        const capturedHandoffGen =
+          typeof freshMetaRow.metadata.pendingHandoffGeneration === "number" &&
+          Number.isFinite(freshMetaRow.metadata.pendingHandoffGeneration)
+            ? Math.floor(freshMetaRow.metadata.pendingHandoffGeneration)
+            : 0;
+        const capturedRuntimeInstanceId = daemon.getSessionRuntimeInstanceId(sessionId);
+        let activeRuntimeInstanceId = capturedRuntimeInstanceId;
+        let activeHandoffInstanceKey =
+          activeRuntimeInstanceId && capturedDigest
+            ? `${sessionId}:${activeRuntimeInstanceId}`
+            : undefined;
+        const handoffToken =
+          capturedDigest !== undefined ? `${capturedDigest}:${capturedHandoffGen}` : undefined;
+        const alreadyInjectedOnThisInstance = Boolean(
+          activeHandoffInstanceKey &&
+            handoffToken &&
+            injectedHandoffByRuntimeInstance.get(activeHandoffInstanceKey) === handoffToken,
+        );
+        const shouldInjectHandoff = Boolean(
+          metaRow.mode !== "group" &&
+            pendingHandoffContext &&
+            (!handoffFallbackOnly || !resumedOrReusedLiveNative) &&
+            !alreadyInjectedOnThisInstance,
+        );
+
         let turnIndex: number;
+        let turnUserMessageSeq: number | undefined;
         let isRetryTurn = false;
+        let retryCount = 0;
+        let awaitingFullPromptDelivery = false;
         let wirePrompt = fullPrompt;
         if (!opts?.skipUserMessageAppend) {
           const retried =
             !reqBody.steer
               ? daemon.transcripts.prepareRetryTurn(sessionId, {
-                  scopeId: metaRow.scopeId,
+                  scopeId: freshMetaRow.scopeId,
                   matchPredicate: (prevText, prevEntry) => {
                     if (prevText.trim() !== reqBody.prompt.trim()) return false;
                     const prevSkills = [...(prevEntry.skills ?? [])].sort().join("\0");
@@ -356,14 +825,13 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
               : undefined;
           if (retried) {
             turnIndex = retried.turnIndex;
+            turnUserMessageSeq = retried.entry.seq;
             isRetryTurn = true;
-            if (session.nativeSessionId && (retried.entry.retryCount ?? 0) >= 2) {
-              wirePrompt =
-                "[Retry] The previous prompt produced no response due to an interruption or provider error. Continue directly from your pending instruction above.";
-            }
+            retryCount = retried.entry.retryCount ?? 0;
+            awaitingFullPromptDelivery = retried.awaitingFullPromptDelivery;
           } else {
             turnIndex = daemon.transcripts.nextTurnIndex(sessionId);
-            daemon.transcripts.append(
+            const appendedUser = daemon.transcripts.append(
               {
                 sessionId,
                 turnIndex,
@@ -374,149 +842,89 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
                 ...(staged.persistedImages.length > 0 ? { images: staged.persistedImages } : {}),
                 ...(staged.persistedFiles.length > 0 ? { files: staged.persistedFiles } : {}),
               },
-              { scopeId: metaRow.scopeId },
+              { scopeId: freshMetaRow.scopeId },
             );
+            turnUserMessageSeq = appendedUser.seq;
           }
         } else {
           turnIndex = daemon.transcripts.nextTurnIndex(sessionId);
         }
 
-        const pendingHandoffContext =
-          typeof metaRow.metadata.pendingHandoffContext === "string" &&
-          metaRow.metadata.pendingHandoffContext.trim()
-            ? metaRow.metadata.pendingHandoffContext.trim()
-            : undefined;
-        const handoffFallbackOnly = metaRow.metadata.handoffFallbackOnly === true;
-        const pendingSystemPrompt =
-          typeof metaRow.metadata.systemPrompt === "string" &&
-          metaRow.metadata.systemPrompt.trim()
-            ? metaRow.metadata.systemPrompt.trim()
-            : undefined;
-
-        // Ensure runtime session exists in adapter memory before dispatching turn.
-        let shouldInjectHandoff = Boolean(
-          pendingHandoffContext && !handoffFallbackOnly && !isRetryTurn,
-        );
-        const liveStatus = await adapter.runtime.getSessionStatus(sessionId);
-        if (!liveStatus || liveStatus.status === "cancelled" || liveStatus.status === "failed") {
-          let resumedRecord: SessionRecord | undefined;
-          if (session.nativeSessionId && adapter.runtime.resumeSession) {
-            const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
-            try {
-              resumedRecord = await adapter.runtime.resumeSession({
-                sessionId,
-                nativeSessionId: session.nativeSessionId,
-                cwd: session.cwd,
-                modelTarget: session.modelTarget,
-                ...(!isNativeUnrestricted
-                  ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
-                  : { nativeUnrestricted: true }),
-                parentSessionId: session.parentSessionId,
-                role: session.role,
-              });
-            } catch (resumeErr) {
-              // If same-harness native resume fails (e.g. expired native thread or incompatible model),
-              // seamlessly fall back to a fresh native session seeded with `pendingHandoffContext`.
-              if (!pendingHandoffContext) {
-                throw resumeErr;
-              }
-              resumedRecord = undefined;
-              shouldInjectHandoff = !isRetryTurn;
-            }
-          }
-          if (resumedRecord) {
-            const nextMeta = { ...metaRow.metadata };
-            if (pendingHandoffContext) {
-              delete nextMeta.pendingHandoffContext;
-              delete nextMeta.handoffFallbackOnly;
-            }
-            daemon.sessions.upsert(resumedRecord, {
-              mode: metaRow.mode,
-              scopeId: metaRow.scopeId,
-              metadata: {
-                ...nextMeta,
-                plexusOwnedNativeSession: metaRow.metadata.plexusOwnedNativeSession === true,
-              },
-            });
-          } else {
-            const spawned = await adapter.runtime.spawnSession({
-              sessionId,
-              cwd: session.cwd,
-              modelTarget: session.modelTarget,
-              ...(pendingSystemPrompt ? { systemPrompt: pendingSystemPrompt } : {}),
-              permissionPolicy: daemon.getInheritedHostPermissionPolicy(),
-              parentSessionId: session.parentSessionId,
-              role: session.role,
-            });
-            if (pendingHandoffContext && !isRetryTurn) {
-              shouldInjectHandoff = true;
-            }
-            const nextMeta = { ...metaRow.metadata };
-            if (pendingHandoffContext) {
-              delete nextMeta.pendingHandoffContext;
-              delete nextMeta.handoffFallbackOnly;
-            }
-            daemon.sessions.upsert(spawned, {
-              mode: metaRow.mode,
-              scopeId: metaRow.scopeId,
-              metadata: {
-                ...nextMeta,
-                plexusOwnedNativeSession: true,
-              },
-            });
-          }
-        } else if (pendingHandoffContext) {
-          const nextMeta = { ...metaRow.metadata };
-          delete nextMeta.pendingHandoffContext;
-          delete nextMeta.handoffFallbackOnly;
-          daemon.sessions.upsert(session, {
-            mode: metaRow.mode,
-            scopeId: metaRow.scopeId,
-            metadata: nextMeta,
-          });
+        // Disable BOTH compact retry and `retryLastTurn()` whenever the active runtime has NOT yet
+        // verified receipt of the current full prompt (fresh spawn, unconsumed handoff, or prior
+        // zero-output auth/usage_limit failure).
+        const mustSendFullPrompt =
+          !resumedOrReusedLiveNative || shouldInjectHandoff || awaitingFullPromptDelivery;
+        if (isRetryTurn && !mustSendFullPrompt && freshSession.nativeSessionId && retryCount >= 2) {
+          wirePrompt =
+            "[Retry] The previous prompt produced no response due to an interruption or provider error. Continue directly from your pending instruction above.";
         }
 
         if (shouldInjectHandoff && pendingHandoffContext) {
           wirePrompt = `${pendingHandoffContext}\n\n---\n${wirePrompt}`;
         }
 
+        assertPrepNotCancelled(prepAbortController.signal);
         const abortController = new AbortController();
+        const onPrepAbort = () => abortController.abort(prepAbortController.signal.reason ?? "session_cancelled");
+        if (prepAbortController.signal.aborted) {
+          onPrepAbort();
+        } else {
+          prepAbortController.signal.addEventListener("abort", onPrepAbort, { once: true });
+        }
         const activeEntry: ActiveStandaloneTurn = {
           abortController,
           turnIndex,
           request: reqBody,
         };
         activeTurns.set(sessionId, activeEntry);
+        daemon.invalidateActiveTurnsForSession(sessionId);
         inFlightTurnExecutions += 1;
         releasePreparing();
 
         const startedAt = Date.now();
+        let turnToolCalls = 0;
+        let turnReasoningLen = 0;
+        let turnStreamedToken = false;
         // Wrap EVERYTHING after `activeTurns.set()` in `try/finally` so a SQLITE_BUSY on status write,
-        // `session.updated` publish, or `beginTurn()` can NEVER leak `activeTurns` (P1-22), AND
+        // `session.updated` publish, or `beginTurn` can NEVER leak `activeTurns`, AND
         // `inFlightTurnExecutions` stays > 0 until `dispatchTurnFn` actually unwinds even after cancel!
         try {
+          assertGroupMirrorLive(abortController.signal);
+          if (abortController.signal.aborted) {
+            return {
+              ok: true,
+              outcome: { status: "cancelled" as const, text: "" },
+              entries: daemon.transcripts.list(sessionId),
+            };
+          }
           daemon.sessions.updateStatus(sessionId, "running");
           daemon.bus.publish({
-            scope: metaRow.scopeId,
+            scope: freshMetaRow.scopeId,
             type: "session.updated",
             senderId: sessionId,
-            payload: { session: { ...session, status: "running", updatedAt: Date.now() } },
+            payload: { session: { ...freshSession, status: "running", updatedAt: Date.now() } },
           });
 
           await daemon.turnRollback.beginTurn({
             sessionId,
-            cwd: session.cwd,
-            workspaceMode: session.workspaceMode,
+            cwd: freshSession.cwd,
+            workspaceMode: freshSession.workspaceMode,
             turnIndex,
           });
+          assertGroupMirrorLive(abortController.signal);
+          if (abortController.signal.aborted) {
+            return {
+              ok: true,
+              outcome: { status: "cancelled" as const, text: "" },
+              entries: daemon.transcripts.list(sessionId),
+            };
+          }
 
           const dispatchTurnFn =
-            isRetryTurn && adapter.runtime.retryLastTurn
+            isRetryTurn && !mustSendFullPrompt && adapter.runtime.retryLastTurn
               ? adapter.runtime.retryLastTurn.bind(adapter.runtime)
               : adapter.runtime.sendTurn.bind(adapter.runtime);
-          let turnToolCalls = 0;
-          let turnReasoningLen = 0;
-          let turnStreamedToken = false;
           const onTurnEvent = (
             evt: Parameters<NonNullable<Parameters<typeof adapter.runtime.sendTurn>[1]>>[0],
           ) => {
@@ -556,17 +964,29 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             });
           };
 
-          let outcome = await dispatchTurnFn(
-            {
-              sessionId,
-              prompt: wirePrompt,
-              ...(staged.runtimeImages.length > 0 ? { images: staged.runtimeImages } : {}),
-              ...(staged.runtimeFiles.length > 0 ? { files: staged.runtimeFiles } : {}),
-              ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
-              signal: abortController.signal,
-            },
-            onTurnEvent,
+          const initialTracked = await daemon.trackTurnRuntimeInstance(() =>
+            dispatchTurnFn(
+              {
+                sessionId,
+                prompt: wirePrompt,
+                ...(staged.runtimeImages.length > 0 ? { images: staged.runtimeImages } : {}),
+                ...(staged.runtimeFiles.length > 0 ? { files: staged.runtimeFiles } : {}),
+                ...(requestedSkills.length > 0 ? { skills: requestedSkills } : {}),
+                signal: abortController.signal,
+              },
+              onTurnEvent,
+            ),
           );
+          let outcome = initialTracked.value;
+          if (
+            initialTracked.finalInstanceId &&
+            initialTracked.finalInstanceId !== activeRuntimeInstanceId
+          ) {
+            activeRuntimeInstanceId = initialTracked.finalInstanceId;
+            activeHandoffInstanceKey = capturedDigest
+              ? `${sessionId}:${activeRuntimeInstanceId}`
+              : undefined;
+          }
 
           // Bounded 1-shot recovery on mid-turn transient transport/ACP failure (`ECONNRESET`, `502`/`503`/`504`, child exit)
           // once tool calls, reasoning, or streamed tokens have already begun (pre-first-byte failures are handled by
@@ -592,25 +1012,53 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
               if (!abortController.signal.aborted) {
                 try {
                   const isNativeUnrestricted = metaRow.metadata.nativeUnrestricted === true;
-                  await adapter.runtime.resumeSession({
+                  const recoveryPolicy: PermissionPolicy = isNativeUnrestricted
+                    ? "full-auto"
+                    : effectiveStandalonePolicy;
+                  await daemon.withSessionAcquisitionScope(
                     sessionId,
-                    nativeSessionId: latestRec.nativeSessionId,
-                    cwd: latestRec.cwd,
-                    modelTarget: latestRec.modelTarget,
-                    ...(!isNativeUnrestricted
-                      ? { permissionPolicy: daemon.getInheritedHostPermissionPolicy() }
-                      : { nativeUnrestricted: true }),
-                    parentSessionId: latestRec.parentSessionId,
-                    role: latestRec.role,
-                  });
-                  outcome = await adapter.runtime.sendTurn(
-                    {
-                      sessionId,
-                      prompt: TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
-                      signal: abortController.signal,
-                    },
-                    onTurnEvent,
+                    isStandaloneStillAuthoritative,
+                    () =>
+                      adapter.runtime.resumeSession!({
+                        sessionId,
+                        nativeSessionId: latestRec.nativeSessionId!,
+                        cwd: latestRec.cwd,
+                        modelTarget: latestRec.modelTarget,
+                        ...(!isNativeUnrestricted
+                          ? { permissionPolicy: recoveryPolicy }
+                          : { nativeUnrestricted: true }),
+                        parentSessionId: latestRec.parentSessionId,
+                        role: latestRec.role,
+                      }),
                   );
+                  daemon.recordSessionRuntimePolicy(sessionId, recoveryPolicy);
+                  const recInst = daemon.getSessionRuntimeInstanceId(sessionId);
+                  if (recInst && recInst !== activeRuntimeInstanceId) {
+                    activeRuntimeInstanceId = recInst;
+                    activeHandoffInstanceKey = capturedDigest
+                      ? `${sessionId}:${activeRuntimeInstanceId}`
+                      : undefined;
+                  }
+                  const recTracked = await daemon.trackTurnRuntimeInstance(() =>
+                    adapter.runtime.sendTurn(
+                      {
+                        sessionId,
+                        prompt: TRANSIENT_RECOVERY_CONTINUATION_PROMPT,
+                        signal: abortController.signal,
+                      },
+                      onTurnEvent,
+                    ),
+                  );
+                  outcome = recTracked.value;
+                  if (
+                    recTracked.finalInstanceId &&
+                    recTracked.finalInstanceId !== activeRuntimeInstanceId
+                  ) {
+                    activeRuntimeInstanceId = recTracked.finalInstanceId;
+                    activeHandoffInstanceKey = capturedDigest
+                      ? `${sessionId}:${activeRuntimeInstanceId}`
+                      : undefined;
+                  }
                 } catch {
                   // Keep original failure outcome if recovery resume fails.
                 }
@@ -629,16 +1077,26 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             });
             if (check.incomplete && check.continuationPrompt) {
               try {
-                const cont = normalizeTurnOutcome(
-                  await adapter.runtime.sendTurn(
+                const contTracked = await daemon.trackTurnRuntimeInstance(() =>
+                  adapter.runtime.sendTurn(
                     {
                       sessionId,
-                      prompt: check.continuationPrompt,
+                      prompt: check.continuationPrompt!,
                       signal: abortController.signal,
                     },
                     onTurnEvent,
                   ),
                 );
+                if (
+                  contTracked.finalInstanceId &&
+                  contTracked.finalInstanceId !== activeRuntimeInstanceId
+                ) {
+                  activeRuntimeInstanceId = contTracked.finalInstanceId;
+                  activeHandoffInstanceKey = capturedDigest
+                    ? `${sessionId}:${activeRuntimeInstanceId}`
+                    : undefined;
+                }
+                const cont = normalizeTurnOutcome(contTracked.value);
                 if (cont.status === "completed" && cont.text.trim().length > 0) {
                   outcome = cont;
                 } else if (cont.status === "failed" || cont.status === "cancelled") {
@@ -666,6 +1124,13 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             activeTurns.delete(sessionId);
           }
 
+          if (isGroupMirrorInitial && daemon.isGroupMirrorRemovedOrRemoving(sessionId)) {
+            return {
+              ok: false,
+              entries: [],
+            };
+          }
+
           if (abortController.signal.aborted && abortController.signal.reason === "model_switch") {
             return {
               ok: true,
@@ -675,55 +1140,129 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
 
           outcome = normalizeTurnOutcome(outcome);
 
+          const hadVerifiableHostReceipt =
+            turnStreamedToken ||
+            turnToolCalls > 0 ||
+            turnReasoningLen > 0 ||
+            (outcome.toolCallCount ?? 0) > 0 ||
+            Boolean(outcome.lastReasoning?.trim()) ||
+            Boolean(outcome.text?.trim());
+          const outcomeErrKind =
+            outcome.status === "failed"
+              ? outcome.runtimeError?.kind ??
+                outcome.errorClass ??
+                (outcome.error ? classifyRuntimeError(outcome.error).kind : undefined)
+              : undefined;
+          const isZeroOutputCredentialFailure =
+            outcome.status === "failed" &&
+            !hadVerifiableHostReceipt &&
+            requiresImmediateProcessTeardownAfterError(outcomeErrKind);
+
+          if (!isGroupMirrorInitial || daemon.sessions.get(sessionId)) {
+            const targetUserMsgOpts =
+              turnUserMessageSeq !== undefined ? { entrySeq: turnUserMessageSeq } : undefined;
+            if (isZeroOutputCredentialFailure) {
+              daemon.transcripts.setUserMessageAwaitingFullPromptDelivery(
+                sessionId,
+                turnIndex,
+                true,
+                targetUserMsgOpts,
+              );
+            } else if (
+              awaitingFullPromptDelivery &&
+              (outcome.status === "completed" ||
+                hadVerifiableHostReceipt ||
+                (outcome.status === "failed" &&
+                  !requiresImmediateProcessTeardownAfterError(outcomeErrKind)))
+            ) {
+              daemon.transcripts.setUserMessageAwaitingFullPromptDelivery(
+                sessionId,
+                turnIndex,
+                false,
+                targetUserMsgOpts,
+              );
+            }
+          }
+
+          if (
+            shouldInjectHandoff &&
+            activeHandoffInstanceKey &&
+            handoffToken &&
+            !isZeroOutputCredentialFailure &&
+            (outcome.status === "completed" || hadVerifiableHostReceipt)
+          ) {
+            injectedHandoffByRuntimeInstance.set(activeHandoffInstanceKey, handoffToken);
+          }
+
           if (outcome.status === "completed") {
             daemon.turnRollback.commitTurn(sessionId);
-            daemon.sessions.updateStatus(sessionId, "idle");
-            daemon.transcripts.append(
-              {
-                sessionId,
-                turnIndex,
-                timestamp: Date.now(),
-                kind: "turn_status",
-                status: "completed",
-                durationMs: Math.max(0, Date.now() - startedAt),
-              },
-              { scopeId: metaRow.scopeId },
-            );
+            if (metaRow.mode !== "group" && pendingHandoffContext && capturedDigest) {
+              const consumed = daemon.sessions.consumePendingHandoffIfMatching(sessionId, {
+                expectedDigest: capturedDigest,
+                expectedGeneration: capturedHandoffGen,
+                verifyRuntimeInstance: () => {
+                  const currentInstanceId = daemon.getSessionRuntimeInstanceId(sessionId);
+                  if (activeRuntimeInstanceId === undefined) return true;
+                  return currentInstanceId === activeRuntimeInstanceId;
+                },
+              });
+              if (consumed && activeHandoffInstanceKey) {
+                injectedHandoffByRuntimeInstance.delete(activeHandoffInstanceKey);
+              }
+            }
+            if (!isGroupMirrorInitial || daemon.sessions.get(sessionId)) {
+              daemon.sessions.updateStatus(sessionId, "idle");
+              daemon.transcripts.append(
+                {
+                  sessionId,
+                  turnIndex,
+                  timestamp: Date.now(),
+                  kind: "turn_status",
+                  status: "completed",
+                  durationMs: Math.max(0, Date.now() - startedAt),
+                },
+                { scopeId: freshMetaRow.scopeId },
+              );
+            }
           } else if (outcome.status === "cancelled" || abortController.signal.aborted) {
             daemon.turnRollback.commitTurn(sessionId);
-            daemon.sessions.updateStatus(sessionId, "cancelled");
-            daemon.transcripts.append(
-              {
-                sessionId,
-                turnIndex,
-                timestamp: Date.now(),
-                kind: "turn_status",
-                status: "cancelled",
-                durationMs: Math.max(0, Date.now() - startedAt),
-              },
-              { scopeId: metaRow.scopeId },
-            );
+            if (!isGroupMirrorInitial || daemon.sessions.get(sessionId)) {
+              daemon.sessions.updateStatus(sessionId, "cancelled");
+              daemon.transcripts.append(
+                {
+                  sessionId,
+                  turnIndex,
+                  timestamp: Date.now(),
+                  kind: "turn_status",
+                  status: "cancelled",
+                  durationMs: Math.max(0, Date.now() - startedAt),
+                },
+                { scopeId: freshMetaRow.scopeId },
+              );
+            }
           } else {
             daemon.turnRollback.commitTurn(sessionId);
-            daemon.sessions.updateStatus(sessionId, "failed");
-            daemon.transcripts.append(
-              {
-                sessionId,
-                turnIndex,
-                timestamp: Date.now(),
-                kind: "turn_status",
-                status: "failed",
-                ...(outcome.error ? { error: outcome.error } : {}),
-                durationMs: Math.max(0, Date.now() - startedAt),
-              },
-              { scopeId: metaRow.scopeId },
-            );
+            if (!isGroupMirrorInitial || daemon.sessions.get(sessionId)) {
+              daemon.sessions.updateStatus(sessionId, "failed");
+              daemon.transcripts.append(
+                {
+                  sessionId,
+                  turnIndex,
+                  timestamp: Date.now(),
+                  kind: "turn_status",
+                  status: "failed",
+                  ...(outcome.error ? { error: outcome.error } : {}),
+                  durationMs: Math.max(0, Date.now() - startedAt),
+                },
+                { scopeId: freshMetaRow.scopeId },
+              );
+            }
           }
 
           const latest = daemon.sessions.get(sessionId);
           if (latest) {
             daemon.bus.publish({
-              scope: metaRow.scopeId,
+              scope: freshMetaRow.scopeId,
               type: "session.updated",
               senderId: sessionId,
               payload: { session: latest },
@@ -739,6 +1278,9 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           if (activeTurns.get(sessionId) === activeEntry) {
             activeTurns.delete(sessionId);
           }
+          if (isGroupMirrorInitial && daemon.isGroupMirrorRemovedOrRemoving(sessionId)) {
+            throw err;
+          }
           if (abortController.signal.aborted && abortController.signal.reason === "model_switch") {
             return {
               ok: true,
@@ -746,34 +1288,51 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             };
           }
           const errMsg = err instanceof Error ? err.message : String(err);
+          const classifiedErr = classifyRuntimeError(err, abortController.signal.aborted);
           try {
-            daemon.sessions.updateStatus(sessionId, "failed");
-            daemon.transcripts.append(
-              {
-                sessionId,
-                turnIndex,
-                timestamp: Date.now(),
-                kind: "turn_status",
-                status: "failed",
-                error: errMsg,
-                durationMs: Math.max(0, Date.now() - startedAt),
-              },
-              { scopeId: metaRow.scopeId },
-            );
-            const failedLatest = daemon.sessions.get(sessionId);
-            if (failedLatest) {
-              daemon.bus.publish({
-                scope: metaRow.scopeId,
-                type: "session.updated",
-                senderId: sessionId,
-                payload: { session: failedLatest },
-              });
+            if (!isGroupMirrorInitial || daemon.sessions.get(sessionId)) {
+              if (
+                !turnStreamedToken &&
+                turnToolCalls === 0 &&
+                turnReasoningLen === 0 &&
+                requiresImmediateProcessTeardownAfterError(classifiedErr.kind)
+              ) {
+                daemon.transcripts.setUserMessageAwaitingFullPromptDelivery(
+                  sessionId,
+                  turnIndex,
+                  true,
+                  turnUserMessageSeq !== undefined ? { entrySeq: turnUserMessageSeq } : undefined,
+                );
+              }
+              daemon.sessions.updateStatus(sessionId, "failed");
+              daemon.transcripts.append(
+                {
+                  sessionId,
+                  turnIndex,
+                  timestamp: Date.now(),
+                  kind: "turn_status",
+                  status: "failed",
+                  error: errMsg,
+                  durationMs: Math.max(0, Date.now() - startedAt),
+                },
+                { scopeId: freshMetaRow.scopeId },
+              );
+              const failedLatest = daemon.sessions.get(sessionId);
+              if (failedLatest) {
+                daemon.bus.publish({
+                  scope: freshMetaRow.scopeId,
+                  type: "session.updated",
+                  senderId: sessionId,
+                  payload: { session: failedLatest },
+                });
+              }
             }
           } catch {
-            // Preserve original error and guaranteed finally cleanup even under SQLITE_BUSY (P1-22).
+            // Preserve original error and guaranteed finally cleanup even under SQLITE_BUSY.
           }
           throw err;
         } finally {
+          prepAbortController.signal.removeEventListener("abort", onPrepAbort);
           inFlightTurnExecutions = Math.max(0, inFlightTurnExecutions - 1);
           if (activeTurns.get(sessionId) === activeEntry) {
             activeTurns.delete(sessionId);
@@ -781,6 +1340,9 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         }
         });
       });
+      } finally {
+        unregisterPrep();
+      }
     } finally {
       releasePreparing();
     }
@@ -842,13 +1404,53 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
             });
             return true;
           }
-          daemon.sessions.upsert(body.session, { mode: body.mode, scopeId: body.scopeId });
-          daemon.bus.publish({
-            scope: body.scopeId ?? body.session.sessionId,
-            type: "session.updated",
-            senderId: body.session.sessionId,
-            payload: { session: body.session },
+          // Serialize raw session upserts on `session:${id}` and refuse overwriting any active
+          // Bridge-owned session as well as Group mirrors and Workflow aliases.
+          const rawTargetId = body.session.sessionId;
+          const rawResult = await daemon.lanes.enqueue(`session:${rawTargetId}`, async () => {
+            const groupGuard = daemon.isGroupMirrorManagedByLiveMember(rawTargetId);
+            if (groupGuard.managed || groupGuard.removing) {
+              return {
+                status: 409 as const,
+                code: "group_member_managed_session",
+                error: `Session "${rawTargetId}" is a read-only Group native mirror; manage members from the Group room instead`,
+              };
+            }
+            const existingRow = daemon.sessions.getWithMetadata(rawTargetId);
+            if (resolveWorkflowPhysicalAlias(rawTargetId, existingRow).isPhysicalAlias) {
+              return {
+                status: 409 as const,
+                code: "workflow_runtime_alias_managed_session",
+                error: `Session "${rawTargetId}" is an internal Workflow physical runtime alias and cannot be mutated directly`,
+              };
+            }
+            if (
+              existingRow?.mode === "bridge" ||
+              daemon.bridge.hasActiveTaskForSession(rawTargetId)
+            ) {
+              return {
+                status: 409 as const,
+                code: "session_ownership_changed",
+                error: `Session "${rawTargetId}" is actively owned by Plexus Bridge and cannot be overwritten via raw session upsert`,
+              };
+            }
+            daemon.sessions.upsert(body.session!, { mode: body.mode, scopeId: body.scopeId });
+            daemon.bus.publish({
+              scope: body.scopeId ?? rawTargetId,
+              type: "session.updated",
+              senderId: rawTargetId,
+              payload: { session: body.session! },
+            });
+            return { status: 200 as const };
           });
+          if (rawResult.status !== 200) {
+            ctx.sendJson(rawResult.status, {
+              ok: false,
+              code: rawResult.code,
+              error: rawResult.error,
+            });
+            return true;
+          }
           ctx.sendJson(200, { session: body.session });
           return true;
         }
@@ -884,9 +1486,27 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       if (!requireAuthorizedSession(sessionId, ctx)) return true;
       try {
         const parsed = SessionRenameRequestSchema.parse(await ctx.readJsonBody());
+        if (!requireAuthorizedSession(sessionId, ctx)) return true;
         const metaRow = daemon.sessions.getWithMetadata(sessionId);
         if (!metaRow) {
           ctx.sendJson(404, { ok: false, error: `Session "${sessionId}" not found` });
+          return true;
+        }
+        const groupGuard = daemon.isGroupMirrorManagedByLiveMember(sessionId);
+        if (groupGuard.managed || groupGuard.removing) {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "group_member_managed_session",
+            error: `Session "${sessionId}" is a read-only Group native mirror; rename the member from the Group room instead`,
+          });
+          return true;
+        }
+        if (resolveWorkflowPhysicalAlias(sessionId, metaRow).isPhysicalAlias) {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "workflow_runtime_alias_managed_session",
+            error: `Session "${sessionId}" is an internal Workflow physical runtime alias and cannot be renamed directly`,
+          });
           return true;
         }
         const nextName = (parsed.title ?? parsed.role ?? "").trim();
@@ -914,9 +1534,37 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       if (!requireAuthorizedSession(sourceSessionId, ctx)) return true;
       try {
         const parsed = SessionBranchRequestSchema.parse(await ctx.readJsonBody());
+        if (!requireAuthorizedSession(sourceSessionId, ctx)) return true;
         const sourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
         if (!sourceRow) {
           ctx.sendJson(404, { ok: false, error: `Session "${sourceSessionId}" not found` });
+          return true;
+        }
+        const bridgeTaskId =
+          sourceRow.mode === "bridge" && typeof sourceRow.metadata.bridgeTaskId === "string"
+            ? sourceRow.metadata.bridgeTaskId.trim()
+            : "";
+        if (bridgeTaskId) {
+          const requestCtx = daemon.resolveBridgeRequestContext(ctx.req, ctx.url);
+          const forked = await daemon.bridge.fork(
+            bridgeTaskId,
+            {
+              ...(parsed.title ? { role: parsed.title } : {}),
+              ...(parsed.model ? { model: parsed.model } : {}),
+              ...(parsed.upToTurnIndex !== undefined ? { upToTurn: parsed.upToTurnIndex } : {}),
+              ...(parsed.upToSeq !== undefined ? { upToSeq: parsed.upToSeq } : {}),
+            },
+            requestCtx,
+          );
+          const forkedSession = daemon.sessions.get(forked.task.sessionId);
+          ctx.sendJson(201, {
+            ok: true,
+            session: forkedSession,
+            entries: daemon.transcripts.list(forked.task.sessionId),
+            task: forked.task,
+            forkMode: forked.forkMode,
+            bridgeDelegated: true,
+          });
           return true;
         }
         let nextHarnessId = sourceRow.session.harnessId;
@@ -929,43 +1577,80 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           nextTarget = resolvedModel.target;
         }
 
-        const now = Date.now();
-        const newSessionId = `sess_branch_${randomUUID().slice(0, 10)}`;
-        const sourceTitle = sourceRow.session.role?.trim() || sourceRow.session.harnessId;
-        const branchSuffix =
-          parsed.upToSeq !== undefined
-            ? ` #${parsed.upToSeq}`
-            : parsed.upToTurnIndex !== undefined
-              ? ` #T${parsed.upToTurnIndex + 1}`
-              : "";
-        const newRole = parsed.title?.trim() || `${sourceTitle} (Branch${branchSuffix})`;
-        const copiedEntries = daemon.transcripts.copyTranscript(sourceSessionId, newSessionId, {
-          ...(parsed.upToTurnIndex !== undefined ? { upToTurnIndex: parsed.upToTurnIndex } : {}),
-          ...(parsed.upToSeq !== undefined ? { upToSeq: parsed.upToSeq } : {}),
-          scopeId: `session:${newSessionId}`,
+        const branchResult = await daemon.lanes.enqueue(`session:${sourceSessionId}`, async () => {
+          if (!requireAuthorizedSession(sourceSessionId, ctx)) {
+            return { authorized: false as const };
+          }
+          const laneSourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
+          if (!laneSourceRow) {
+            return { notFound: true as const };
+          }
+          if (laneSourceRow.mode === "bridge") {
+            throw Object.assign(
+              new Error(`Session "${sourceSessionId}" changed ownership to Bridge during branch`),
+              { status: 409, code: "session_ownership_changed" },
+            );
+          }
+          const now = Date.now();
+          const newSessionId = `sess_branch_${randomUUID().slice(0, 10)}`;
+          const sourceTitle = laneSourceRow.session.role?.trim() || laneSourceRow.session.harnessId;
+          const branchSuffix =
+            parsed.upToSeq !== undefined
+              ? ` #${parsed.upToSeq}`
+              : parsed.upToTurnIndex !== undefined
+                ? ` #T${parsed.upToTurnIndex + 1}`
+                : "";
+          const newRole = parsed.title?.trim() || `${sourceTitle} (Branch${branchSuffix})`;
+          const copiedEntries = daemon.transcripts.copyTranscript(sourceSessionId, newSessionId, {
+            ...(parsed.upToTurnIndex !== undefined ? { upToTurnIndex: parsed.upToTurnIndex } : {}),
+            ...(parsed.upToSeq !== undefined ? { upToSeq: parsed.upToSeq } : {}),
+            scopeId: `session:${newSessionId}`,
+          });
+          const pendingHandoffContext = buildTranscriptHandoffPrompt(
+            laneSourceRow.session,
+            copiedEntries,
+            nextTarget,
+            "manual",
+          );
+          return {
+            authorized: true as const,
+            laneSourceRow,
+            now,
+            newSessionId,
+            sourceTitle,
+            newRole,
+            pendingHandoffContext,
+          };
         });
-        const pendingHandoffContext = buildTranscriptHandoffPrompt(
-          sourceRow.session,
-          copiedEntries,
-          nextTarget,
-          "manual",
-        );
+        if ("authorized" in branchResult && branchResult.authorized === false) return true;
+        if ("notFound" in branchResult) {
+          ctx.sendJson(404, { ok: false, error: `Session "${sourceSessionId}" not found` });
+          return true;
+        }
+        const {
+          laneSourceRow,
+          now,
+          newSessionId,
+          sourceTitle,
+          newRole,
+          pendingHandoffContext,
+        } = branchResult;
 
         let nativeForkedRecord: SessionRecord | undefined;
         const canTryNativeFork =
-          nextHarnessId === sourceRow.session.harnessId &&
+          nextHarnessId === laneSourceRow.session.harnessId &&
           parsed.upToTurnIndex === undefined &&
           parsed.upToSeq === undefined &&
-          Boolean(sourceRow.session.nativeSessionId);
+          Boolean(laneSourceRow.session.nativeSessionId);
         if (canTryNativeFork) {
           const adapter = daemon.getAdapterForSession(sourceSessionId, nextHarnessId);
           if (adapter?.runtime.forkSession) {
             try {
               nativeForkedRecord = await adapter.runtime.forkSession({
                 sourceSessionId,
-                sourceNativeSessionId: sourceRow.session.nativeSessionId!,
+                sourceNativeSessionId: laneSourceRow.session.nativeSessionId!,
                 newSessionId,
-                cwd: sourceRow.session.cwd,
+                cwd: laneSourceRow.session.cwd,
                 modelTarget: nextTarget,
                 permissionPolicy: daemon.getInheritedHostPermissionPolicy(),
                 parentSessionId: sourceSessionId,
@@ -989,28 +1674,35 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           ...(nativeForkedRecord?.nativeDeepLink
             ? { nativeDeepLink: nativeForkedRecord.nativeDeepLink }
             : {}),
-          cwd: sourceRow.session.cwd,
-          workspaceMode: sourceRow.session.workspaceMode,
+          cwd: laneSourceRow.session.cwd,
+          workspaceMode: laneSourceRow.session.workspaceMode,
           status: "idle",
           parentSessionId: sourceSessionId,
           role: newRole,
           createdAt: now,
           updatedAt: now,
         };
-        daemon.sessions.upsert(newRecord, {
-          mode: "session",
-          scopeId: `session:${newSessionId}`,
-          metadata: {
-            plexusOwnedNativeSession: true,
-            branchedFromSessionId: sourceSessionId,
-            forkMode: nativeForkedRecord ? "native" : "handoff",
-            ...(parsed.upToTurnIndex !== undefined
-              ? { branchedAtTurnIndex: parsed.upToTurnIndex }
-              : {}),
-            ...(parsed.upToSeq !== undefined ? { branchedAtSeq: parsed.upToSeq } : {}),
-            ...(pendingHandoffContext ? { pendingHandoffContext } : {}),
-            ...(nativeForkedRecord && pendingHandoffContext ? { handoffFallbackOnly: true } : {}),
-          },
+        daemon.db.transaction(() => {
+          daemon.sessions.upsert(newRecord, {
+            mode: "session",
+            scopeId: `session:${newSessionId}`,
+            metadata: {
+              plexusOwnedNativeSession: true,
+              branchedFromSessionId: sourceSessionId,
+              forkMode: nativeForkedRecord ? "native" : "handoff",
+              ...(parsed.upToTurnIndex !== undefined
+                ? { branchedAtTurnIndex: parsed.upToTurnIndex }
+                : {}),
+              ...(parsed.upToSeq !== undefined ? { branchedAtSeq: parsed.upToSeq } : {}),
+            },
+          });
+          if (pendingHandoffContext) {
+            daemon.sessions.setPendingHandoffAtomic(newSessionId, {
+              context: pendingHandoffContext,
+              fallbackOnly: Boolean(nativeForkedRecord),
+              updatedAt: now,
+            });
+          }
         });
         daemon.transcripts.append(
           {
@@ -1046,8 +1738,18 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           entries: daemon.transcripts.list(newSessionId),
         });
       } catch (err) {
-        const status = err instanceof ModelSwitchValidationError ? err.status : 400;
-        ctx.sendJson(status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        const errObj = err as { status?: number; code?: string };
+        const status =
+          err instanceof ModelSwitchValidationError
+            ? err.status
+            : typeof errObj?.status === "number"
+              ? errObj.status
+              : 400;
+        ctx.sendJson(status, {
+          ok: false,
+          ...(typeof errObj?.code === "string" ? { code: errObj.code } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
       return true;
     }
@@ -1058,72 +1760,96 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       if (!requireAuthorizedSession(sourceSessionId, ctx)) return true;
       try {
         const parsed = SessionDuplicateRequestSchema.parse(await ctx.readJsonBody());
-        const sourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
-        if (!sourceRow) {
+        // Serialize duplicate authorization + transcript read on `session:${sourceSessionId}` lane
+        // so concurrent Bridge attachment can NEVER leak post-attach transcripts!
+        const dupOutcome = await daemon.lanes.enqueue(`session:${sourceSessionId}`, async () => {
+          if (!requireAuthorizedSession(sourceSessionId, ctx)) {
+            return { kind: "unauthorized" as const };
+          }
+          const sourceRow = daemon.sessions.getWithMetadata(sourceSessionId);
+          if (!sourceRow) {
+            return { kind: "not_found" as const };
+          }
+          const now = Date.now();
+          const newSessionId = `sess_copy_${randomUUID().slice(0, 10)}`;
+          const sourceTitle = sourceRow.session.role?.trim() || sourceRow.session.harnessId;
+          const newRole = parsed.title?.trim() || `${sourceTitle} (Copy)`;
+          const copiedEntries =
+            parsed.includeTranscript === false
+              ? []
+              : daemon.transcripts.copyTranscript(sourceSessionId, newSessionId, {
+                  scopeId: `session:${newSessionId}`,
+                });
+          const pendingHandoffContext =
+            copiedEntries.length > 0
+              ? buildTranscriptHandoffPrompt(
+                  sourceRow.session,
+                  copiedEntries,
+                  sourceRow.session.modelTarget,
+                  "manual",
+                )
+              : undefined;
+          const newRecord: SessionRecord = {
+            sessionId: newSessionId,
+            harnessId: sourceRow.session.harnessId,
+            runtimeTier: sourceRow.session.runtimeTier,
+            modelTarget: sourceRow.session.modelTarget,
+            cwd: sourceRow.session.cwd,
+            workspaceMode: sourceRow.session.workspaceMode,
+            status: "idle",
+            role: newRole,
+            createdAt: now,
+            updatedAt: now,
+          };
+          daemon.db.transaction(() => {
+            daemon.sessions.upsert(newRecord, {
+              mode: "session",
+              scopeId: `session:${newSessionId}`,
+              metadata: {
+                plexusOwnedNativeSession: true,
+                duplicatedFromSessionId: sourceSessionId,
+              },
+            });
+            if (pendingHandoffContext) {
+              daemon.sessions.setPendingHandoffAtomic(newSessionId, {
+                context: pendingHandoffContext,
+                fallbackOnly: false,
+                updatedAt: now,
+              });
+            }
+          });
+          daemon.transcripts.append(
+            {
+              sessionId: newSessionId,
+              timestamp: now,
+              kind: "system_notice",
+              code: "session_duplicated",
+              message: `Duplicated from "${sourceTitle}"`,
+              metadata: { sourceSessionId },
+            },
+            { scopeId: `session:${newSessionId}` },
+          );
+          daemon.bus.publish({
+            scope: `session:${newSessionId}`,
+            type: "session.updated",
+            senderId: newSessionId,
+            payload: { session: newRecord },
+          });
+          return {
+            kind: "ok" as const,
+            newRecord,
+            entries: daemon.transcripts.list(newSessionId),
+          };
+        });
+        if (dupOutcome.kind === "unauthorized") return true;
+        if (dupOutcome.kind === "not_found") {
           ctx.sendJson(404, { ok: false, error: `Session "${sourceSessionId}" not found` });
           return true;
         }
-        const now = Date.now();
-        const newSessionId = `sess_copy_${randomUUID().slice(0, 10)}`;
-        const sourceTitle = sourceRow.session.role?.trim() || sourceRow.session.harnessId;
-        const newRole = parsed.title?.trim() || `${sourceTitle} (Copy)`;
-        const copiedEntries =
-          parsed.includeTranscript === false
-            ? []
-            : daemon.transcripts.copyTranscript(sourceSessionId, newSessionId, {
-                scopeId: `session:${newSessionId}`,
-              });
-        const pendingHandoffContext =
-          copiedEntries.length > 0
-            ? buildTranscriptHandoffPrompt(
-                sourceRow.session,
-                copiedEntries,
-                sourceRow.session.modelTarget,
-                "manual",
-              )
-            : undefined;
-        const newRecord: SessionRecord = {
-          sessionId: newSessionId,
-          harnessId: sourceRow.session.harnessId,
-          runtimeTier: sourceRow.session.runtimeTier,
-          modelTarget: sourceRow.session.modelTarget,
-          cwd: sourceRow.session.cwd,
-          workspaceMode: sourceRow.session.workspaceMode,
-          status: "idle",
-          role: newRole,
-          createdAt: now,
-          updatedAt: now,
-        };
-        daemon.sessions.upsert(newRecord, {
-          mode: "session",
-          scopeId: `session:${newSessionId}`,
-          metadata: {
-            plexusOwnedNativeSession: true,
-            duplicatedFromSessionId: sourceSessionId,
-            ...(pendingHandoffContext ? { pendingHandoffContext } : {}),
-          },
-        });
-        daemon.transcripts.append(
-          {
-            sessionId: newSessionId,
-            timestamp: now,
-            kind: "system_notice",
-            code: "session_duplicated",
-            message: `Duplicated from "${sourceTitle}"`,
-            metadata: { sourceSessionId },
-          },
-          { scopeId: `session:${newSessionId}` },
-        );
-        daemon.bus.publish({
-          scope: `session:${newSessionId}`,
-          type: "session.updated",
-          senderId: newSessionId,
-          payload: { session: newRecord },
-        });
         ctx.sendJson(201, {
           ok: true,
-          session: newRecord,
-          entries: daemon.transcripts.list(newSessionId),
+          session: dupOutcome.newRecord,
+          entries: dupOutcome.entries,
         });
       } catch (err) {
         ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -1155,7 +1881,7 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       const sessionId = decodeURIComponent(turnMatch[1]!);
       if (!requireAuthorizedSession(sessionId, ctx)) return true;
       // Count in-flight HTTP turn requests synchronously BEFORE reading body so `/api/shutdown?ifIdle=1`
-      // never observes idle=0 while a turn request body is still streaming (P1-22).
+      // never observes idle=0 while a turn request body is still streaming.
       preparingTurnCount += 1;
       let routePreparingHeld = true;
       const releaseRoutePreparing = () => {
@@ -1166,11 +1892,50 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       };
       try {
         const parsed = SessionTurnRequestSchema.parse(await ctx.readJsonBody());
+        const metaRow = daemon.sessions.getWithMetadata(sessionId);
+        const bridgeTaskId =
+          metaRow?.mode === "bridge" && typeof metaRow.metadata.bridgeTaskId === "string"
+            ? metaRow.metadata.bridgeTaskId.trim()
+            : "";
+        if (bridgeTaskId) {
+          // Retain `routePreparingHeld` until `daemon.bridge.send()` completes admission or rejects
+          // (released in `finally`) so `/api/shutdown?ifIdle=1` never sees idle=0 mid-admission.
+          const requestCtx = daemon.resolveBridgeRequestContext(ctx.req, ctx.url);
+          const sendRes = await daemon.bridge.send(
+            bridgeTaskId,
+            {
+              prompt: parsed.prompt,
+              ...(parsed.images && parsed.images.length > 0 ? { images: parsed.images } : {}),
+              ...(parsed.files && parsed.files.length > 0 ? { files: parsed.files } : {}),
+              ...(parsed.skills && parsed.skills.length > 0 ? { skills: parsed.skills } : {}),
+              now: Boolean(parsed.steer),
+            },
+            requestCtx,
+          );
+          ctx.sendJson(200, {
+            ok: true,
+            session: daemon.sessions.get(sessionId),
+            entries: daemon.transcripts.list(sessionId),
+            task: sendRes.task,
+            delivery: sendRes.delivery,
+            bridgeDelegated: true,
+          });
+          return true;
+        }
         const res = await runTurnOnSession(sessionId, parsed, {
           onPreparingAcquired: releaseRoutePreparing,
         });
         ctx.sendJson(200, res);
       } catch (err) {
+        if (err instanceof BridgeError) {
+          ctx.sendJson(err.status, {
+            ok: false,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.details ? { ...err.details, details: err.details } : {}),
+            error: err.message,
+          });
+          return true;
+        }
         const errObj = err as {
           status?: number;
           code?: string;
@@ -1202,26 +1967,148 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           ctx.sendJson(404, { error: `Session "${sessionId}" not found` });
           return true;
         }
+        const bridgeTaskId =
+          metaRow.mode === "bridge" && typeof metaRow.metadata.bridgeTaskId === "string"
+            ? metaRow.metadata.bridgeTaskId.trim()
+            : "";
+        if (bridgeTaskId) {
+          const requestCtx = daemon.resolveBridgeRequestContext(ctx.req, ctx.url);
+          const stopRes = await daemon.bridge.stop(bridgeTaskId, { cascade: true }, requestCtx);
+          ctx.sendJson(200, {
+            ok: true,
+            ...stopRes,
+            session: daemon.sessions.get(sessionId),
+            bridgeDelegated: true,
+          });
+          return true;
+        }
+        if (metaRow.mode === "workflow") {
+          const alias = resolveWorkflowPhysicalAlias(sessionId, metaRow);
+          const actorCanceller = daemon.getWorkflowActorCanceller();
+          if (alias.isPhysicalAlias) {
+            const logical = alias.logicalRow;
+            const runId = logical?.session.parentSessionId;
+            const siteId =
+              typeof logical?.metadata.actorSiteId === "string"
+                ? logical.metadata.actorSiteId
+                : undefined;
+            const ordinal =
+              typeof logical?.metadata.actorOrdinal === "number"
+                ? logical.metadata.actorOrdinal
+                : undefined;
+            if (!alias.isActiveAlias || !logical || !runId || !siteId || ordinal === undefined || !actorCanceller) {
+              ctx.sendJson(409, {
+                ok: false,
+                code: "stale_workflow_runtime_alias",
+                error: `Workflow physical runtime alias "${sessionId}" is stale or no longer active`,
+              });
+              return true;
+            }
+            const res = await actorCanceller(runId, siteId, ordinal);
+            if (res.ok === false || res.handled !== true) {
+              ctx.sendJson(409, {
+                ok: false,
+                code: "stale_workflow_runtime_alias",
+                error: `Workflow run "${runId}" is not active for physical runtime alias "${sessionId}"`,
+              });
+              return true;
+            }
+            ctx.sendJson(200, {
+              ok: true,
+              ...res,
+              session: daemon.sessions.get(alias.logicalSessionId!),
+              logicalSessionId: alias.logicalSessionId,
+              workflowActorSynced: true,
+            });
+            return true;
+          }
+          const runId = metaRow.session.parentSessionId;
+          const siteId =
+            typeof metaRow.metadata.actorSiteId === "string"
+              ? metaRow.metadata.actorSiteId
+              : undefined;
+          const ordinal =
+            typeof metaRow.metadata.actorOrdinal === "number"
+              ? metaRow.metadata.actorOrdinal
+              : undefined;
+          if (runId && siteId && ordinal !== undefined && actorCanceller) {
+            const res = await actorCanceller(runId, siteId, ordinal);
+            if (res.ok !== false && res.handled === true) {
+              ctx.sendJson(200, {
+                ok: true,
+                ...res,
+                session: daemon.sessions.get(sessionId),
+                workflowActorSynced: true,
+              });
+              return true;
+            }
+          }
+          // Inactive/stale Workflow logical session MUST return 409 rather than falling through
+          // to generic Standalone cancellation.
+          ctx.sendJson(409, {
+            ok: false,
+            code: "workflow_run_not_active",
+            error: `Workflow run "${runId ?? "unknown"}" is not active for workflow session "${sessionId}"`,
+          });
+          return true;
+        }
+        // Synchronously abort BOTH active `/turn` runs AND `/wake` prep controllers, fence
+        // turn seq, and snapshot the active instance before awaiting adapter cancellation.
+        daemon.cancelSessionActivity(sessionId);
         const inflight = activeTurns.get(sessionId);
         if (inflight) {
           inflight.abortController.abort("cancelled");
           activeTurns.delete(sessionId);
         }
+        const cancelTurnSeq = daemon.invalidateActiveTurnsForSession(sessionId);
+        const expectedCancelInstanceId = daemon.getSessionRuntimeInstanceId(sessionId);
         await daemon.withSessionAdapter(sessionId, metaRow.session.harnessId, async (adapter) => {
+          const liveCancelMeta = daemon.sessions.getWithMetadata(sessionId);
+          if (!liveCancelMeta || liveCancelMeta.mode === "bridge") {
+            return;
+          }
           if (adapter) {
-            await adapter.runtime.cancelSession(sessionId).catch(() => {});
+            await daemon
+              .cancelSessionIfInstanceMatches(
+                sessionId,
+                adapter,
+                expectedCancelInstanceId,
+                () => daemon.getLatestTurnSeq(sessionId) === cancelTurnSeq,
+              )
+              .catch(() => {});
           }
         });
-        daemon.sessions.updateStatus(sessionId, "cancelled");
-        const updated =
-          daemon.sessions.get(sessionId) ?? { ...metaRow.session, status: "cancelled" as const };
-        daemon.bus.publish({
-          scope: metaRow.scopeId,
-          type: "session.updated",
-          senderId: sessionId,
-          payload: { session: updated },
-        });
-        ctx.sendJson(200, { ok: true, session: updated });
+        // Re-check row existence & ownership AFTER async cancelSession!
+        const postCancelMeta = daemon.sessions.getWithMetadata(sessionId);
+        if (!postCancelMeta) {
+          ctx.sendJson(200, { ok: true, deleted: true, sessionId });
+          return true;
+        }
+        if (postCancelMeta.mode === "bridge") {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "session_ownership_changed",
+            error: `Session "${sessionId}" changed ownership to Bridge during cancel`,
+          });
+          return true;
+        }
+        const supersededBySuccessor =
+          daemon.getLatestTurnSeq(sessionId) !== cancelTurnSeq ||
+          activeTurns.has(sessionId) ||
+          daemon.hasActiveSessionPrepController(sessionId);
+        if (!supersededBySuccessor) {
+          daemon.sessions.updateStatus(sessionId, "cancelled");
+        }
+        const updated = daemon.sessions.get(sessionId);
+        if (updated && !supersededBySuccessor) {
+          daemon.bus.publish({
+            scope: metaRow.scopeId,
+            type: "session.updated",
+            senderId: sessionId,
+            payload: { session: updated },
+          });
+        }
+        ctx.sendJson(200, { ok: true, ...(updated ? { session: updated } : { sessionId }) });
         return true;
       } finally {
         cancellingTurnCount = Math.max(0, cancellingTurnCount - 1);
@@ -1234,7 +2121,94 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       if (!requireAuthorizedSession(sessionId, ctx)) return true;
       try {
         const body = SwitchModelRequestSchema.parse(await ctx.readJsonBody());
+        if (!requireAuthorizedSession(sessionId, ctx)) return true;
+        const groupGuard = daemon.isGroupMirrorManagedByLiveMember(sessionId);
         const metaRow = daemon.sessions.getWithMetadata(sessionId);
+        if (groupGuard.managed || groupGuard.removing || metaRow?.mode === "group") {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "group_member_managed_session",
+            error: `Session "${sessionId}" is a read-only Group native mirror; switch models in the native host or manage members from the Group room instead`,
+          });
+          return true;
+        }
+        const bridgeTaskId =
+          metaRow?.mode === "bridge" && typeof metaRow.metadata.bridgeTaskId === "string"
+            ? metaRow.metadata.bridgeTaskId.trim()
+            : "";
+        if (bridgeTaskId) {
+          try {
+            const requestCtx = daemon.resolveBridgeRequestContext(ctx.req, ctx.url);
+            const switchRes = await daemon.bridge.switchAgent(
+              bridgeTaskId,
+              { model: body.target, summarize: true },
+              requestCtx,
+            );
+            ctx.sendJson(200, {
+              ok: true,
+              session: daemon.sessions.get(sessionId),
+              task: switchRes.task,
+              previousModel: switchRes.previousModel,
+              canonicalModel: switchRes.canonicalModel,
+              handoffPrepared: switchRes.handoffPrepared,
+              bridgeDelegated: true,
+            });
+          } catch (switchErr) {
+            if (switchErr instanceof BridgeError) {
+              ctx.sendJson(switchErr.status, {
+                ok: false,
+                ...(switchErr.code ? { code: switchErr.code } : {}),
+                error: switchErr.message,
+              });
+              return true;
+            }
+            throw switchErr;
+          }
+          return true;
+        }
+        const alias = resolveWorkflowPhysicalAlias(sessionId, metaRow);
+        const actorSwitcher = daemon.getWorkflowActorModelSwitcher();
+        if (alias.isPhysicalAlias) {
+          const logical = alias.logicalRow;
+          const logicalSiteId =
+            typeof logical?.metadata?.actorSiteId === "string"
+              ? logical.metadata.actorSiteId
+              : undefined;
+          const logicalOrdinal =
+            typeof logical?.metadata?.actorOrdinal === "number"
+              ? logical.metadata.actorOrdinal
+              : undefined;
+          if (
+            !alias.isActiveAlias ||
+            !logical?.session.parentSessionId ||
+            !logicalSiteId ||
+            logicalOrdinal === undefined ||
+            !actorSwitcher
+          ) {
+            ctx.sendJson(409, {
+              ok: false,
+              code: "stale_workflow_runtime_alias",
+              error: `Workflow physical runtime alias "${sessionId}" is stale or no longer active`,
+            });
+            return true;
+          }
+          const res = await actorSwitcher(
+            logical.session.parentSessionId,
+            logicalSiteId,
+            logicalOrdinal,
+            body.target,
+          );
+          const restartedTurn = Boolean(res.restartedActiveAsk);
+          ctx.sendJson(200, {
+            ok: true,
+            ...res,
+            session: daemon.sessions.get(alias.logicalSessionId!),
+            logicalSessionId: alias.logicalSessionId,
+            restartedTurn,
+            workflowActorSynced: true,
+          });
+          return true;
+        }
         const actorSiteId =
           typeof metaRow?.metadata?.actorSiteId === "string"
             ? metaRow.metadata.actorSiteId
@@ -1243,7 +2217,6 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
           typeof metaRow?.metadata?.actorOrdinal === "number"
             ? metaRow.metadata.actorOrdinal
             : undefined;
-        const actorSwitcher = daemon.getWorkflowActorModelSwitcher();
         if (
           metaRow?.mode === "workflow" &&
           metaRow.session.parentSessionId &&
@@ -1289,7 +2262,12 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         ctx.sendJson(200, { ok: true, ...switchResult, restartedTurn });
       } catch (err) {
         const status = err instanceof ModelSwitchValidationError ? err.status : 400;
-        ctx.sendJson(status, { error: err instanceof Error ? err.message : String(err) });
+        const code = err instanceof ModelSwitchValidationError ? err.code : undefined;
+        ctx.sendJson(status, {
+          ok: false,
+          ...(code ? { code } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
       return true;
     }
@@ -1298,29 +2276,89 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
     if (sessionWakeMatch && ctx.method === "POST") {
       const id = decodeURIComponent(sessionWakeMatch[1]!);
       if (!requireAuthorizedSession(id, ctx)) return true;
+      const initialWakeMetaRow = daemon.sessions.getWithMetadata(id);
+      if (resolveWorkflowPhysicalAlias(id, initialWakeMetaRow).isPhysicalAlias) {
+        ctx.sendJson(409, {
+          ok: false,
+          code: "workflow_runtime_alias_managed_session",
+          error: `Session "${id}" is an internal Workflow physical runtime alias and cannot be woken directly`,
+        });
+        return true;
+      }
       preparingTurnCount += 1;
       try {
         const body = await ctx.readJsonBody<{ prompt?: string }>();
+        // Re-check live authorization & ownership strictly AFTER awaiting request body!
+        if (!requireAuthorizedSession(id, ctx)) return true;
+        const wakeMetaRow = daemon.sessions.getWithMetadata(id);
+        if (resolveWorkflowPhysicalAlias(id, wakeMetaRow).isPhysicalAlias) {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "workflow_runtime_alias_managed_session",
+            error: `Session "${id}" is an internal Workflow physical runtime alias and cannot be woken directly`,
+          });
+          return true;
+        }
         const promptText = String(body.prompt ?? "").trim();
         if (!promptText) {
           ctx.sendJson(400, { error: "Wake prompt is required" });
           return true;
         }
-        const ok = await daemon.lanes.enqueue(`session:${id}`, () =>
-          daemon.wakeSession(id, promptText),
-        );
-        ctx.sendJson(ok ? 200 : 404, { ok, sessionId: id });
-        return true;
+        const wakeBridgeTaskId =
+          wakeMetaRow?.mode === "bridge" && typeof wakeMetaRow.metadata.bridgeTaskId === "string"
+            ? wakeMetaRow.metadata.bridgeTaskId.trim()
+            : "";
+        if (wakeBridgeTaskId) {
+          const requestCtx = daemon.resolveBridgeRequestContext(ctx.req, ctx.url);
+          const sendRes = await daemon.bridge.send(
+            wakeBridgeTaskId,
+            { prompt: promptText, now: false },
+            requestCtx,
+            { redactBusPayload: true },
+          );
+          ctx.sendJson(200, {
+            ok: true,
+            sessionId: id,
+            task: sendRes.task,
+            delivery: sendRes.delivery,
+            bridgeDelegated: true,
+          });
+          return true;
+        }
+        const laneWakeOutcome = await daemon.lanes.enqueue(`session:${id}`, async () => {
+          if (!requireAuthorizedSession(id, ctx)) {
+            return { kind: "unauthorized" as const };
+          }
+          const laneMeta = daemon.sessions.getWithMetadata(id);
+          if (laneMeta?.mode === "bridge") {
+            throw Object.assign(
+              new Error(`Session "${id}" is now owned by Plexus Bridge; wake through Bridge instead`),
+              { status: 409, code: "session_ownership_changed" },
+            );
+          }
+          const ok = await daemon.wakeSessionInLane(id, promptText);
+          return { kind: "done" as const, ok };
+        });
+        if (laneWakeOutcome.kind === "unauthorized") return true;
+        ctx.sendJson(laneWakeOutcome.ok ? 200 : 404, { ok: laneWakeOutcome.ok, sessionId: id });
+      } catch (err) {
+        const errObj = err as { status?: number; code?: string };
+        const status = typeof errObj?.status === "number" ? errObj.status : 400;
+        ctx.sendJson(status, {
+          ok: false,
+          ...(typeof errObj?.code === "string" ? { code: errObj.code } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         preparingTurnCount = Math.max(0, preparingTurnCount - 1);
       }
+      return true;
     }
 
     const handoffMatch = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(ctx.pathname);
     if (handoffMatch && ctx.method === "POST") {
       const sessionId = decodeURIComponent(handoffMatch[1]!);
       if (!requireAuthorizedSession(sessionId, ctx)) return true;
-      const rec = daemon.sessions.get(sessionId);
       const body = await ctx.readJsonBody<{
         goal?: string;
         summary?: string;
@@ -1335,6 +2373,8 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         targetMaxOutputTokens?: number;
         budgetRatio?: number;
       }>();
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
+      const rec = daemon.sessions.get(sessionId);
       const policy = daemon.settings.get().handoff;
       const effectiveMaxTokens =
         body.maxTokens !== undefined
@@ -1408,10 +2448,16 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
       } catch {
         // Optional empty body.
       }
-      const harnessProfile = daemon.harnesses.get(rec.harnessId);
+      if (!requireAuthorizedSession(sessionId, ctx)) return true;
+      const latestRec = daemon.sessions.get(sessionId);
+      if (!latestRec) {
+        ctx.sendJson(404, { error: `Unknown session ${sessionId}` });
+        return true;
+      }
+      const harnessProfile = daemon.harnesses.get(latestRec.harnessId);
       let plan;
       try {
-        plan = buildNativeSessionOpenPlan(rec, harnessProfile);
+        plan = buildNativeSessionOpenPlan(latestRec, harnessProfile);
       } catch (err) {
         ctx.sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
         return true;
@@ -1491,67 +2537,177 @@ export function registerSessionRoutes(daemon: PlexusDaemon): void {
         ctx.sendJson(404, { ok: false, error: `Session "${sessionId}" not found` });
         return true;
       }
+      const groupGuard = daemon.isGroupMirrorManagedByLiveMember(sessionId);
+      if (groupGuard.managed || groupGuard.removing) {
+        ctx.sendJson(409, {
+          ok: false,
+          code: "group_member_managed_session",
+          error: `Session "${sessionId}" is a read-only Group native mirror; remove the member from the Group room instead`,
+        });
+        return true;
+      }
+      const deleteAlias = resolveWorkflowPhysicalAlias(sessionId, metaRow);
+      if (deleteAlias.isPhysicalAlias) {
+        const ownerRunId =
+          deleteAlias.logicalRow?.session.parentSessionId ?? metaRow.session.parentSessionId;
+        const ownerRun = ownerRunId ? daemon.journal.getRun(ownerRunId) : undefined;
+        const runActive =
+          deleteAlias.isActiveAlias ||
+          Boolean(
+            ownerRun &&
+              ownerRun.status !== "completed" &&
+              ownerRun.status !== "errored",
+          );
+        if (runActive) {
+          ctx.sendJson(409, {
+            ok: false,
+            code: "workflow_runtime_alias_managed_session",
+            error: `Session "${sessionId}" is an active Workflow physical runtime alias and cannot be deleted while the workflow run is active`,
+          });
+          return true;
+        }
+      }
 
       cancellingTurnCount += 1;
       try {
-        const active = activeTurns.get(sessionId);
-        if (active) {
-          active.abortController.abort();
-          activeTurns.delete(sessionId);
-        }
-
-        const adapter = daemon.getAdapterForSession(sessionId, metaRow.session.harnessId);
-        if (adapter) {
-          await adapter.runtime.cancelSession(sessionId).catch(() => {});
-          if (adapter.runtime.terminateSession) {
-            await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
+        if (metaRow.mode !== "bridge") {
+          const active = activeTurns.get(sessionId);
+          if (active) {
+            active.abortController.abort();
+            activeTurns.delete(sessionId);
           }
         }
-        daemon.unpinSessionAdapter(sessionId);
-
-        daemon.interactions.cancelBySession(sessionId);
-        daemon.gateway.revokeSessionById(sessionId);
-
-        // Cancel and remove bridge task rows if this session belongs to a bridged subagent.
-        await daemon.bridge.deleteTaskBySession(sessionId).catch(() => {});
-
-        // Strictly only delete isolated native session artifacts & runtime patches owned by Plexus;
-        // NEVER touch user native sessions.
-        if (metaRow.metadata.plexusOwnedNativeSession === true) {
-          cleanupPlexusOwnedNativeSessionArtifacts({
-            harnessId: metaRow.session.harnessId,
-            nativeSessionId: metaRow.session.nativeSessionId,
+        const delOutcome = await daemon.lanes.enqueue(`session:${sessionId}`, async () => {
+          if (!requireAuthorizedSession(sessionId, ctx)) {
+            return { kind: "unauthorized" as const };
+          }
+          const laneMeta = daemon.sessions.getWithMetadata(sessionId);
+          if (!laneMeta) {
+            return { kind: "not_found" as const };
+          }
+          if (metaRow.mode !== "bridge" && laneMeta.mode === "bridge") {
+            throw Object.assign(
+              new Error(`Session "${sessionId}" changed ownership to Bridge during delete`),
+              { status: 409, code: "session_ownership_changed" },
+            );
+          }
+          const laneGroupGuard = daemon.isGroupMirrorManagedByLiveMember(sessionId);
+          if (laneGroupGuard.managed || laneGroupGuard.removing) {
+            throw Object.assign(
+              new Error(`Session "${sessionId}" is a read-only Group native mirror; remove the member from the Group room instead`),
+              { status: 409, code: "group_member_managed_session" },
+            );
+          }
+          // Acquire native writer lease(s) BEFORE the delete tx commits so concurrent attach/addMember
+          // cannot bind the same native session while the old runtime is terminating.
+          const leaseTargets: Array<{ harnessId: string; nativeSessionId: string }> = [];
+          if (laneMeta.session.nativeSessionId?.trim()) {
+            leaseTargets.push({
+              harnessId: laneMeta.session.harnessId,
+              nativeSessionId: laneMeta.session.nativeSessionId.trim(),
+            });
+          }
+          const bridgeNativeTarget = daemon.bridge.getNativeWriterTargetForSession(sessionId);
+          if (bridgeNativeTarget) {
+            leaseTargets.push(bridgeNativeTarget);
+          }
+          const teardownLeases = daemon.beginNativeWriterTeardownLeases(
+            "delete",
             sessionId,
-            plexusOwnedNativeSession: true,
-            harnessStateDir: daemon.paths.harnessStateDir,
-          });
-        }
+            leaseTargets,
+          );
+          let deleteTxCommitted = false;
+          let runtimeExitConfirmed = false;
+          try {
+            // Phase 1: Single atomic SQLite transaction across Bridge, interactions, transcripts,
+            // and session row so any DELETE failure (e.g. meta rollback) leaves zero partial deletion.
+            const txResult = daemon.db.transaction(() => {
+              const bridgeDeleted = daemon.bridge.deleteTaskBySessionInTx(sessionId);
+              daemon.interactions.cancelBySession(sessionId);
+              daemon.transcripts.deleteBySession(sessionId);
+              const deleted = daemon.sessions.delete(sessionId);
+              return { bridgeDeleted, deleted };
+            });
 
-        // Remove staged session attachment files strictly confined inside sessionAttachmentsDir.
-        const attachBase = resolve(daemon.paths.sessionAttachmentsDir);
-        const safeScopeSegment = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
-        if (safeScopeSegment) {
-          const scopeDir = resolve(join(attachBase, safeScopeSegment));
-          const rel = relative(attachBase, scopeDir);
-          if (rel && !rel.startsWith("..") && !isAbsolute(rel) && existsSync(scopeDir)) {
-            try {
-              rmSync(scopeDir, { recursive: true, force: true });
-            } catch {
-              // Best-effort attachment directory cleanup.
+            // Immediately post-commit (before any await): bump delete epoch to reject late Standalone steers,
+            // abort live activity, disarm in-memory bridge state, and revoke session gateway tokens.
+            deleteTxCommitted = true;
+            daemon.bumpSessionDeleteEpoch(sessionId);
+            daemon.cancelSessionActivity(sessionId);
+            if (txResult.bridgeDeleted) {
+              daemon.bridge.disarmDeletedTaskInMemory(txResult.bridgeDeleted);
             }
+            daemon.gateway.revokeSessionById(sessionId);
+
+            // Phase 2: Runtime termination (fail-closed positive exit confirmation keeps teardown leases
+            // quarantined on any throw or unconfirmed stateful exit).
+            const retired = await daemon.retireSessionRuntimeForDeletion(
+              sessionId,
+              laneMeta.session.harnessId,
+            );
+            runtimeExitConfirmed = retired.confirmedExited;
+
+            if (txResult.bridgeDeleted) {
+              await daemon.bridge.cleanupDeletedTaskPostCommit(txResult.bridgeDeleted);
+            }
+
+            // Strictly only delete isolated native session artifacts & runtime patches owned by Plexus;
+            // NEVER touch user native sessions.
+            if (laneMeta.metadata.plexusOwnedNativeSession === true) {
+              cleanupPlexusOwnedNativeSessionArtifacts({
+                harnessId: laneMeta.session.harnessId,
+                nativeSessionId: laneMeta.session.nativeSessionId,
+                sessionId,
+                plexusOwnedNativeSession: true,
+                harnessStateDir: daemon.paths.harnessStateDir,
+                strictIsolatedOnly: true,
+              });
+            }
+
+            // Remove staged session attachment files strictly confined inside sessionAttachmentsDir.
+            const attachBase = resolve(daemon.paths.sessionAttachmentsDir);
+            const safeScopeSegment = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+            if (safeScopeSegment) {
+              const scopeDir = resolve(join(attachBase, safeScopeSegment));
+              const rel = relative(attachBase, scopeDir);
+              if (rel && !rel.startsWith("..") && !isAbsolute(rel) && existsSync(scopeDir)) {
+                try {
+                  rmSync(scopeDir, { recursive: true, force: true });
+                } catch {
+                  // Best-effort attachment directory cleanup.
+                }
+              }
+            }
+
+            daemon.bus.publish({
+              scope: laneMeta.scopeId || `session:${sessionId}`,
+              type: "session.deleted",
+              senderId: sessionId,
+              payload: { sessionId },
+            });
+            return { kind: "ok" as const, deleted: txResult.deleted };
+          } finally {
+            teardownLeases.releaseIfSafe({
+              ownershipRemoved: deleteTxCommitted,
+              confirmedExited: runtimeExitConfirmed,
+            });
           }
-        }
-
-        daemon.transcripts.deleteBySession(sessionId);
-        const deleted = daemon.sessions.delete(sessionId);
-        daemon.bus.publish({
-          scope: metaRow.scopeId || `session:${sessionId}`,
-          type: "session.deleted",
-          senderId: sessionId,
-          payload: { sessionId },
         });
-
-        ctx.sendJson(200, { ok: true, deleted, sessionId });
+        if (delOutcome.kind === "unauthorized") return true;
+        if (delOutcome.kind === "not_found") {
+          ctx.sendJson(404, { ok: false, error: `Session "${sessionId}" not found` });
+          return true;
+        }
+        ctx.sendJson(200, { ok: true, deleted: delOutcome.deleted, sessionId });
+        return true;
+      } catch (err) {
+        const errObj = err as { status?: number; code?: string };
+        const status = typeof errObj?.status === "number" ? errObj.status : 500;
+        ctx.sendJson(status, {
+          ok: false,
+          ...(typeof errObj?.code === "string" ? { code: errObj.code } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
         return true;
       } finally {
         cancellingTurnCount = Math.max(0, cancellingTurnCount - 1);

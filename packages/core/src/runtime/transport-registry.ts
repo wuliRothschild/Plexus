@@ -33,6 +33,10 @@ export interface TransportRuntimeContext {
   onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
   onBeforeFileWrite?: AcpDriverOptions["onBeforeFileWrite"];
+  isAcquisitionAuthoritative?: AcpDriverOptions["isAcquisitionAuthoritative"];
+  onRuntimeInstanceBound?: AcpDriverOptions["onRuntimeInstanceBound"];
+  onRuntimeInstanceReplaced?: AcpDriverOptions["onRuntimeInstanceReplaced"];
+  onNativeSessionIdBound?: AcpDriverOptions["onNativeSessionIdBound"];
   onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   env?: NodeJS.ProcessEnv;
 }
@@ -102,6 +106,10 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         onPermissionRequest: ctx.onPermissionRequest,
         onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
+        isAcquisitionAuthoritative: ctx.isAcquisitionAuthoritative,
+        onRuntimeInstanceBound: ctx.onRuntimeInstanceBound,
+        onRuntimeInstanceReplaced: ctx.onRuntimeInstanceReplaced,
+        onNativeSessionIdBound: ctx.onNativeSessionIdBound,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
       }),
@@ -138,6 +146,10 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         onPermissionRequest: ctx.onPermissionRequest,
         onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
+        isAcquisitionAuthoritative: ctx.isAcquisitionAuthoritative,
+        onRuntimeInstanceBound: ctx.onRuntimeInstanceBound,
+        onRuntimeInstanceReplaced: ctx.onRuntimeInstanceReplaced,
+        onNativeSessionIdBound: ctx.onNativeSessionIdBound,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
       }),
@@ -162,6 +174,10 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         onPermissionRequest: ctx.onPermissionRequest,
         onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
+        isAcquisitionAuthoritative: ctx.isAcquisitionAuthoritative,
+        onRuntimeInstanceBound: ctx.onRuntimeInstanceBound,
+        onRuntimeInstanceReplaced: ctx.onRuntimeInstanceReplaced,
+        onNativeSessionIdBound: ctx.onNativeSessionIdBound,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
       }),
@@ -181,6 +197,10 @@ export function createDefaultTransportRegistry(): TransportRegistry {
         onPermissionRequest: ctx.onPermissionRequest,
         onUserInputRequest: ctx.onUserInputRequest,
         onBeforeFileWrite: ctx.onBeforeFileWrite,
+        isAcquisitionAuthoritative: ctx.isAcquisitionAuthoritative,
+        onRuntimeInstanceBound: ctx.onRuntimeInstanceBound,
+        onRuntimeInstanceReplaced: ctx.onRuntimeInstanceReplaced,
+        onNativeSessionIdBound: ctx.onNativeSessionIdBound,
         onSessionClosed: ctx.onSessionClosed,
         env: ctx.env,
       }),

@@ -9,6 +9,7 @@ import { Link2 } from "lucide-react";
 import { buildWorkflowTimeline, type CreateWorkflowCausalityGraph } from "@plexus/workflow-engine/projections";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ModalShell } from "../layout/ModalShell.js";
 import { RuntimeModelSelector } from "../sessions/RuntimeModelSelector.js";
 import {
   WorkflowOwnerRebindModal,
@@ -112,21 +113,23 @@ export function WorkflowApprovalCard({
         : customModel.trim() || undefined;
 
   return (
-    <div className={variant === "inline" ? "plexus-approval-inline" : "plexus-modal-card"}>
-      <div className="plexus-modal-header">
-        <div>
-          <h3 style={variant === "inline" ? { margin: 0, fontSize: 14 } : undefined}>
-            {name ? `${msg.confirmDialogTitle}: ${name}` : msg.confirmDialogTitle}
-          </h3>
-          <span className="plexus-mono-muted">
-            sha256:{scriptHash.slice(0, 12)}
-            {cwd ? ` · ${cwd}` : ""}
+    <div className={variant === "inline" ? "plexus-approval-inline" : "plexus-approval-modal-body"}>
+      {variant === "inline" ? (
+        <div className="plexus-modal-header">
+          <div>
+            <h3 style={{ margin: 0, fontSize: 14 }}>
+              {name ? `${msg.confirmDialogTitle}: ${name}` : msg.confirmDialogTitle}
+            </h3>
+            <span className="plexus-mono-muted">
+              sha256:{scriptHash.slice(0, 12)}
+              {cwd ? ` · ${cwd}` : ""}
+            </span>
+          </div>
+          <span className="plexus-badge">
+            {(timeline?.stations.length ?? phaseNames.length)} {msg.stagesUnit}
           </span>
         </div>
-        <span className="plexus-badge">
-          {(timeline?.stations.length ?? phaseNames.length)} {msg.stagesUnit}
-        </span>
-      </div>
+      ) : null}
 
       {variant === "inline" ? (
         <div className="plexus-mono-muted" style={{ fontSize: 11.5 }}>
@@ -386,17 +389,35 @@ export function WorkflowApprovalCard({
 }
 
 /**
- * Modal wrapper around {@link WorkflowApprovalCard} preserved for standalone confirmation flows.
+ * Modal wrapper around {@link WorkflowApprovalCard} built on shared `<ModalShell>`.
  */
 export function WorkflowConfirmModal({ open, ...cardProps }: WorkflowConfirmModalProps) {
   const locale = usePlexusStore((s) => s.locale);
   const msg = getMessages(locale).workflow;
-
-  if (!open) return null;
+  const stageCount = cardProps.graph
+    ? buildWorkflowTimeline(cardProps.graph, undefined).stations.length
+    : cardProps.phaseNames.length;
 
   return (
-    <div role="dialog" aria-modal="true" aria-label={msg.confirmDialogTitle} className="plexus-modal-backdrop">
+    <ModalShell
+      open={open}
+      onClose={() => cardProps.onCancel(undefined)}
+      ariaLabel={msg.confirmDialogTitle}
+      size="lg"
+      title={
+        cardProps.name
+          ? `${msg.confirmDialogTitle}: ${cardProps.name}`
+          : msg.confirmDialogTitle
+      }
+      subtitle={`sha256:${cardProps.scriptHash.slice(0, 12)}${cardProps.cwd ? ` · ${cardProps.cwd}` : ""}`}
+      headerBadge={
+        <span className="plexus-badge">
+          {stageCount} {msg.stagesUnit}
+        </span>
+      }
+      closeLabel={msg.cancelBtn}
+    >
       <WorkflowApprovalCard {...cardProps} variant="modal" />
-    </div>
+    </ModalShell>
   );
 }

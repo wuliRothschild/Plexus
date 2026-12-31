@@ -29,6 +29,7 @@ import {
   type PermissionPolicy,
   type ProviderProfile,
 } from "@plexus/protocol";
+import { resolveHermesConfigRoot } from "../config/host-integrations.js";
 
 export type HarnessIsolationFamily =
   | "dsh"
@@ -209,6 +210,8 @@ interface OverlaySpec {
   readonly envVar: string;
   readonly excludeNames: ReadonlySet<string>;
   readonly excludePatterns: readonly RegExp[];
+  /** Explicit host-owned auth/token files pruned from isolated overlay if removed from host source dir. */
+  readonly pruneHostTokenFiles: readonly string[];
 }
 
 const COMMON_STATE_EXCLUDE_PATTERNS: readonly RegExp[] = [
@@ -236,6 +239,7 @@ const OVERLAY_SPECS: Record<"kimi-code" | "codex" | "hermes" | "claude", Overlay
       "tmp",
     ]),
     excludePatterns: COMMON_STATE_EXCLUDE_PATTERNS,
+    pruneHostTokenFiles: ["auth.json", "credentials.json", "oauth.json", "token.json"],
   },
   codex: {
     envVar: "CODEX_HOME",
@@ -257,6 +261,7 @@ const OVERLAY_SPECS: Record<"kimi-code" | "codex" | "hermes" | "claude", Overlay
       /^\.codex-global-state/i,
       /^state_\d+\.sqlite/i,
     ],
+    pruneHostTokenFiles: ["auth.json", "credentials.json"],
   },
   hermes: {
     envVar: "HERMES_HOME",
@@ -277,6 +282,7 @@ const OVERLAY_SPECS: Record<"kimi-code" | "codex" | "hermes" | "claude", Overlay
       /^state\.db/i,
       /^kanban\.db/i,
     ],
+    pruneHostTokenFiles: ["auth.json", "credentials.json", ".env"],
   },
   claude: {
     envVar: "CLAUDE_CONFIG_DIR",
@@ -297,8 +303,226 @@ const OVERLAY_SPECS: Record<"kimi-code" | "codex" | "hermes" | "claude", Overlay
       "tmp",
     ]),
     excludePatterns: COMMON_STATE_EXCLUDE_PATTERNS,
+    pruneHostTokenFiles: [".credentials.json", "credentials.json", "oauth.json"],
   },
 };
+
+const OPENCODE_AUTH_FILES = ["auth.json", "account.json"] as const;
+const MAX_EXACT_BYTE_COMPARE_BYTES = 1024 * 1024;
+
+/**
+ * Single-source host config root resolver shared across isolation, discovery, and integrations.
+ * Respects `HERMES_HOME` / Windows `%LOCALAPPDATA%\hermes`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+ * `KIMI_CODE_HOME`, OpenCode `XDG_DATA_HOME` / Windows `%LOCALAPPDATA%\opencode`, and Antigravity
+ * `~/.gemini`, with a strict self-alias guard falling back to un-isolated user home whenever an
+ * inherited process env var already points inside `harnessStateDir`.
+ */
+export function resolveHostHarnessConfigRoot(
+  family: "hermes" | "codex" | "claude" | "kimi-code" | "opencode" | "antigravity",
+  userHome: string,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  harnessStateDir?: string,
+): string {
+  const isInsideStateDir = (candidate: string): boolean => {
+    if (!harnessStateDir?.trim()) return false;
+    try {
+      const realState = resolveNearestExistingRealpath(harnessStateDir);
+      const realCand = resolveNearestExistingRealpath(candidate);
+      return isSameOrNestedPath(realCand, realState);
+    } catch {
+      return isSameOrNestedPath(candidate, harnessStateDir);
+    }
+  };
+
+  if (family === "hermes") {
+    const resolved = resolveHermesConfigRoot(userHome, baseEnv, platform);
+    if (!isInsideStateDir(resolved)) return resolved;
+    // Inherited isolated HERMES_HOME: fall back to un-isolated user home Hermes root.
+    const cleanEnv = { ...baseEnv };
+    delete cleanEnv.HERMES_HOME;
+    return resolveHermesConfigRoot(userHome, cleanEnv, platform);
+  }
+  if (family === "codex") {
+    const envDir = baseEnv.CODEX_HOME?.trim();
+    if (envDir && !isInsideStateDir(envDir)) return resolve(envDir);
+    return join(userHome, ".codex");
+  }
+  if (family === "claude") {
+    const envDir = baseEnv.CLAUDE_CONFIG_DIR?.trim();
+    if (envDir && !isInsideStateDir(envDir)) return resolve(envDir);
+    return join(userHome, ".claude");
+  }
+  if (family === "kimi-code") {
+    const envDir = baseEnv.KIMI_CODE_HOME?.trim();
+    if (envDir && !isInsideStateDir(envDir)) return resolve(envDir);
+    return join(userHome, ".kimi-code");
+  }
+  if (family === "opencode") {
+    const xdgData = baseEnv.XDG_DATA_HOME?.trim();
+    if (xdgData && !isInsideStateDir(xdgData)) {
+      return join(resolve(xdgData), "opencode");
+    }
+    const defaultPosix = join(userHome, ".local", "share", "opencode");
+    if (platform === "win32") {
+      const winLocal = join(
+        baseEnv.LOCALAPPDATA?.trim() || join(userHome, "AppData", "Local"),
+        "opencode",
+      );
+      if (existsSync(winLocal) || !existsSync(defaultPosix)) {
+        return winLocal;
+      }
+    }
+    return defaultPosix;
+  }
+  return join(userHome, ".gemini");
+}
+
+/**
+ * Universal pre-write / pre-delete safety barrier enforced across ALL 6 isolated overlay families
+ * (`antigravity`, `codex`, `claude`, `kimi-code`, `hermes`, `opencode`) BEFORE any `mkdirSync`,
+ * file copy, or `pruneIfDeletedOnSource` unlink — rejecting symlinks, Windows directory junctions,
+ * root escapes, and realpath overlap with user host config directories.
+ */
+export function assertIsolatedOverlayTargetSafe(opts: {
+  harnessStateRoot: string;
+  targetRoot: string;
+  protectedSourceDirs: readonly string[];
+  targetPath?: string;
+}): void {
+  const stateRoot = resolve(opts.harnessStateRoot);
+  const targetRoot = resolve(opts.targetRoot);
+  assertNoSymlinkSegments(stateRoot, targetRoot);
+  if (opts.targetPath) {
+    assertNoSymlinkSegments(stateRoot, resolve(opts.targetPath));
+  }
+  const realTarget = resolveNearestExistingRealpath(opts.targetPath ?? targetRoot);
+  const realState = resolveNearestExistingRealpath(stateRoot);
+  if (!isSameOrNestedPath(realTarget, realState)) {
+    throw new Error(
+      `Refusing isolated overlay target "${opts.targetPath ?? targetRoot}" whose realpath escapes "${stateRoot}"`,
+    );
+  }
+  for (const srcDir of opts.protectedSourceDirs) {
+    if (!srcDir?.trim()) continue;
+    const realSrc = resolveNearestExistingRealpath(srcDir);
+    if (isSameOrNestedPath(realTarget, realSrc) || isSameOrNestedPath(realSrc, realTarget)) {
+      throw new Error(
+        `Refusing isolated overlay target "${opts.targetPath ?? targetRoot}" that aliases protected source directory "${srcDir}"`,
+      );
+    }
+  }
+}
+
+/**
+ * Atomic, byte-accurate credential/config file synchronizer eliminating 1s mtime fuzz:
+ * - Files <= 1 MiB compare exact bytes (`Buffer.compare`), so same-second credential swaps ALWAYS sync immediately!
+ * - Files > 1 MiB compare exact `size` and exact `mtimeMs`.
+ * - Writes via unique temp file + `renameSync` (never truncating or partially writing live token files).
+ * - Refuses symlink/junction destinations strictly.
+ */
+export function syncOverlayFileIfChanged(
+  srcPath: string,
+  dstPath: string,
+  safety?: {
+    harnessStateRoot: string;
+    targetRoot: string;
+    protectedSourceDirs: readonly string[];
+  },
+): boolean {
+  if (!existsSync(srcPath)) return false;
+  if (safety) {
+    assertIsolatedOverlayTargetSafe({
+      harnessStateRoot: safety.harnessStateRoot,
+      targetRoot: safety.targetRoot,
+      protectedSourceDirs: safety.protectedSourceDirs,
+      targetPath: dstPath,
+    });
+  }
+  let srcStat;
+  try {
+    srcStat = statSync(srcPath);
+    if (!srcStat.isFile()) return false;
+  } catch {
+    return false;
+  }
+
+  let needsCopy = true;
+  try {
+    const dstLstat = lstatSync(dstPath);
+    if (dstLstat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink destination "${dstPath}" during overlay sync`);
+    }
+    if (dstLstat.isFile() && dstLstat.size === srcStat.size) {
+      if (srcStat.size <= MAX_EXACT_BYTE_COMPARE_BYTES) {
+        const srcBuf = readFileSync(srcPath);
+        const dstBuf = readFileSync(dstPath);
+        if (Buffer.compare(srcBuf, dstBuf) === 0) {
+          needsCopy = false;
+        }
+      } else if (dstLstat.mtimeMs === srcStat.mtimeMs) {
+        needsCopy = false;
+      }
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") {
+      if (err instanceof Error && err.message.startsWith("Refusing symlink")) {
+        throw err;
+      }
+      // Fall through to rewrite unreadable destination cleanly.
+    }
+  }
+
+  if (!needsCopy) return false;
+  mkdirSync(dirname(dstPath), { recursive: true });
+  const tmpPath = `${dstPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    copyFileSync(srcPath, tmpPath);
+    utimesSync(tmpPath, srcStat.atime, srcStat.mtime);
+    renameSync(tmpPath, dstPath);
+    return true;
+  } catch {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup failure.
+    }
+    return false;
+  }
+}
+
+/**
+ * Safely prunes a stale isolated copy of an explicit host-owned token file ONLY when
+ * `assertIsolatedOverlayTargetSafe` passes, the host source directory exists, the host source file
+ * was removed, and the isolated target is a non-symlink regular file.
+ */
+function pruneIfDeletedOnSource(opts: {
+  sourceDir: string;
+  srcPath: string;
+  dstPath: string;
+  safety: {
+    harnessStateRoot: string;
+    targetRoot: string;
+    protectedSourceDirs: readonly string[];
+  };
+}): boolean {
+  assertIsolatedOverlayTargetSafe({
+    ...opts.safety,
+    targetPath: opts.dstPath,
+  });
+  if (!existsSync(opts.sourceDir) || existsSync(opts.srcPath) || !existsSync(opts.dstPath)) {
+    return false;
+  }
+  try {
+    const st = lstatSync(opts.dstPath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    unlinkSync(opts.dstPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isExcludedOverlayEntry(
   name: string,
@@ -313,19 +537,29 @@ function isExcludedOverlayEntry(
 /**
  * Maintains a read-only config/credential overlay under `targetDir` while keeping all
  * session databases, history files, and workspace indexes completely private to `targetDir`.
- * - Directories use Windows junctions / POSIX dir symlinks (zero elevation, zero duplication).
- * - Files use mtime/size-checked copies so child processes can never mutate host config files.
+ * Enforces universal junction/symlink safety before ANY directory creation, copy, or token prune,
+ * and uses atomic byte-accurate file sync so same-second token refreshes propagate immediately.
  */
 export function syncIsolatedHarnessOverlay(opts: {
   sourceDir: string;
   targetDir: string;
+  harnessStateRoot?: string;
   excludeNames: ReadonlySet<string>;
   excludePatterns: readonly RegExp[];
+  pruneHostTokenFiles?: readonly string[];
   platform?: NodeJS.Platform;
 }): void {
   const platform = opts.platform ?? process.platform;
   const sourceRoot = resolve(opts.sourceDir);
   const targetRoot = resolve(opts.targetDir);
+  const safety = {
+    harnessStateRoot: resolve(opts.harnessStateRoot ?? dirname(targetRoot)),
+    targetRoot,
+    protectedSourceDirs: [sourceRoot],
+  };
+
+  // Pre-write safety check MUST execute BEFORE `mkdirSync(targetRoot)` or any copy/prune!
+  assertIsolatedOverlayTargetSafe(safety);
   mkdirSync(targetRoot, { recursive: true });
   if (!existsSync(sourceRoot)) return;
 
@@ -380,37 +614,25 @@ export function syncIsolatedHarnessOverlay(opts: {
     }
 
     if (srcStat.isFile()) {
-      let needsCopy = true;
       try {
-        const dstLstat = lstatSync(dstPath);
-        if (dstLstat.isSymbolicLink()) {
-          unlinkSync(dstPath);
-        } else if (
-          dstLstat.isFile() &&
-          dstLstat.size === srcStat.size &&
-          Math.abs(dstLstat.mtimeMs - srcStat.mtimeMs) < 1_000
-        ) {
-          needsCopy = false;
+        syncOverlayFileIfChanged(srcPath, dstPath, safety);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Refusing")) {
+          throw err;
         }
-      } catch {
-        // dstPath does not exist yet.
-      }
-      if (needsCopy) {
-        const tmpPath = `${dstPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
-        try {
-          copyFileSync(srcPath, tmpPath);
-          utimesSync(tmpPath, srcStat.atime, srcStat.mtime);
-          renameSync(tmpPath, dstPath);
-        } catch {
-          try {
-            if (existsSync(tmpPath)) unlinkSync(tmpPath);
-          } catch {
-            // Ignore temp cleanup failure.
-          }
-          // Skip transient locked/concurrently replaced files cleanly.
-        }
+        // Skip transient locked files cleanly.
       }
     }
+  }
+
+  // Safely prune isolated copies of explicit host-owned token filenames when removed from host source dir.
+  for (const tokenFile of opts.pruneHostTokenFiles ?? []) {
+    pruneIfDeletedOnSource({
+      sourceDir: sourceRoot,
+      srcPath: join(sourceRoot, tokenFile),
+      dstPath: join(targetRoot, tokenFile),
+      safety,
+    });
   }
 
   // Prune stale symlinks/junctions whose source directory disappeared.
@@ -487,45 +709,34 @@ export const ANTIGRAVITY_ISOLATED_APP_DATA_NAME = "antigravity-plexus";
 const ANTIGRAVITY_GEMINI_AUTH_FILES = [
   "google_accounts.json",
   "installation_id",
+  "jetski-standalone-oauth-token",
+  "oauth_creds.json",
   "settings.json",
 ] as const;
 
-const ANTIGRAVITY_APP_AUTH_SOURCES = [
-  { subdir: "antigravity-acp", files: ["acp_token.json", "settings.json"] },
-  { subdir: "antigravity-cli", files: ["antigravity-oauth-token", "settings.json"] },
+const ANTIGRAVITY_GEMINI_PRUNE_TOKEN_FILES = [
+  "google_accounts.json",
+  "jetski-standalone-oauth-token",
+  "oauth_creds.json",
 ] as const;
 
-function copyFileIfChanged(srcPath: string, dstPath: string): void {
-  if (!existsSync(srcPath)) return;
-  try {
-    const srcStat = statSync(srcPath);
-    if (!srcStat.isFile()) return;
-    let needsCopy = true;
-    try {
-      const dstStat = lstatSync(dstPath);
-      if (dstStat.isSymbolicLink()) {
-        // Refuse to overwrite or follow symlink destinations during auth overlay sync.
-        return;
-      }
-      if (
-        dstStat.isFile() &&
-        dstStat.size === srcStat.size &&
-        Math.abs(dstStat.mtimeMs - srcStat.mtimeMs) < 1_000
-      ) {
-        needsCopy = false;
-      }
-    } catch {
-      // Destination does not exist yet.
-    }
-    if (needsCopy) {
-      mkdirSync(dirname(dstPath), { recursive: true });
-      copyFileSync(srcPath, dstPath);
-      utimesSync(dstPath, srcStat.atime, srcStat.mtime);
-    }
-  } catch {
-    // Skip transient locked/missing auth files cleanly.
-  }
-}
+const ANTIGRAVITY_APP_AUTH_SOURCES = [
+  {
+    subdir: "antigravity-acp",
+    files: ["acp_token.json", "settings.json"],
+    pruneFiles: ["acp_token.json"],
+  },
+  {
+    subdir: "antigravity-cli",
+    files: [
+      "antigravity-oauth-token",
+      "antigravity-oauth-token-unified",
+      "installation_id",
+      "settings.json",
+    ],
+    pruneFiles: ["antigravity-oauth-token", "antigravity-oauth-token-unified"],
+  },
+] as const;
 
 function isSameOrNestedPath(child: string, parent: string): boolean {
   const normChild =
@@ -673,22 +884,57 @@ export function ensureAntigravityIsolatedOverlay(opts: {
   appDataDirName: string;
 } {
   const paths = resolveAntigravityIsolatedOverlayPaths(opts);
-  // Pre-write safety check MUST run BEFORE any mkdirSync or auth file copy (G2-R2-02).
+  // Pre-write safety check MUST run BEFORE any mkdirSync or auth file copy.
   assertAntigravityOverlayPathsSafe(paths);
 
   mkdirSync(paths.isolatedBrainDir, { recursive: true });
 
+  const protectedDirs = [
+    paths.sourceGeminiDir,
+    join(paths.sourceGeminiDir, "antigravity"),
+    join(paths.sourceGeminiDir, "antigravity-cli"),
+    join(paths.sourceGeminiDir, "antigravity-acp"),
+  ];
+  const geminiSafety = {
+    harnessStateRoot: paths.harnessStateRoot,
+    targetRoot: paths.isolatedGeminiDir,
+    protectedSourceDirs: protectedDirs,
+  };
+  const appSafety = {
+    harnessStateRoot: paths.harnessStateRoot,
+    targetRoot: paths.isolatedAppDataDir,
+    protectedSourceDirs: protectedDirs,
+  };
+
   for (const fileName of ANTIGRAVITY_GEMINI_AUTH_FILES) {
-    copyFileIfChanged(
+    syncOverlayFileIfChanged(
       join(paths.sourceGeminiDir, fileName),
       join(paths.isolatedGeminiDir, fileName),
+      geminiSafety,
     );
   }
+  for (const tokenName of ANTIGRAVITY_GEMINI_PRUNE_TOKEN_FILES) {
+    pruneIfDeletedOnSource({
+      sourceDir: paths.sourceGeminiDir,
+      srcPath: join(paths.sourceGeminiDir, tokenName),
+      dstPath: join(paths.isolatedGeminiDir, tokenName),
+      safety: geminiSafety,
+    });
+  }
   for (const src of ANTIGRAVITY_APP_AUTH_SOURCES) {
+    const srcSubdir = join(paths.sourceGeminiDir, src.subdir);
     for (const fileName of src.files) {
       const dstPath = join(paths.isolatedAppDataDir, fileName);
       if (fileName === "settings.json" && existsSync(dstPath)) continue;
-      copyFileIfChanged(join(paths.sourceGeminiDir, src.subdir, fileName), dstPath);
+      syncOverlayFileIfChanged(join(srcSubdir, fileName), dstPath, appSafety);
+    }
+    for (const tokenName of src.pruneFiles) {
+      pruneIfDeletedOnSource({
+        sourceDir: srcSubdir,
+        srcPath: join(srcSubdir, tokenName),
+        dstPath: join(paths.isolatedAppDataDir, tokenName),
+        safety: appSafety,
+      });
     }
   }
 
@@ -1093,7 +1339,13 @@ export function resolveHarnessSessionIsolation(
       return { family, kind: "none", args: baseArgs, envOverrides: {} };
     }
     const parsed = parseHermesProfileArgs(baseArgs);
-    const hermesRoot = join(userHome, ".hermes");
+    const hermesRoot = resolveHostHarnessConfigRoot(
+      "hermes",
+      userHome,
+      baseEnv,
+      platform,
+      stateRoot,
+    );
     const activeProfileName = parsed.profileName ?? readHermesActiveProfile(hermesRoot);
     const namedSourceDir =
       activeProfileName && activeProfileName !== "default"
@@ -1108,8 +1360,10 @@ export function resolveHarnessSessionIsolation(
     syncIsolatedHarnessOverlay({
       sourceDir,
       targetDir,
+      harnessStateRoot: stateRoot,
       excludeNames: spec.excludeNames,
       excludePatterns: spec.excludePatterns,
+      pruneHostTokenFiles: spec.pruneHostTokenFiles,
       platform,
     });
     return {
@@ -1128,18 +1382,21 @@ export function resolveHarnessSessionIsolation(
     if (profileEnv[spec.envVar]?.trim()) {
       return { family, kind: "none", args: baseArgs, envOverrides: {} };
     }
-    const sourceDir =
-      family === "kimi-code"
-        ? join(userHome, ".kimi-code")
-        : family === "codex"
-          ? join(userHome, ".codex")
-          : join(userHome, ".claude");
+    const sourceDir = resolveHostHarnessConfigRoot(
+      family,
+      userHome,
+      baseEnv,
+      platform,
+      stateRoot,
+    );
     const targetDir = join(stateRoot, safeId);
     syncIsolatedHarnessOverlay({
       sourceDir,
       targetDir,
+      harnessStateRoot: stateRoot,
       excludeNames: spec.excludeNames,
       excludePatterns: spec.excludePatterns,
+      pruneHostTokenFiles: spec.pruneHostTokenFiles,
       platform,
     });
     return {
@@ -1159,7 +1416,34 @@ export function resolveHarnessSessionIsolation(
     }
     const isolatedStateDir = join(stateRoot, safeId);
     const dataDir = join(isolatedStateDir, "data");
-    mkdirSync(dataDir, { recursive: true });
+    const targetOpencodeDir = join(dataDir, "opencode");
+    const sourceOpencodeDataDir = resolveHostHarnessConfigRoot(
+      "opencode",
+      userHome,
+      baseEnv,
+      platform,
+      stateRoot,
+    );
+    const opencodeSafety = {
+      harnessStateRoot: stateRoot,
+      targetRoot: targetOpencodeDir,
+      protectedSourceDirs: [sourceOpencodeDataDir, join(userHome, ".config", "opencode")],
+    };
+    assertIsolatedOverlayTargetSafe(opencodeSafety);
+    mkdirSync(targetOpencodeDir, { recursive: true });
+    for (const authFile of OPENCODE_AUTH_FILES) {
+      syncOverlayFileIfChanged(
+        join(sourceOpencodeDataDir, authFile),
+        join(targetOpencodeDir, authFile),
+        opencodeSafety,
+      );
+      pruneIfDeletedOnSource({
+        sourceDir: sourceOpencodeDataDir,
+        srcPath: join(sourceOpencodeDataDir, authFile),
+        dstPath: join(targetOpencodeDir, authFile),
+        safety: opencodeSafety,
+      });
+    }
     const envOverrides: Record<string, string> = {
       XDG_DATA_HOME: dataDir,
     };
@@ -1173,7 +1457,7 @@ export function resolveHarnessSessionIsolation(
       envOverrides,
       isolatedStateDir,
       isolatedSessionsDir: dataDir,
-      sourceHomeDir: join(userHome, ".config", "opencode"),
+      sourceHomeDir: sourceOpencodeDataDir,
     };
   }
 
@@ -1708,7 +1992,7 @@ async function runLegacyAntigravityOwnedSessionMigration(
   const userHome = resolveUserHome(baseEnv, opts.userHomeDir);
   const safeId = sanitizePathSegment(opts.harnessId ?? "antigravity", "antigravity");
   // Compute pure overlay paths and enforce ALL symlink/junction/realpath overlap checks
-  // STRICTLY BEFORE `ensureAntigravityIsolatedOverlay()` executes any mkdirSync or file copy (G2-R2-02).
+  // STRICTLY BEFORE `ensureAntigravityIsolatedOverlay` executes any mkdirSync or file copy.
   const overlayPaths = resolveAntigravityIsolatedOverlayPaths({
     harnessStateDir: resolve(opts.harnessStateDir),
     harnessId: safeId,

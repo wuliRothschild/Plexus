@@ -12,7 +12,8 @@ import {
   type OwnerHostKind,
   type PermissionPolicy,
 } from "@plexus/protocol";
-import { resolveHermesConfigRoot } from "../config/host-integrations.js";
+import { resolvePlexusPaths } from "../config/paths.js";
+import { resolveHostHarnessConfigRoot } from "./harness-session-isolation.js";
 
 export interface SessionVisibilityContext {
   /** True when caller authenticated with a scoped child session token rather than the main daemon/UI token. */
@@ -33,6 +34,8 @@ export interface DiscoverNativeSessionsOptions {
   userHomeDir?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  /** Optional Plexus isolated harness state dir used to reject self-referencing env overrides. */
+  harnessStateDir?: string;
   /** Optional visibility boundary applied BEFORE `query` filtering and stats aggregation. */
   visibility?: SessionVisibilityContext;
   activeHostContexts?: ReadonlyArray<{
@@ -351,11 +354,21 @@ function discoverKettuSessions(
 
 function discoverAntigravitySessions(
   userHome: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  harnessStateDir: string | undefined,
   activeMap: ReadonlyMap<string, { projectId?: string; cwd?: string; updatedAt: number }>,
   unbounded: boolean,
 ): SourceDiscoveryResult {
   const byId = new Map<string, NativeHarnessSessionSummary>();
-  const dbPath = join(userHome, ".gemini", "antigravity", "conversation_summaries.db");
+  const geminiRoot = resolveHostHarnessConfigRoot(
+    "antigravity",
+    userHome,
+    env,
+    platform,
+    harnessStateDir,
+  );
+  const dbPath = join(geminiRoot, "antigravity", "conversation_summaries.db");
   let readError: string | undefined;
   let truncated = false;
 
@@ -464,9 +477,11 @@ function discoverAntigravitySessions(
 function discoverCodexSessions(
   userHome: string,
   env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  harnessStateDir: string | undefined,
   unbounded: boolean,
 ): SourceDiscoveryResult {
-  const codexHome = env.CODEX_HOME?.trim() || join(userHome, ".codex");
+  const codexHome = resolveHostHarnessConfigRoot("codex", userHome, env, platform, harnessStateDir);
   const byId = new Map<string, NativeHarnessSessionSummary>();
   const archivedIds = new Set<string>();
   let readError: string | undefined;
@@ -904,8 +919,10 @@ function discoverZCodeSessions(userHome: string, unbounded: boolean): SourceDisc
 function discoverKimiCodeSessions(
   userHome: string,
   env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  harnessStateDir: string | undefined,
 ): SourceDiscoveryResult {
-  const kimiHome = env.KIMI_CODE_HOME?.trim() || join(userHome, ".kimi-code");
+  const kimiHome = resolveHostHarnessConfigRoot("kimi-code", userHome, env, platform, harnessStateDir);
   const indexPath = join(kimiHome, "session_index.jsonl");
   if (!existsSync(indexPath)) return { sessions: [], truncated: false };
 
@@ -978,9 +995,10 @@ function discoverHermesSessions(
   userHome: string,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
+  harnessStateDir: string | undefined,
   unbounded: boolean,
 ): SourceDiscoveryResult {
-  const hermesRoot = resolveHermesConfigRoot(userHome, env, platform);
+  const hermesRoot = resolveHostHarnessConfigRoot("hermes", userHome, env, platform, harnessStateDir);
   const candidateDbs: string[] = [join(hermesRoot, "state.db")];
   const profilesDir = join(hermesRoot, "profiles");
   if (existsSync(profilesDir)) {
@@ -1084,8 +1102,10 @@ function discoverHermesSessions(
 function discoverClaudeSessions(
   userHome: string,
   env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  harnessStateDir: string | undefined,
 ): SourceDiscoveryResult {
-  const claudeDir = env.CLAUDE_CONFIG_DIR?.trim() || join(userHome, ".claude");
+  const claudeDir = resolveHostHarnessConfigRoot("claude", userHome, env, platform, harnessStateDir);
   const projectsDir = join(claudeDir, "projects");
   if (!existsSync(projectsDir)) return { sessions: [], truncated: false };
 
@@ -1167,9 +1187,17 @@ function discoverClaudeSessions(
 function discoverOpenCodeSessions(
   userHome: string,
   env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  harnessStateDir: string | undefined,
 ): SourceDiscoveryResult {
-  const xdgData = env.XDG_DATA_HOME?.trim() || join(userHome, ".local", "share");
-  const sessDir = join(xdgData, "opencode", "storage", "session");
+  const openCodeRoot = resolveHostHarnessConfigRoot(
+    "opencode",
+    userHome,
+    env,
+    platform,
+    harnessStateDir,
+  );
+  const sessDir = join(openCodeRoot, "storage", "session");
   if (!existsSync(sessDir)) return { sessions: [], truncated: false };
 
   const out: NativeHarnessSessionSummary[] = [];
@@ -1228,6 +1256,10 @@ export function discoverNativeHarnessSessionsDetailed(
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
   const userHome = resolveUserHome(env, opts.userHomeDir);
+  const harnessStateDir =
+    opts.harnessStateDir?.trim() ||
+    (env.PLEXUS_HOME?.trim() ? resolvePlexusPaths({ plexusHome: env.PLEXUS_HOME.trim(), env }).harnessStateDir : undefined) ||
+    resolvePlexusPaths({ env }).harnessStateDir;
   const filterHarness = opts.harnessId?.trim().toLowerCase();
   const query = opts.query?.trim().toLowerCase();
   const unbounded = opts.unbounded === true;
@@ -1265,10 +1297,13 @@ export function discoverNativeHarnessSessionsDetailed(
     collect("kettu", discoverKettuSessions(userHome, env, platform));
   }
   if (shouldScan("antigravity")) {
-    collect("antigravity", discoverAntigravitySessions(userHome, activeMap, unbounded));
+    collect(
+      "antigravity",
+      discoverAntigravitySessions(userHome, env, platform, harnessStateDir, activeMap, unbounded),
+    );
   }
   if (shouldScan("codex")) {
-    collect("codex", discoverCodexSessions(userHome, env, unbounded));
+    collect("codex", discoverCodexSessions(userHome, env, platform, harnessStateDir, unbounded));
   }
   if (shouldScan("dsh")) {
     collect("dsh", discoverDshSessions(userHome, unbounded));
@@ -1277,16 +1312,16 @@ export function discoverNativeHarnessSessionsDetailed(
     collect("zcode", discoverZCodeSessions(userHome, unbounded));
   }
   if (shouldScan("kimi-code")) {
-    collect("kimi-code", discoverKimiCodeSessions(userHome, env));
+    collect("kimi-code", discoverKimiCodeSessions(userHome, env, platform, harnessStateDir));
   }
   if (shouldScan("hermes")) {
-    collect("hermes", discoverHermesSessions(userHome, env, platform, unbounded));
+    collect("hermes", discoverHermesSessions(userHome, env, platform, harnessStateDir, unbounded));
   }
   if (shouldScan("claude")) {
-    collect("claude", discoverClaudeSessions(userHome, env));
+    collect("claude", discoverClaudeSessions(userHome, env, platform, harnessStateDir));
   }
   if (shouldScan("opencode")) {
-    collect("opencode", discoverOpenCodeSessions(userHome, env));
+    collect("opencode", discoverOpenCodeSessions(userHome, env, platform, harnessStateDir));
   }
 
   // Apply visibility projection strictly BEFORE `query` search so redacted content cannot be searched.
@@ -1364,14 +1399,26 @@ export function discoverNativeHarnessSessions(
   return discoverNativeHarnessSessionsDetailed(opts).sessions;
 }
 
-function extractTextFromJsonPayload(rawJson: unknown, preferredKeys: readonly string[]): string | undefined {
-  if (typeof rawJson !== "string" || !rawJson.trim()) return undefined;
+function extractRawTextFromJsonPayload(
+  rawJson: unknown,
+  preferredKeys: readonly string[],
+): { text?: string; id?: string; complete?: boolean; createdAt?: number } {
+  if (typeof rawJson !== "string" || !rawJson.trim()) return {};
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    const id = typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : undefined;
+    const createdAt =
+      typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)
+        ? parsed.createdAt
+        : typeof parsed.timestamp === "number" && Number.isFinite(parsed.timestamp)
+          ? parsed.timestamp
+          : undefined;
+    const isStreaming = parsed.streaming === true || parsed.inProgress === true || parsed.status === "streaming";
+    const complete = !isStreaming;
     for (const key of preferredKeys) {
       const val = parsed[key];
-      if (typeof val === "string" && val.trim()) {
-        return normalizePreviewText(val, 2_400);
+      if (typeof val === "string" && val.length > 0) {
+        return { text: val, ...(id ? { id } : {}), complete, ...(createdAt !== undefined ? { createdAt } : {}) };
       }
       if (Array.isArray(val)) {
         const joined = val
@@ -1382,15 +1429,307 @@ function extractTextFromJsonPayload(rawJson: unknown, preferredKeys: readonly st
             }
             return "";
           })
-          .filter(Boolean)
+          .filter((p) => p.length > 0)
           .join("\n");
-        if (joined.trim()) return normalizePreviewText(joined, 2_400);
+        if (joined.length > 0) {
+          return { text: joined, ...(id ? { id } : {}), complete, ...(createdAt !== undefined ? { createdAt } : {}) };
+        }
       }
     }
+    return { ...(id ? { id } : {}), complete, ...(createdAt !== undefined ? { createdAt } : {}) };
   } catch {
-    // Ignore non-JSON payloads.
+    return {};
   }
-  return undefined;
+}
+
+export interface ExternalTranscriptTurnEntry {
+  readonly pos: number;
+  readonly kind: "user" | "agent";
+  readonly text: string;
+  readonly complete: boolean;
+  readonly id?: string;
+  readonly createdAt?: number;
+}
+
+export interface ReadExternalTranscriptResult {
+  readonly available: boolean;
+  readonly entries: ExternalTranscriptTurnEntry[];
+  readonly totalUserCount: number;
+  readonly maxPos: number;
+  readonly readError?: string;
+}
+
+/**
+ * Shared strictly read-only Kettu `threads.db` turn reader.
+ * Reused by BOTH bounded UI previews (`readHostSessionPreview`) AND un-truncated Bridge external
+ * settlement (`BridgeService`) so Kettu turn text is never truncated through `sessions.json`.
+ */
+export function readKettuThreadTurns(opts: {
+  sessionId: string;
+  afterPos?: number;
+  userHomeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  threadsDbPathOverride?: string;
+  throwOnError?: boolean;
+}): ReadExternalTranscriptResult {
+  const sid = opts.sessionId.trim();
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const userHome = resolveUserHome(env, opts.userHomeDir);
+  const threadsDbPath =
+    opts.threadsDbPathOverride?.trim() ||
+    join(resolveKettuStateDir(userHome, env, platform), "threads.db");
+
+  if (!sid || !existsSync(threadsDbPath)) {
+    return { available: false, entries: [], totalUserCount: 0, maxPos: 0 };
+  }
+
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(threadsDbPath, { readOnly: true });
+    const countRow = db
+      .prepare(`SELECT COUNT(*) AS cnt, COALESCE(MAX(pos), 0) AS max_pos FROM entries WHERE session_id = ? AND kind IN ('user', 'agent')`)
+      .get(sid) as { cnt?: number; max_pos?: number } | undefined;
+    const userCountRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM entries WHERE session_id = ? AND kind = 'user'`)
+      .get(sid) as { cnt?: number } | undefined;
+    const totalUserCount =
+      typeof userCountRow?.cnt === "number" && Number.isFinite(userCountRow.cnt)
+        ? Math.max(0, Math.floor(userCountRow.cnt))
+        : 0;
+    const maxPos =
+      typeof countRow?.max_pos === "number" && Number.isFinite(countRow.max_pos)
+        ? Math.max(0, Math.floor(countRow.max_pos))
+        : 0;
+
+    const rows =
+      opts.afterPos !== undefined
+        ? (db
+            .prepare(
+              `SELECT pos, kind, json FROM entries
+               WHERE session_id = ? AND kind IN ('user', 'agent') AND pos > ?
+               ORDER BY pos ASC`,
+            )
+            .all(sid, opts.afterPos) as Array<{ pos: number; kind: string; json: string | null }>)
+        : (db
+            .prepare(
+              `SELECT pos, kind, json FROM entries
+               WHERE session_id = ? AND kind IN ('user', 'agent')
+               ORDER BY pos ASC`,
+            )
+            .all(sid) as Array<{ pos: number; kind: string; json: string | null }>);
+
+    const entries: ExternalTranscriptTurnEntry[] = [];
+    for (const row of rows) {
+      const kind = row.kind === "user" ? "user" : row.kind === "agent" ? "agent" : undefined;
+      if (!kind) continue;
+      const extracted = extractRawTextFromJsonPayload(
+        row.json,
+        kind === "user" ? ["content", "text", "prompt"] : ["markdown", "content", "text"],
+      );
+      if (extracted.text === undefined) continue;
+      entries.push({
+        pos: Number(row.pos),
+        kind,
+        text: extracted.text,
+        complete: extracted.complete !== false,
+        ...(extracted.id ? { id: extracted.id } : {}),
+        ...(extracted.createdAt !== undefined ? { createdAt: extracted.createdAt } : {}),
+      });
+    }
+
+    return {
+      available: true,
+      entries,
+      totalUserCount,
+      maxPos,
+    };
+  } catch (err) {
+    if (opts.throwOnError) throw err;
+    return {
+      available: false,
+      entries: [],
+      totalUserCount: 0,
+      maxPos: 0,
+      readError: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // Ignore close error.
+    }
+  }
+}
+
+/**
+ * Strictly read-only Antigravity `transcript_full.jsonl` / `transcript.jsonl` turn reader
+ * correlating `USER_INPUT` -> completed `PLANNER_RESPONSE` rows for `attached_native` Bridge tasks.
+ */
+export function readAntigravityTranscriptTurns(opts: {
+  sessionId: string;
+  userHomeDir?: string;
+  appDataDir?: string;
+  env?: NodeJS.ProcessEnv;
+  transcriptPathOverride?: string;
+  throwOnError?: boolean;
+}): ReadExternalTranscriptResult {
+  const sid = opts.sessionId.trim();
+  const env = opts.env ?? process.env;
+  const userHome = resolveUserHome(env, opts.userHomeDir);
+  if (!sid) {
+    return { available: false, entries: [], totalUserCount: 0, maxPos: 0 };
+  }
+
+  const baseAppData = opts.appDataDir?.trim() || join(userHome, ".gemini", "antigravity");
+  const logsDir = join(baseAppData, "brain", sid, ".system_generated", "logs");
+  const candidatePath =
+    opts.transcriptPathOverride?.trim() ||
+    (existsSync(join(logsDir, "transcript_full.jsonl"))
+      ? join(logsDir, "transcript_full.jsonl")
+      : join(logsDir, "transcript.jsonl"));
+
+  if (!existsSync(candidatePath)) {
+    return { available: false, entries: [], totalUserCount: 0, maxPos: 0 };
+  }
+
+  try {
+    const raw = readFileSync(candidatePath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    const entries: ExternalTranscriptTurnEntry[] = [];
+    let totalUserCount = 0;
+    let maxPos = 0;
+
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const trimmed = lines[idx]!.trim();
+      if (!trimmed) continue;
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const stepIndex =
+        typeof obj.step_index === "number" && Number.isFinite(obj.step_index)
+          ? Math.floor(obj.step_index)
+          : idx + 1;
+      maxPos = Math.max(maxPos, stepIndex);
+      const type = typeof obj.type === "string" ? obj.type.trim().toUpperCase() : "";
+      const content =
+        typeof obj.content === "string"
+          ? obj.content
+          : typeof obj.text === "string"
+            ? obj.text
+            : "";
+      const createdAt =
+        typeof obj.created_at === "string"
+          ? Date.parse(obj.created_at)
+          : typeof obj.created_at === "number"
+            ? obj.created_at
+            : undefined;
+      const safeCreatedAt =
+        createdAt !== undefined && Number.isFinite(createdAt) ? createdAt : undefined;
+
+      if (type === "USER_INPUT") {
+        totalUserCount += 1;
+        entries.push({
+          pos: stepIndex,
+          kind: "user",
+          text: content,
+          complete: true,
+          ...(safeCreatedAt !== undefined ? { createdAt: safeCreatedAt } : {}),
+        });
+      } else if (type === "PLANNER_RESPONSE") {
+        const statusStr = typeof obj.status === "string" ? obj.status.trim().toUpperCase() : "";
+        const isComplete = statusStr === "DONE" || (statusStr === "" && content.trim().length > 0);
+        if (content.length > 0 || isComplete) {
+          entries.push({
+            pos: stepIndex,
+            kind: "agent",
+            text: content,
+            complete: isComplete && content.trim().length > 0,
+            ...(safeCreatedAt !== undefined ? { createdAt: safeCreatedAt } : {}),
+          });
+        }
+      }
+    }
+
+    return {
+      available: true,
+      entries,
+      totalUserCount,
+      maxPos,
+    };
+  } catch (err) {
+    if (opts.throwOnError) throw err;
+    return {
+      available: false,
+      entries: [],
+      totalUserCount: 0,
+      maxPos: 0,
+      readError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Resolves a unique non-archived Kettu session ID from a native ACP/runtime session ID hint
+ * (`X-Plexus-Native-Session-Id`) strictly read-only from Kettu's `sessions.json`.
+ * Never borrows foreign hosts and returns `undefined` on missing or ambiguous matches.
+ */
+export function resolveKettuSessionByNativeId(
+  nativeSessionId: string,
+  opts: {
+    userHomeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+  } = {},
+): { kettuSessionId: string; cwd?: string; permissionPolicy?: string } | undefined {
+  const target = nativeSessionId.trim();
+  if (!target) return undefined;
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const userHome = resolveUserHome(env, opts.userHomeDir);
+  const sessionsPath = join(resolveKettuStateDir(userHome, env, platform), "sessions.json");
+  if (!existsSync(sessionsPath)) return undefined;
+
+  try {
+    const raw = JSON.parse(readFileSync(sessionsPath, "utf8")) as {
+      sessions?: Array<Record<string, unknown>>;
+    };
+    const list = Array.isArray(raw.sessions) ? raw.sessions : [];
+    const matches: Array<{ kettuSessionId: string; cwd?: string; permissionPolicy?: string }> = [];
+    for (const s of list) {
+      const id = typeof s.id === "string" ? s.id.trim() : "";
+      if (!id) continue;
+      const archivedAt = typeof s.archivedAt === "number" && Number.isFinite(s.archivedAt) ? s.archivedAt : 0;
+      const unarchivedAt =
+        typeof s.unarchivedAt === "number" && Number.isFinite(s.unarchivedAt) ? s.unarchivedAt : 0;
+      if (archivedAt > 0 && !(unarchivedAt > archivedAt)) continue;
+      const acpId = typeof s.acpSessionId === "string" ? s.acpSessionId.trim() : "";
+      const natId = typeof s.nativeSessionId === "string" ? s.nativeSessionId.trim() : "";
+      if (acpId === target || natId === target) {
+        const cwd =
+          typeof s.projectPath === "string" && s.projectPath.trim()
+            ? stripWindowsVerbatimPrefix(s.projectPath.trim())
+            : undefined;
+        const configObj =
+          s.config && typeof s.config === "object" && !Array.isArray(s.config)
+            ? (s.config as Record<string, unknown>)
+            : undefined;
+        const permissionPolicy = mapKettuPermissionPolicy(s.permissionPolicy, configObj?.mode);
+        matches.push({
+          kettuSessionId: id,
+          ...(cwd ? { cwd } : {}),
+          ...(permissionPolicy ? { permissionPolicy } : {}),
+        });
+      }
+    }
+    return matches.length === 1 ? matches[0] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1403,12 +1742,17 @@ export function readHostSessionPreview(opts: {
   userHomeDir?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  harnessStateDir?: string;
 }): HostSessionPreviewResponse {
   const hostKind = normalizeOwnerHostKind(opts.hostKind) ?? "unknown";
   const sid = opts.sessionId.trim();
   const env = opts.env ?? process.env;
   const platform = opts.platform ?? process.platform;
   const userHome = resolveUserHome(env, opts.userHomeDir);
+  const harnessStateDir =
+    opts.harnessStateDir?.trim() ||
+    (env.PLEXUS_HOME?.trim() ? resolvePlexusPaths({ plexusHome: env.PLEXUS_HOME.trim(), env }).harnessStateDir : undefined) ||
+    resolvePlexusPaths({ env }).harnessStateDir;
 
   if (!sid) {
     return { hostKind, sessionId: sid, available: false, reason: "missing_session_id" };
@@ -1423,52 +1767,20 @@ export function readHostSessionPreview(opts: {
     let lastReplyPreview = metaHit?.lastReplyPreview;
     let turnCount = metaHit?.turnCount;
     const threadsDbPath = join(stateDir, "threads.db");
-    if (existsSync(threadsDbPath)) {
-      let db: DatabaseSync | undefined;
-      try {
-        db = new DatabaseSync(threadsDbPath, { readOnly: true });
-        const firstUserRow = db
-          .prepare(
-            `SELECT json FROM entries
-             WHERE session_id = ? AND kind = 'user'
-             ORDER BY pos ASC LIMIT 1`,
-          )
-          .get(sid) as { json?: string } | undefined;
-        const lastAgentRow = db
-          .prepare(
-            `SELECT json FROM entries
-             WHERE session_id = ? AND kind = 'agent'
-             ORDER BY pos DESC LIMIT 1`,
-          )
-          .get(sid) as { json?: string } | undefined;
-        const countRow = db
-          .prepare(`SELECT COUNT(*) AS cnt FROM entries WHERE session_id = ? AND kind = 'user'`)
-          .get(sid) as { cnt?: number } | undefined;
-
-        const extractedFirst = extractTextFromJsonPayload(firstUserRow?.json, [
-          "content",
-          "text",
-          "prompt",
-        ]);
-        const extractedLast = extractTextFromJsonPayload(lastAgentRow?.json, [
-          "markdown",
-          "content",
-          "text",
-        ]);
-        if (extractedFirst) firstPrompt = extractedFirst;
-        if (extractedLast) lastReplyPreview = extractedLast;
-        if (typeof countRow?.cnt === "number" && Number.isFinite(countRow.cnt)) {
-          turnCount = Math.max(0, Math.floor(countRow.cnt));
-        }
-      } catch {
-        // Keep metadata from sessions.json if threads.db is busy/unavailable.
-      } finally {
-        try {
-          db?.close();
-        } catch {
-          // Ignore close error.
-        }
-      }
+    const threadTurns = readKettuThreadTurns({
+      sessionId: sid,
+      userHomeDir: userHome,
+      env,
+      platform,
+    });
+    if (threadTurns.available) {
+      const firstUser = threadTurns.entries.find((e) => e.kind === "user" && e.text.trim().length > 0);
+      const lastAgent = [...threadTurns.entries]
+        .reverse()
+        .find((e) => e.kind === "agent" && e.text.trim().length > 0);
+      if (firstUser) firstPrompt = normalizePreviewText(firstUser.text, 2_400);
+      if (lastAgent) lastReplyPreview = normalizePreviewText(lastAgent.text, 2_400);
+      turnCount = threadTurns.totalUserCount;
     }
     const available = Boolean(metaHit || firstPrompt || lastReplyPreview || turnCount !== undefined);
     return {
@@ -1488,7 +1800,13 @@ export function readHostSessionPreview(opts: {
   }
 
   if (hostKind === "claude") {
-    const claudeDir = env.CLAUDE_CONFIG_DIR?.trim() || join(userHome, ".claude");
+    const claudeDir = resolveHostHarnessConfigRoot(
+      "claude",
+      userHome,
+      env,
+      platform,
+      opts.harnessStateDir,
+    );
     const projectsDir = join(claudeDir, "projects");
     if (existsSync(projectsDir)) {
       try {
@@ -1567,6 +1885,7 @@ export function readHostSessionPreview(opts: {
     userHomeDir: userHome,
     env,
     platform,
+    ...(opts.harnessStateDir ? { harnessStateDir: opts.harnessStateDir } : {}),
   });
   const hit = detailed.sessions.find((s) => s.nativeSessionId === sid);
   if (!hit) {

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -15,12 +15,14 @@ afterEach(async () => {
   }
 });
 
-function writeMockZCodeAppServerScript(dir: string): string {
+function writeMockZCodeAppServerScript(dir: string, closeCountFile?: string): string {
   const scriptPath = join(dir, "mock-zcode-app-server.mjs");
   writeFileSync(
     scriptPath,
     `
+import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+const closeCountFile = ${JSON.stringify(closeCountFile ?? "")};
 const rl = createInterface({ input: process.stdin });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 
@@ -102,6 +104,11 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "session/close") {
+    if (closeCountFile) {
+      let cur = 0;
+      try { cur = Number(readFileSync(closeCountFile, "utf8").trim()) || 0; } catch {}
+      writeFileSync(closeCountFile, String(cur + 1), "utf8");
+    }
     send({ id: msg.id, result: { closed: true } });
   }
 });
@@ -119,7 +126,8 @@ describe("ZCodeAppServerHarnessAdapter (native app-server --stdio)", () => {
     mkdirSync(repoDir, { recursive: true });
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
-    const scriptPath = writeMockZCodeAppServerScript(dir);
+    const closeCountFile = join(dir, "zcode-close-count.txt");
+    const scriptPath = writeMockZCodeAppServerScript(dir, closeCountFile);
     const profile = {
       id: "zcode",
       displayName: "ZCode",
@@ -173,6 +181,11 @@ describe("ZCodeAppServerHarnessAdapter (native app-server --stdio)", () => {
       permDecision: "allow",
     });
     expect((settlement.artifact as { promptLen: number }).promptLen).toBeGreaterThan(0);
+
+    // R18-N01 (G2-R18-N01): Graceful session/close RPC must actually reach the live ZCode child on teardown.
+    await daemon.stop();
+    expect(existsSync(closeCountFile)).toBe(true);
+    expect(Number(readFileSync(closeCountFile, "utf8").trim())).toBeGreaterThanOrEqual(1);
   });
 
   it("resolves options.reasoningLevel from builtin wildcard rules, personal explicit rules, and $level suffixes", () => {

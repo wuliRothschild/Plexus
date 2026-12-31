@@ -183,7 +183,7 @@ impl ManagedDaemon {
 
     /// Gracefully asks PlexusDaemon to shut down ONLY when idle (`POST /api/shutdown?ifIdle=1`).
     /// If workflows, bridge subagents, or standalone session turns are active (`deferred: true`),
-    /// detaches cleanly without killing the daemon so background work continues uninterrupted (P1-22).
+    /// detaches cleanly without killing the daemon so background work continues uninterrupted.
     pub fn shutdown_all(&self, home: &Path) {
         let lock_info = read_lock_and_token(home);
         let managed_pid = {

@@ -40,6 +40,8 @@ export {
 export {
   HOST_WAKEUP_EVENT_KINDS,
   HOST_WAKEUP_EVENT_KIND_SET,
+  formatBudgetedBridgeReplyWakeup,
+  formatBudgetedGroupWakeup,
   formatParentInteractionWakePrompt,
   formatWorkflowWakeupMessage,
 } from "./wakeup-formatter.js";

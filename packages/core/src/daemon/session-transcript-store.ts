@@ -945,6 +945,7 @@ export class SessionTranscriptStore {
         turnIndex: number;
         entry: Extract<SessionTranscriptEntry, { kind: "user_message" }>;
         removedSeqs: number[];
+        awaitingFullPromptDelivery: boolean;
       }
     | undefined {
     const result = this.db.transaction(() => {
@@ -1034,8 +1035,79 @@ export class SessionTranscriptStore {
           turnIndex: result.turnIndex,
           entry: result.entry,
           removedSeqs: result.removedSeqs,
+          awaitingFullPromptDelivery: result.entry.awaitingFullPromptDelivery === true,
         }
       : undefined;
+  }
+
+  /**
+   * Transactionally updates `awaitingFullPromptDelivery` on the canonical `user_message` row
+   * identified by `opts.entrySeq` / `opts.entryId` (or earliest `seq ASC` for `(sessionId, turnIndex)`
+   * so same-turn steer rows never diverge from `lookupLastUnansweredUserTurn`).
+   */
+  setUserMessageAwaitingFullPromptDelivery(
+    sessionId: string,
+    turnIndex: number,
+    awaiting: boolean,
+    opts?: { entrySeq?: number; entryId?: string },
+  ): boolean {
+    return this.db.transaction(() => {
+      const row =
+        opts?.entrySeq !== undefined
+          ? (this.db
+              .prepare(
+                `SELECT seq, id, session_id, turn_index, kind, payload_json, created_at
+                 FROM plexus_session_events
+                 WHERE session_id = ? AND seq = ? AND kind = 'user_message'
+                 LIMIT 1`,
+              )
+              .get(sessionId, opts.entrySeq) as RawTranscriptRow | undefined)
+          : opts?.entryId
+            ? (this.db
+                .prepare(
+                  `SELECT seq, id, session_id, turn_index, kind, payload_json, created_at
+                   FROM plexus_session_events
+                   WHERE session_id = ? AND id = ? AND kind = 'user_message'
+                   LIMIT 1`,
+                )
+                .get(sessionId, opts.entryId) as RawTranscriptRow | undefined)
+            : (this.db
+                .prepare(
+                  `SELECT seq, id, session_id, turn_index, kind, payload_json, created_at
+                   FROM plexus_session_events
+                   WHERE session_id = ? AND turn_index = ? AND kind = 'user_message'
+                   ORDER BY seq ASC
+                   LIMIT 1`,
+                )
+                .get(sessionId, turnIndex) as RawTranscriptRow | undefined);
+      if (!row) return false;
+      const prevBody = JSON.parse(row.payload_json) as Record<string, unknown>;
+      const nextBody: Record<string, unknown> = { ...prevBody };
+      if (awaiting) {
+        nextBody.awaitingFullPromptDelivery = true;
+      } else {
+        delete nextBody.awaitingFullPromptDelivery;
+      }
+      const { _privateBusRedacted: _droppedFlag, ...parseableBody } = nextBody;
+      SessionTranscriptEntrySchema.parse({
+        ...parseableBody,
+        id: row.id,
+        seq: Number(row.seq),
+        sessionId: row.session_id,
+        kind: "user_message",
+        timestamp:
+          typeof parseableBody.timestamp === "number" && Number.isFinite(parseableBody.timestamp)
+            ? parseableBody.timestamp
+            : Number(row.created_at),
+        ...(row.turn_index !== null ? { turnIndex: Number(row.turn_index) } : {}),
+      });
+      this.db.run(
+        `UPDATE plexus_session_events SET payload_json = ? WHERE seq = ?`,
+        JSON.stringify(nextBody),
+        row.seq,
+      );
+      return true;
+    });
   }
 
   list(sessionId: string, opts: { afterSeq?: number; limit?: number } = {}): SessionTranscriptEntry[] {
@@ -1074,6 +1146,112 @@ export class SessionTranscriptStore {
     }
 
     return this.synthesizeLegacyBusTranscript(sessionId, opts.afterSeq, opts.limit);
+  }
+
+  /**
+   * Returns true iff `turnIndex` on `sessionId` already has a terminal `turn_status` entry
+   * (`completed`, `failed`, or `cancelled`).
+   */
+  hasTerminalTurnStatus(sessionId: string, turnIndex: number): boolean {
+    if (!Number.isFinite(turnIndex) || turnIndex < 0) return false;
+    const rows = this.db
+      .prepare(
+        `SELECT payload_json FROM plexus_session_events
+         WHERE session_id = ? AND turn_index = ? AND kind = 'turn_status'`,
+      )
+      .all(sessionId, Math.floor(turnIndex)) as Array<{ payload_json: string }>;
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json) as { status?: unknown };
+        if (typeof payload.status === "string" && payload.status !== "started") {
+          return true;
+        }
+      } catch {
+        // Ignore malformed turn_status payload.
+      }
+    }
+    return false;
+  }
+
+  /** Returns true iff `sessionId` has at least one transcript entry recorded for `turnIndex`. */
+  hasTurnEntry(sessionId: string, turnIndex: number): boolean {
+    if (!Number.isFinite(turnIndex) || turnIndex < 0) return false;
+    const hit = this.db
+      .prepare(`SELECT 1 FROM plexus_session_events WHERE session_id = ? AND turn_index = ? LIMIT 1`)
+      .get(sessionId, Math.floor(turnIndex));
+    return Boolean(hit);
+  }
+
+  /**
+   * Resolves which logical turn (if any) needs a boot-recovery `turn_status: "cancelled"` boundary.
+   * Uses `preferredTurnIndex` (e.g. Bridge `last_turn_seq`) and logical per-turn termination state
+   * rather than the physical last inserted row, so a late steer appended to an already-completed
+   * earlier turn never overwrites that completed turn or hides the real interrupted turn.
+   */
+  resolveUnterminatedTurnForRecovery(
+    sessionId: string,
+    preferredTurnIndex?: number,
+  ): { shouldAppendCancel: boolean; turnIndex?: number } {
+    const entries = this.list(sessionId);
+    const turnState = new Map<number, { hasAny: boolean; hasTerminal: boolean }>();
+    for (const entry of entries) {
+      if (typeof entry.turnIndex !== "number" || !Number.isFinite(entry.turnIndex) || entry.turnIndex < 0) {
+        continue;
+      }
+      const idx = Math.floor(entry.turnIndex);
+      let state = turnState.get(idx);
+      if (!state) {
+        state = { hasAny: true, hasTerminal: false };
+        turnState.set(idx, state);
+      }
+      if (entry.kind === "turn_status" && "status" in entry && entry.status !== "started") {
+        state.hasTerminal = true;
+      }
+    }
+
+    const highestUnterminated = (minExclusive?: number): number | undefined => {
+      let best: number | undefined;
+      for (const [idx, st] of turnState.entries()) {
+        if (st.hasTerminal) continue;
+        if (minExclusive !== undefined && idx <= minExclusive) continue;
+        if (best === undefined || idx > best) best = idx;
+      }
+      return best;
+    };
+
+    if (
+      preferredTurnIndex !== undefined &&
+      Number.isFinite(preferredTurnIndex) &&
+      preferredTurnIndex > 0
+    ) {
+      const pref = Math.floor(preferredTurnIndex);
+      const prefState = turnState.get(pref);
+      if (prefState) {
+        if (!prefState.hasTerminal) {
+          return { shouldAppendCancel: true, turnIndex: pref };
+        }
+        const nextUnterm = highestUnterminated(pref);
+        return nextUnterm !== undefined
+          ? { shouldAppendCancel: true, turnIndex: nextUnterm }
+          : { shouldAppendCancel: false };
+      }
+      const anyUnterm = highestUnterminated();
+      return anyUnterm !== undefined
+        ? { shouldAppendCancel: true, turnIndex: anyUnterm }
+        : { shouldAppendCancel: true, turnIndex: pref };
+    }
+
+    if (turnState.size > 0) {
+      const anyUnterm = highestUnterminated();
+      return anyUnterm !== undefined
+        ? { shouldAppendCancel: true, turnIndex: anyUnterm }
+        : { shouldAppendCancel: false };
+    }
+
+    const last = entries[entries.length - 1];
+    return {
+      shouldAppendCancel: Boolean(last && (last.kind !== "turn_status" || last.status === "started")),
+    };
   }
 
   private synthesizeLegacyBusTranscript(

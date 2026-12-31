@@ -18,7 +18,7 @@ Coordinate existing native Agent Harness sessions in one persistent room backed 
 
 1. Call `discover_native` to inspect available native sessions read-only before creating a group or adding members.
 2. Call `create` with native `members` (auto-binds a dedicated Kanban board unless `boardId` is provided), or attach additional sessions with `add_member` / `join`.
-3. Coordinate via `post`, `read`, `wait`, `channel` (`create`, `subscribe`, `unsubscribe`, `archive`), and `dispatch_card` (claims a board card and wakes the assigned member).
+3. Coordinate via `post`, `read` (supports `seq` + `bodyOffset`/`bodyLimit` for paginated continuation of long messages), `wait`, `channel` (`create`, `subscribe`, `unsubscribe`, `archive`), and `dispatch_card` (claims a board card and wakes the assigned member).
 4. After receiving a `<plexus-group-message>` wakeup, complete the work using native capabilities, update shared Kanban cards if relevant, and report back with `post` (`fromKind: "member"`, `fromAlias: "<your-alias>"`).
 
 ## Tool & CLI Reference

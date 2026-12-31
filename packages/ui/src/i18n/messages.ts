@@ -310,6 +310,8 @@ export interface PlexusMessages {
     ownerSearchPlaceholder: string;
     ownerScopeAllDirs: string;
     ownerScopeCurrentDir: string;
+    ownerExpandAllFolders: string;
+    ownerCollapseAllFolders: string;
     ownerDirectoryAllOption: string;
     ownerFilterAll: string;
     ownerBridgeOnline: string;
@@ -576,6 +578,12 @@ export interface PlexusMessages {
     openWorkflowBtn: string;
     resumeWorkflowBtn: string;
     duplicateStandaloneBtn: string;
+    groupManagedBadge: string;
+    groupManagedHint: string;
+    bridgeSubagentBadge: string;
+    subagentCountBadge: string;
+    expandSubagents: string;
+    collapseSubagents: string;
   };
   providers: {
     title: string;
@@ -1108,6 +1116,8 @@ const ZH_CN: PlexusMessages = {
     ownerSearchPlaceholder: "搜索会话标题、项目、模型或工作目录...",
     ownerScopeAllDirs: "全部目录",
     ownerScopeCurrentDir: "仅当前目录",
+    ownerExpandAllFolders: "全部展开",
+    ownerCollapseAllFolders: "全部折叠",
     ownerDirectoryAllOption: "所有项目目录",
     ownerFilterAll: "全部",
     ownerBridgeOnline: "在线",
@@ -1425,6 +1435,12 @@ const ZH_CN: PlexusMessages = {
     openWorkflowBtn: "打开工作流",
     resumeWorkflowBtn: "恢复工作流",
     duplicateStandaloneBtn: "复制为独立会话",
+    groupManagedBadge: "群聊原生镜像",
+    groupManagedHint: "此会话为群聊原生成员的只读镜像。请在对应群聊中管理成员、重命名或移除。",
+    bridgeSubagentBadge: "子代理",
+    subagentCountBadge: "{count} 个子会话",
+    expandSubagents: "展开子会话",
+    collapseSubagents: "折叠子会话",
   },
   providers: {
     title: "模型与运行时",
@@ -1998,6 +2014,8 @@ const EN: PlexusMessages = {
     ownerSearchPlaceholder: "Search session title, project, model, or directory...",
     ownerScopeAllDirs: "All Directories",
     ownerScopeCurrentDir: "Current Directory",
+    ownerExpandAllFolders: "Expand All",
+    ownerCollapseAllFolders: "Collapse All",
     ownerDirectoryAllOption: "All Project Directories",
     ownerFilterAll: "All",
     ownerBridgeOnline: "online",
@@ -2274,6 +2292,12 @@ const EN: PlexusMessages = {
     openWorkflowBtn: "Open Workflow",
     resumeWorkflowBtn: "Resume Workflow",
     duplicateStandaloneBtn: "Duplicate as Standalone",
+    groupManagedBadge: "Group Native Mirror",
+    groupManagedHint: "Read-only mirror managed by its Group room. Rename, switch models, or remove members from the Group room.",
+    bridgeSubagentBadge: "Subagent",
+    subagentCountBadge: "{count} child",
+    expandSubagents: "Expand child sessions",
+    collapseSubagents: "Collapse child sessions",
   },
   providers: {
     title: "Models & Runtimes",

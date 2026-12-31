@@ -304,8 +304,24 @@ export function spawnIsolatedProcess(
   return child;
 }
 
+export class ProcessExitUnconfirmedError extends Error {
+  readonly code = "process_exit_unconfirmed" as const;
+  readonly pid?: number;
+  constructor(pid: number | undefined, timeoutMs: number) {
+    super(
+      `Child process${pid !== undefined ? ` (pid=${pid})` : ""} did not confirm exit within ${timeoutMs}ms`,
+    );
+    this.name = "ProcessExitUnconfirmedError";
+    this.pid = pid;
+  }
+}
+
+function isChildProcessExited(child: ChildProcessWithoutNullStreams): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 function signalProcessGroupOrPid(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-  if (child.exitCode !== null) return;
+  if (isChildProcessExited(child)) return;
   if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
     try {
       process.kill(-child.pid, signal);
@@ -325,30 +341,32 @@ function signalProcessGroupOrPid(child: ChildProcessWithoutNullStreams, signal: 
  * Terminates a child harness and its entire descendant tree without leaving orphan processes:
  * - Windows: invokes `taskkill.exe /PID <pid> /T /F` before direct kill fallback.
  * - POSIX: sends `SIGTERM` to `-pid` (entire process group), escalating to `SIGKILL` after grace.
+ * Rejects with `ProcessExitUnconfirmedError` if the hard deadline expires without positive exit
+ * evidence (`exitCode!== null || signalCode!== null` or `"close"` event).
  */
 export function terminateIsolatedProcessTree(
   child: ChildProcessWithoutNullStreams,
   timeoutMs = 1_500,
-  wasRunningBeforeClose = child.exitCode === null,
+  wasRunningBeforeClose = !isChildProcessExited(child),
 ): Promise<void> {
-  return new Promise<void>((resolveExit) => {
+  return new Promise<void>((resolveExit, rejectExit) => {
     try {
       child.stdin.end();
     } catch {
       // Ignore closed stream.
     }
 
-    if (!wasRunningBeforeClose && child.exitCode !== null) {
+    if (!wasRunningBeforeClose && isChildProcessExited(child)) {
       resolveExit();
       return;
     }
 
-    let childClosed = child.exitCode !== null;
+    let childClosed = isChildProcessExited(child);
     let treeDone = process.platform !== "win32";
     let settled = false;
     let escalateTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const finish = () => {
+    const finishOk = () => {
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
@@ -356,13 +374,29 @@ export function terminateIsolatedProcessTree(
       resolveExit();
     };
 
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (escalateTimer) clearTimeout(escalateTimer);
+      rejectExit(err);
+    };
+
     const maybeDone = () => {
-      if (childClosed && treeDone) finish();
+      if (childClosed && treeDone) finishOk();
     };
 
     const hardTimer = setTimeout(() => {
+      if (childClosed || isChildProcessExited(child)) {
+        finishOk();
+        return;
+      }
       signalProcessGroupOrPid(child, "SIGKILL");
-      finish();
+      if (isChildProcessExited(child)) {
+        finishOk();
+        return;
+      }
+      finishErr(new ProcessExitUnconfirmedError(child.pid, timeoutMs));
     }, timeoutMs);
     hardTimer.unref?.();
 
@@ -374,6 +408,12 @@ export function terminateIsolatedProcessTree(
     }
 
     if (process.platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+      escalateTimer = setTimeout(() => {
+        if (!childClosed && !isChildProcessExited(child)) {
+          signalProcessGroupOrPid(child, "SIGKILL");
+        }
+      }, Math.min(500, Math.max(100, Math.floor(timeoutMs / 2))));
+      escalateTimer.unref?.();
       try {
         const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
           stdio: "ignore",

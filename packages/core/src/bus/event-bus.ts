@@ -183,7 +183,9 @@ export class EventBus {
   }
 
   /**
-   * Prunes expired or excess rows from `plexus_bus_events` according to retention policy.
+   * Prunes expired or excess rows from `plexus_bus_events` according to retention policy
+   * while strictly preserving rows above the durable HostWakeupDispatcher consumer cursor
+   * AND rows referenced by active (`pending`, `running`, `parked_offline`) Outbox entries.
    */
   pruneExpired(opts?: { maxRows?: number; maxAgeDays?: number; now?: number }): number {
     const cfg = this.getRetention?.();
@@ -194,9 +196,21 @@ export class EventBus {
     let deleted = 0;
 
     this.db.transaction(() => {
+      const rawCursor = this.db.getMeta("wakeup_dispatcher_cursor_seq");
+      const durableCursor =
+        rawCursor !== undefined ? Math.max(0, Number.parseInt(rawCursor, 10) || 0) : undefined;
+      const outboxGuard =
+        `sequence NOT IN (SELECT source_bus_seq FROM plexus_outbox WHERE status IN ('pending', 'running', 'parked_offline') AND source_bus_seq IS NOT NULL)`;
+      const cursorGuard = durableCursor !== undefined ? ` AND sequence <= ?` : "";
+
       if (maxAgeDays > 0) {
         const cutoff = now - maxAgeDays * 86_400_000;
-        const res = this.db.run(`DELETE FROM plexus_bus_events WHERE created_at < ?`, cutoff);
+        const params: SQLInputValue[] =
+          durableCursor !== undefined ? [cutoff, durableCursor] : [cutoff];
+        const res = this.db.run(
+          `DELETE FROM plexus_bus_events WHERE created_at < ? AND ${outboxGuard}${cursorGuard}`,
+          ...params,
+        );
         deleted += Number(res.changes ?? 0);
       }
       if (maxRows > 0) {
@@ -206,12 +220,17 @@ export class EventBus {
         const total = Number(countRow?.cnt ?? 0);
         if (total > maxRows) {
           const excess = total - maxRows;
+          const params: SQLInputValue[] =
+            durableCursor !== undefined ? [durableCursor, excess] : [excess];
           const res = this.db.run(
             `DELETE FROM plexus_bus_events
              WHERE sequence IN (
-               SELECT sequence FROM plexus_bus_events ORDER BY sequence ASC LIMIT ?
+               SELECT sequence FROM plexus_bus_events
+               WHERE ${outboxGuard}${cursorGuard}
+               ORDER BY sequence ASC
+               LIMIT ?
              )`,
-            excess,
+            ...params,
           );
           deleted += Number(res.changes ?? 0);
         }

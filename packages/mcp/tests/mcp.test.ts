@@ -738,6 +738,129 @@ describe("@plexus/mcp thin MCP server contract", () => {
         },
       });
       expect(resetMissingTok.isError).toBe(true);
+
+      // 8. v0.1.7 async Bridge actions (`get`, `history`, `switch_agent`, `stop`, `attach`, `detach`, `send(now, report, replyDelivery, maxInlineChars)`)
+      const bGet = await client.callTool({
+        name: "plexus_bridge",
+        arguments: {
+          action: "get",
+          taskId: "bt_codex_v17",
+          eventSeq: 42,
+          replyOffset: 100,
+          replyLimit: 2000,
+        },
+      });
+      expect(bGet.isError).toBeFalsy();
+      expect(seen.at(-1)!.method).toBe("GET");
+      expect(seen.at(-1)!.url).toContain("/api/bridge/tasks/bt_codex_v17?");
+      expect(seen.at(-1)!.url).toContain("view=get");
+      expect(seen.at(-1)!.url).toContain("eventSeq=42");
+      expect(seen.at(-1)!.url).toContain("replyOffset=100");
+      expect(seen.at(-1)!.url).toContain("replyLimit=2000");
+
+      const bHist = await client.callTool({
+        name: "plexus_bridge",
+        arguments: { action: "history", taskId: "bt_codex_v17", beforeTurn: 5, limit: 10 },
+      });
+      expect(bHist.isError).toBeFalsy();
+      expect(seen.at(-1)!.url).toContain("/api/bridge/tasks/bt_codex_v17/history?");
+      expect(seen.at(-1)!.url).toContain("beforeTurn=5");
+      expect(seen.at(-1)!.url).toContain("limit=10");
+
+      const bSend = await client.callTool({
+        name: "plexus_bridge",
+        arguments: {
+          action: "send",
+          taskId: "bt_codex_v17",
+          prompt: "follow up",
+          now: true,
+          report: false,
+          replyDelivery: "notify_only",
+          maxInlineChars: 4096,
+        },
+      });
+      expect(bSend.isError).toBeFalsy();
+      expect(JSON.parse(seen.at(-1)!.body)).toMatchObject({
+        prompt: "follow up",
+        now: true,
+        report: false,
+        replyDelivery: "notify_only",
+        maxInlineChars: 4096,
+      });
+
+      const bSwitch = await client.callTool({
+        name: "plexus_bridge",
+        arguments: {
+          action: "switch_agent",
+          taskId: "bt_codex_v17",
+          harnessId: "claude",
+          model: "claude/sonnet",
+          summarize: true,
+          prompt: "take over",
+        },
+      });
+      expect(bSwitch.isError).toBeFalsy();
+      expect(seen.at(-1)!.url).toBe("/api/bridge/tasks/bt_codex_v17/switch-agent");
+      expect(JSON.parse(seen.at(-1)!.body)).toMatchObject({
+        harnessId: "claude",
+        model: "claude/sonnet",
+        summarize: true,
+        prompt: "take over",
+      });
+
+      const bStop = await client.callTool({
+        name: "plexus_bridge",
+        arguments: { action: "stop", taskId: "bt_codex_v17", cascade: true },
+      });
+      expect(bStop.isError).toBeFalsy();
+      expect(seen.at(-1)!.url).toBe("/api/bridge/tasks/bt_codex_v17/stop");
+      expect(JSON.parse(seen.at(-1)!.body)).toMatchObject({ cascade: true });
+
+      const bAttach = await client.callTool({
+        name: "plexus_bridge",
+        arguments: {
+          action: "attach",
+          harnessId: "kettu",
+          nativeSessionId: "ks-99",
+          name: "attached-rev",
+          report: true,
+          replyDelivery: "inline",
+        },
+      });
+      expect(bAttach.isError).toBeFalsy();
+      expect(seen.at(-1)!.url).toBe("/api/bridge/attach");
+      expect(JSON.parse(seen.at(-1)!.body)).toMatchObject({
+        harnessId: "kettu",
+        nativeSessionId: "ks-99",
+        name: "attached-rev",
+        report: true,
+        replyDelivery: "inline",
+      });
+
+      const bDetach = await client.callTool({
+        name: "plexus_bridge",
+        arguments: { action: "detach", taskId: "attached-rev" },
+      });
+      expect(bDetach.isError).toBeFalsy();
+      expect(seen.at(-1)!.url).toBe("/api/bridge/tasks/attached-rev/detach");
+
+      // 9. v0.1.7 paginated plexus_group(action: "read", seq, bodyOffset, bodyLimit)
+      const gRead = await client.callTool({
+        name: "plexus_group",
+        arguments: {
+          action: "read",
+          groupId: "grp_k1",
+          seq: 17,
+          bodyOffset: 500,
+          bodyLimit: 1000,
+        },
+      });
+      expect(gRead.isError).toBeFalsy();
+      expect(seen.at(-1)!.method).toBe("GET");
+      expect(seen.at(-1)!.url).toContain("/api/groups/grp_k1/messages?");
+      expect(seen.at(-1)!.url).toContain("seq=17");
+      expect(seen.at(-1)!.url).toContain("bodyOffset=500");
+      expect(seen.at(-1)!.url).toContain("bodyLimit=1000");
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
         if (v === undefined) delete process.env[k];

@@ -644,7 +644,17 @@ export class KanbanService {
     fromSessionId: string;
     message: string;
     targetModels?: Record<string, string>;
-  }): Promise<{ event: SwarmMentionEvent; dispatchedTargets: string[] }> {
+  }): Promise<{
+    event: SwarmMentionEvent;
+    dispatchedTargets: string[];
+    failedTargets?: Array<{
+      target: string;
+      sessionId: string;
+      status: "failed" | "cancelled";
+      error: string;
+      errorClass?: string;
+    }>;
+  }> {
     const board = this.getBoard(input.boardId);
     if (!board) throw new Error(`Unknown board "${input.boardId}"`);
 
@@ -673,6 +683,13 @@ export class KanbanService {
     });
 
     const dispatchedTargets: string[] = [];
+    const failedTargets: Array<{
+      target: string;
+      sessionId: string;
+      status: "failed" | "cancelled";
+      error: string;
+      errorClass?: string;
+    }> = [];
     const adapters = this.daemon.listAdapters().map((a) => a.adapter);
     const disallowed = this.getCoordinatorDisallowedTools(board.id);
 
@@ -700,10 +717,28 @@ export class KanbanService {
         role: targetName,
       });
       this.daemon.sessions.upsert(spawned, { mode: "kanban", scopeId: `kanban:${board.id}` });
-      await resolved.adapter.runtime.sendTurn({
+      const outcome = await resolved.adapter.runtime.sendTurn({
         sessionId: spawned.sessionId,
         prompt: input.message,
       });
+      if (outcome.status !== "completed") {
+        const nextStatus = outcome.status === "cancelled" ? "cancelled" : "failed";
+        this.daemon.sessions.updateStatus(spawned.sessionId, nextStatus);
+        failedTargets.push({
+          target: targetName,
+          sessionId: spawned.sessionId,
+          status: nextStatus,
+          error:
+            outcome.error ??
+            outcome.runtimeError?.message ??
+            `Turn ended with status "${outcome.status}"`,
+          ...(outcome.errorClass || outcome.runtimeError?.kind
+            ? { errorClass: outcome.errorClass ?? outcome.runtimeError?.kind }
+            : {}),
+        });
+        continue;
+      }
+      this.daemon.sessions.updateStatus(spawned.sessionId, "idle");
       dispatchedTargets.push(targetName);
     }
 
@@ -712,10 +747,18 @@ export class KanbanService {
       type: "kanban.mention_dispatched",
       senderId: input.fromSessionId,
       targetIds: mentions,
-      payload: { mentionEvent: evt, dispatchedTargets },
+      payload: {
+        mentionEvent: evt,
+        dispatchedTargets,
+        ...(failedTargets.length > 0 ? { failedTargets } : {}),
+      },
     });
 
-    return { event: evt, dispatchedTargets };
+    return {
+      event: evt,
+      dispatchedTargets,
+      ...(failedTargets.length > 0 ? { failedTargets } : {}),
+    };
   }
 
   registerRoutes(daemon: PlexusDaemon): void {

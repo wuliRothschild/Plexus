@@ -146,6 +146,9 @@ function createFakeAdapter(opts: {
       const rec = sessions.get(sessionId);
       if (rec) sessions.set(sessionId, { ...rec, status: "cancelled", updatedAt: Date.now() });
     },
+    terminateSession: async (sessionId) => {
+      sessions.delete(sessionId);
+    },
     getSessionStatus: async (sessionId) => sessions.get(sessionId),
   };
 
@@ -528,10 +531,11 @@ describe("BridgeService unified L1 orchestration & PlexusDaemon integration", ()
     expect(fast.spawnInputs[0]?.envOverrides?.PLEXUS_BRIDGE_TASK_ID).toBe(t1.taskId);
     expect(fast.spawnInputs[0]?.envOverrides?.PLEXUS_HOME).toBe(homeDir);
 
-    // 2) Live steer while running
+    // 2) Live steer while running (explicit now=true in v0.1.7; default now=false queues)
     const steered = await daemon.bridge.send("reviewer", {
       caller: "claude:lead-1",
       prompt: "also inspect auth",
+      now: true,
     });
     expect(steered.delivery).toBe("steered");
 

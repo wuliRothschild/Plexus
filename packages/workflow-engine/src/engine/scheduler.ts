@@ -372,6 +372,40 @@ export class AskScheduler {
     this.activeAsks = 0;
   }
 
+  /**
+   * Scheduler-authoritative single-actor cancellation: settles & rejects the actor's
+   * live ask deferred exactly once, records journal failure + `node-settled(cancelled)`,
+   * removes the node from `liveNodes` / `actor.current`, decrements `activeAsks`, pumps queued
+   * asks, and aborts the driver attempt so the workflow never hangs indefinitely.
+   */
+  cancelActorLiveAsk(
+    actorCoord: { siteId: string; ordinal: number },
+    error: WorkflowError,
+  ): { cancelled: boolean; instance?: InstanceRef } {
+    for (const node of this.liveNodes.values()) {
+      if (node.settled) continue;
+      if (
+        node.actor.ref.siteId === actorCoord.siteId &&
+        node.actor.ref.ordinal === actorCoord.ordinal
+      ) {
+        node.settled = true;
+        // Remove queued (not-yet-dispatched) nodes from `actor.liveQueue` so `pumpActor()`
+        // can NEVER assign a settled node to `actor.current` or leak `activeAsks`.
+        const qIdx = node.actor.liveQueue.indexOf(node);
+        if (qIdx >= 0) {
+          node.actor.liveQueue.splice(qIdx, 1);
+        }
+        if (node.dispatched) this.host.driver.cancelAsk(node.instance);
+        this.journal.putNode(this.nodeRecordFor(node, { status: "failed", error: error.toJSON() }));
+        this.host.record({ type: "node-settled", instance: node.instance, outcome: "cancelled" });
+        this.finishLiveNode(node);
+        node.deferred.reject(error);
+        return { cancelled: true, instance: node.instance };
+      }
+    }
+    return { cancelled: false };
+  }
+
   // ——————————————————————————————— 内部：准入 / 派发 ———————————————————————————————
 
   private drainAdmission(actor: Actor): void {
@@ -428,6 +462,10 @@ export class AskScheduler {
   private pumpActor(actor: Actor): void {
     if (this.host.isRunSettled()) return;
     if (actor.current !== undefined) return;
+    // Skip any already-settled nodes before claiming `actor.current` or incrementing `activeAsks`.
+    while (actor.liveQueue.length > 0 && actor.liveQueue[0]!.settled) {
+      actor.liveQueue.shift();
+    }
     if (actor.liveQueue.length === 0) return;
     if (this.activeAsks >= this.host.caps.maxConcurrency) return;
     const node = actor.liveQueue.shift()!;

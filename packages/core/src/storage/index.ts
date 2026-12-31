@@ -1,5 +1,15 @@
 export { PlexusDatabase, type PlexusDatabaseOptions, type DatabaseReclaimResult } from "./database.js";
 export {
+  LEGACY_MEMBER_UNVERIFIABLE_REASON,
+  canonicalizeLegacyBridgePrincipal,
+  computeHandoffDigest,
+  legacySafeGroupAlias,
+  runV017Migrations,
+  verifyLegacyGroupMemberLineage,
+  type LegacyGroupLineageInput,
+  type LegacyGroupLineageResult,
+} from "./migrations-v017.js";
+export {
   OutboxDeliveryError,
   OutboxStore,
   OutboxWorker,

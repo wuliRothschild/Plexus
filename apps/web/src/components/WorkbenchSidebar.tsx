@@ -21,6 +21,8 @@ import {
   ContextMenu,
   HoverPreviewCard,
   WorkflowPauseButton,
+  buildSessionTree,
+  flattenSessionTree,
   getActivePlexusDrag,
   getEffectiveWorkflowStatus,
   getMessages,
@@ -1662,6 +1664,7 @@ function SidebarSessionsSection({
     y: number;
   } | null>(null);
 
+  const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>({});
   const getSessionId = useCallback((s: SessionRecord) => s.sessionId, []);
   const [orderedSessions, setSessionOrder] = usePersistedOrder("sessions", sessions, getSessionId);
 
@@ -1691,6 +1694,14 @@ function SidebarSessionsSection({
       return haystack.includes(q);
     });
   }, [orderedSessions, search, statusFilter]);
+
+  const sessionTreeRows = useMemo(
+    () => flattenSessionTree(buildSessionTree(filteredSessions), collapsedParents),
+    [filteredSessions, collapsedParents],
+  );
+  const toggleParentExpanded = useCallback((sessionId: string) => {
+    setCollapsedParents((prev) => ({ ...prev, [sessionId]: !prev[sessionId] }));
+  }, []);
 
   const sessionSortable = useSortableList({
     scope: "sidebar-sessions",
@@ -1785,12 +1796,31 @@ function SidebarSessionsSection({
         </div>
       </div>
       <div className="plexus-agy-sidebar-list" onScroll={hidePreview}>
-        {filteredSessions.map((sess) => {
+        {sessionTreeRows.map((row) => {
+          const sess = row.session;
           const confirmingDelete = confirmDeleteId === sess.sessionId;
           const isRenaming = renamingSessionId === sess.sessionId;
+          const isGroupMirror = sess.mode === "group";
+          const isBridgeSubagent = sess.mode === "bridge" || Boolean(sess.bridgeTaskId);
           return (
             <div
               key={sess.sessionId}
+              className={`sc-session-tree-row${row.depth > 0 ? " is-child" : ""}`}
+              style={
+                row.depth > 0
+                  ? { paddingLeft: Math.min(row.depth, 4) * 14 }
+                  : undefined
+              }
+              data-testid={`sidebar-session-tree-row-${sess.sessionId}`}
+              data-depth={row.depth}
+            >
+              {row.depth > 0 ? (
+                <span
+                  className={`sc-session-tree-connector${row.isLastChild ? " is-last" : ""}`}
+                  aria-hidden="true"
+                />
+              ) : null}
+            <div
               role="button"
               tabIndex={0}
               className="plexus-run-item plexus-sortable-item"
@@ -1800,7 +1830,7 @@ function SidebarSessionsSection({
                 if (!isRenaming) onSelectSession(sess.sessionId);
               }}
               onDoubleClick={() => {
-                if (!onRenameSession) return;
+                if (!onRenameSession || isGroupMirror) return;
                 setRenamingSessionId(sess.sessionId);
                 setRenameDraft(sess.role?.trim() || sess.harnessId);
               }}
@@ -1861,7 +1891,23 @@ function SidebarSessionsSection({
             >
               <div className="plexus-row-between" style={{ gap: 6, minWidth: 0 }}>
                 <span className="plexus-row-nowrap" style={{ flex: 1 }}>
-                  <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                  {row.hasChildren ? (
+                    <button
+                      type="button"
+                      className="sc-session-tree-toggle"
+                      aria-expanded={row.isExpanded}
+                      aria-label={row.isExpanded ? msg.sessions.collapseSubagents : msg.sessions.expandSubagents}
+                      data-testid={`sidebar-session-tree-toggle-${sess.sessionId}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleParentExpanded(sess.sessionId);
+                      }}
+                    >
+                      {row.isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                    </button>
+                  ) : (
+                    <GripVertical size={11} className="plexus-drag-grip" aria-hidden="true" />
+                  )}
                   <span
                     className="plexus-status-dot"
                     data-status={sess.status}
@@ -1891,6 +1937,19 @@ function SidebarSessionsSection({
                       {sess.role || sess.harnessId}
                     </span>
                   )}
+                  {row.hasChildren ? (
+                    <span
+                      className="plexus-badge sc-session-child-count"
+                      title={msg.sessions.subagentCountBadge.replace("{count}", String(row.descendantCount))}
+                    >
+                      {row.descendantCount}
+                    </span>
+                  ) : null}
+                  {isBridgeSubagent ? (
+                    <span className="plexus-badge" style={{ fontSize: 9.5, padding: "0 4px" }}>
+                      {msg.sessions.bridgeSubagentBadge}
+                    </span>
+                  ) : null}
                 </span>
                 <span
                   className="plexus-badge"
@@ -1923,7 +1982,7 @@ function SidebarSessionsSection({
                       {formatRelativeTimestamp(sess.updatedAt, msg)}
                     </span>
                   ) : null}
-                  {onDeleteSession ? (
+                  {onDeleteSession && !isGroupMirror ? (
                     <div
                       className={`plexus-run-actions${confirmingDelete ? " is-pinned" : ""}`}
                     >
@@ -1970,6 +2029,7 @@ function SidebarSessionsSection({
                 <span className="plexus-run-shimmer" aria-hidden="true" />
               ) : null}
             </div>
+            </div>
           );
         })}
       </div>
@@ -1985,7 +2045,7 @@ function SidebarSessionsSection({
                 ariaLabel={target.role || target.sessionId}
                 onClose={() => setSessionContextMenu(null)}
                 items={[
-                  ...(onRenameSession
+                  ...(onRenameSession && target.mode !== "group"
                     ? [
                         {
                           id: "rename",
@@ -2024,7 +2084,7 @@ function SidebarSessionsSection({
                         },
                       ]
                     : []),
-                  ...(onDeleteSession
+                  ...(onDeleteSession && target.mode !== "group"
                     ? [
                         {
                           id: "delete",

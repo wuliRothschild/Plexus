@@ -456,4 +456,207 @@ describe("GroupView & NativeSessionPickerModal", () => {
     });
     expect(usePlexusStore.getState().groups).toHaveLength(0);
   });
+
+  it("R17-N02: ignores stale group.member_removed stream cleanup when alias is reused by a newer memberInstanceId", () => {
+    usePlexusStore.setState({
+      groups: [],
+      groupMessages: {},
+      groupStreams: {},
+      deletedGroupIds: {},
+      deletedSessionIds: {},
+      lastSeq: 0,
+    });
+    const gid = "grp_r17_n02";
+    const memberB = {
+      alias: "worker",
+      harnessId: "claude",
+      nativeSessionId: "nat-b",
+      memberInstanceId: "gm_B",
+      title: "Worker B",
+      cwd: "C:/repo/demo",
+      channels: ["main"],
+      state: "working" as const,
+      lastReadSeq: 0,
+      lastPostSeq: 0,
+      joinedAt: 2000,
+      updatedAt: 2000,
+    };
+    const groupWithB: GroupRoom = {
+      ...sampleGroup,
+      id: gid,
+      members: [memberB],
+    };
+
+    const st = usePlexusStore.getState();
+    st.applyBusEnvelope({
+      sequence: 1,
+      scope: `group:${gid}`,
+      type: "group.created",
+      createdAt: 2000,
+      payload: { group: groupWithB },
+    });
+    st.applyBusEnvelope({
+      sequence: 2,
+      scope: `group:${gid}`,
+      type: "group.member_stream",
+      createdAt: 2001,
+      payload: {
+        groupId: gid,
+        alias: "worker",
+        memberInstanceId: "gm_B",
+        channel: "main",
+        kind: "token",
+        data: { delta: "hello B" },
+      },
+    });
+    expect(usePlexusStore.getState().groupStreams[gid]?.["worker"]?.text).toBe("hello B");
+
+    // Delayed removal event for old member A reusing alias "worker" must NOT erase B or B's stream.
+    st.applyBusEnvelope({
+      sequence: 3,
+      scope: `group:${gid}`,
+      type: "group.member_removed",
+      createdAt: 2002,
+      payload: {
+        groupId: gid,
+        alias: "worker",
+        memberInstanceId: "gm_A",
+        mirrorSessionId: `grp_${gid}_gm_A`,
+        group: groupWithB,
+      },
+    });
+    expect(usePlexusStore.getState().groups[0]?.members[0]?.memberInstanceId).toBe("gm_B");
+    expect(usePlexusStore.getState().groupStreams[gid]?.["worker"]?.text).toBe("hello B");
+
+    // Removal matching memberInstanceId "gm_B" MUST clear B's stream.
+    st.applyBusEnvelope({
+      sequence: 4,
+      scope: `group:${gid}`,
+      type: "group.member_removed",
+      createdAt: 2003,
+      payload: {
+        groupId: gid,
+        alias: "worker",
+        memberInstanceId: "gm_B",
+        mirrorSessionId: `grp_${gid}_gm_B`,
+        group: { ...groupWithB, members: [] },
+      },
+    });
+    expect(usePlexusStore.getState().groupStreams[gid]?.["worker"]).toBeUndefined();
+  });
+
+  it("R18-N03: clears stale predecessor stream when a new memberInstanceId joins reusing the same alias before emitting tokens", () => {
+    usePlexusStore.setState({
+      groups: [],
+      groupMessages: {},
+      groupStreams: {},
+      deletedGroupIds: {},
+      deletedSessionIds: {},
+      lastSeq: 0,
+    });
+    const gid = "grp_r18_n03";
+    const memberA = {
+      alias: "worker",
+      harnessId: "claude",
+      nativeSessionId: "nat-a",
+      memberInstanceId: "gm_A",
+      title: "Worker A",
+      cwd: "C:/repo/demo",
+      channels: ["main"],
+      state: "working" as const,
+      lastReadSeq: 0,
+      lastPostSeq: 0,
+      joinedAt: 1000,
+      updatedAt: 1000,
+    };
+    const memberB = {
+      alias: "worker",
+      harnessId: "claude",
+      nativeSessionId: "nat-b",
+      memberInstanceId: "gm_B",
+      title: "Worker B",
+      cwd: "C:/repo/demo",
+      channels: ["main"],
+      state: "waiting" as const,
+      lastReadSeq: 0,
+      lastPostSeq: 0,
+      joinedAt: 2000,
+      updatedAt: 2000,
+    };
+    const groupWithA: GroupRoom = { ...sampleGroup, id: gid, members: [memberA] };
+    const groupWithB: GroupRoom = { ...sampleGroup, id: gid, members: [memberB] };
+
+    const st = usePlexusStore.getState();
+    st.applyBusEnvelope({
+      sequence: 1,
+      scope: `group:${gid}`,
+      type: "group.created",
+      createdAt: 1000,
+      payload: { group: groupWithA },
+    });
+    st.applyBusEnvelope({
+      sequence: 2,
+      scope: `group:${gid}`,
+      type: "group.member_stream",
+      createdAt: 1001,
+      payload: {
+        groupId: gid,
+        alias: "worker",
+        memberInstanceId: "gm_A",
+        channel: "main",
+        kind: "token",
+        data: { delta: "A streaming..." },
+      },
+    });
+    expect(usePlexusStore.getState().groupStreams[gid]?.["worker"]?.text).toBe("A streaming...");
+
+    // B joins reusing alias "worker" before A's removal event arrives and before B emits any token.
+    st.applyBusEnvelope({
+      sequence: 3,
+      scope: `group:${gid}`,
+      type: "group.member_joined",
+      createdAt: 2000,
+      payload: { groupId: gid, member: memberB, group: groupWithB },
+    });
+    expect(usePlexusStore.getState().groupStreams[gid]?.["worker"]).toBeUndefined();
+
+    // Even if a stale gm_A stream is passed directly into GroupView for groupWithB, it MUST NOT render.
+    render(
+      <GroupView
+        group={groupWithB}
+        messages={[]}
+        skills={[]}
+        liveStreams={{
+          worker: {
+            alias: "worker",
+            memberInstanceId: "gm_A",
+            channel: "main",
+            text: "A streaming...",
+            reasoning: "",
+            tools: [],
+            updatedAt: 1001,
+          },
+        }}
+        board={sampleBoard}
+        boardCards={[]}
+        kanbanLeases={{}}
+        onCreateGroupClick={vi.fn()}
+        onAddMembersClick={vi.fn()}
+        onRenameMember={vi.fn()}
+        onRemoveMember={vi.fn()}
+        onPostMessage={vi.fn()}
+        onPauseGroup={vi.fn()}
+        onResumeGroup={vi.fn()}
+        onCreateChannel={vi.fn()}
+        onArchiveChannel={vi.fn()}
+        onToggleMemberChannel={vi.fn()}
+        onUpdateLoopGuard={vi.fn()}
+        onResetLoopGuard={vi.fn()}
+        onDispatchCard={vi.fn()}
+        onCreateCard={vi.fn()}
+        onMoveCard={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("A streaming...")).not.toBeInTheDocument();
+  });
 });

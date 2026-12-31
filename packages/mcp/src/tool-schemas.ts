@@ -229,6 +229,12 @@ export const BRIDGE_TOOL_SCHEMA = {
       "run",
       "spawn",
       "send",
+      "get",
+      "history",
+      "switch_agent",
+      "stop",
+      "attach",
+      "detach",
       "fork",
       "wake",
       "wait",
@@ -247,18 +253,22 @@ export const BRIDGE_TOOL_SCHEMA = {
       "gc",
     ])
     .describe(
-      "Bridge action: 'run' for one-shot spawn+wait+result; 'spawn' + 'wait(waitAll: true, includeResults: true)' + 'merge' for parallel worktree orchestration; 'send' steers/resumes; 'fork' branches a task (native fork fast-path or cross-harness handoff); 'wake' proactively resumes/nudges a task; 'reply' answers blocking/async questions (plain text or structured answers); 'approve'/'deny' settles permissions; 'models' returns catalog + live gateway health.",
+      "Bridge action: 'spawn' / 'send' (default queues when busy; now=true steers/preempts; report=true auto-pushes replies to your host session without polling), 'get' (non-destructive status + immutable eventSeq reply pagination), 'history' (turn-by-turn paginated transcript), 'switch_agent' (in-place harness/model switch with handoff), 'stop' (recursive stop; 'cancel' compat alias), 'attach'/'detach' (non-destructively bind/release existing Plexus or native host sessions), 'run' (one-shot spawn+wait+result), 'fork' (branch), 'wake', 'wait', 'inbox', 'merge', 'reply', 'approve'/'deny', 'models', 'gc'.",
     ),
   harnessId: z
     .string()
     .optional()
-    .describe("Target Agent Harness runtime (e.g. dsh, codex, antigravity, claude, opencode). Omit only when default Plexus routing is enabled."),
-  taskId: z.string().optional().describe("Bridge task ID or alias (for send/result/status/merge/cancel)."),
+    .describe("Target Agent Harness runtime (e.g. dsh, codex, antigravity, claude, opencode, kettu). Omit only when default Plexus routing is enabled."),
+  sessionId: z.string().optional().describe("Existing Plexus session ID to bind on action=attach."),
+  nativeSessionId: z.string().optional().describe("Existing native host session ID to bind on action=attach (paired with harnessId)."),
+  ownerHost: z.string().optional().describe("Explicit lead host runtime owning automatic wakeups (e.g. 'kettu', 'antigravity', 'plexus')."),
+  ownerSessionId: z.string().optional().describe("Explicit lead host session ID owning automatic wakeups."),
+  taskId: z.string().optional().describe("Bridge task ID or alias (for get/history/send/switch_agent/stop/detach/result/status/merge/cancel)."),
   taskIds: z.array(z.string()).optional().describe("Subset of task IDs or aliases to wait on or collect from inbox."),
   targetTask: z.string().optional().describe("Sibling task ID or alias receiving a peer note on action=tell."),
   name: z.string().optional().describe("Short memorable caller-scoped alias (e.g. 'auth-fix', 'test-audit')."),
   role: z.string().optional().describe("Human-readable subagent role shown in Plexus UI."),
-  prompt: z.string().optional().describe("Task prompt for run/spawn/send."),
+  prompt: z.string().optional().describe("Task prompt for run/spawn/send/switch_agent/fork/wake."),
   message: z.string().optional().describe("Message text for tell (or fallback prompt)."),
   question: z.string().optional().describe("Question raised by a running subagent on action=ask."),
   answer: z.string().optional().describe("Answer delivered back to a waiting subagent on action=reply."),
@@ -290,15 +300,71 @@ export const BRIDGE_TOOL_SCHEMA = {
     .enum(["read", "work", "full"])
     .optional()
     .describe("Permission tier: 'read' (read-only), 'work' (workspace edits), 'full' (unrestricted commands)."),
+  permissionPolicy: z
+    .enum(["read-only", "ask", "auto-edit", "full-auto"])
+    .optional()
+    .describe("Exact permission policy ceiling ('read-only' | 'ask' | 'auto-edit' | 'full-auto')."),
   model: z.string().optional().describe("Canonical model ref ('harness:provider/model$effort' or 'provider/model')."),
   effort: z.string().optional().describe("Reasoning effort override (low, medium, high, xhigh, max)."),
   cwd: z.string().optional().describe("Lead agent's active workspace directory (required unless inherited from parent task/host context)."),
+  fallbackCwd: z.string().optional().describe("Fallback workspace directory used only when cwd cannot be resolved from parent/host context."),
   workspaceMode: z
     .enum(["inherit", "worktree", "share"])
     .optional()
     .describe("Workspace isolation: 'inherit' shares cwd; 'worktree' (or 'share') creates a private detached Git worktree mergeable via action=merge."),
   systemPrompt: z.string().optional().describe("Optional additional system prompt appended for the subagent."),
   caller: z.string().optional().describe("Optional caller identity override (auto-detected from host environment by default)."),
+  now: z
+    .boolean()
+    .optional()
+    .describe("On action=send: when false (default), queues follow-up while busy; when true, live-steers or cleanly preempts the active turn."),
+  report: z
+    .boolean()
+    .optional()
+    .describe("When true (default), automatically pushes settled turn replies to your host session without polling; set false for silent execution."),
+  replyDelivery: z
+    .enum(["inline", "notify_only"])
+    .optional()
+    .describe("Controls automatic wakeup reply delivery: 'inline' (default, inline up to host transport budget with next_offset continuation) or 'notify_only' (compact notification pointer only)."),
+  maxInlineChars: z
+    .number()
+    .int()
+    .positive()
+    .max(1_000_000)
+    .optional()
+    .describe("Optional soft character cap for automatic inline reply push (bounded by physical host transport limits)."),
+  eventSeq: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("On action=get: pin reply pagination to an immutable plexus_bridge_events.seq returned by an automatic wakeup."),
+  replyOffset: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("On action=get: UTF-16 character offset for continuing long replies."),
+  replyLimit: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("On action=get: maximum UTF-16 characters returned in this reply page."),
+  beforeTurn: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe("On action=history: return turns strictly before this turn number."),
+  summarize: z
+    .boolean()
+    .optional()
+    .describe("On action=switch_agent: synthesize and persist a context handoff summary onto the new agent (default true)."),
+  cascade: z
+    .boolean()
+    .optional()
+    .describe("On action=stop: recursively stop all descendant subagent tasks (default true)."),
   status: z.string().optional().describe("Filter tasks by status on action=status (queued, running, idle, waiting, failed, interrupted, cancelled)."),
   activeOnly: z
     .boolean()
@@ -309,7 +375,7 @@ export const BRIDGE_TOOL_SCHEMA = {
     .int()
     .positive()
     .optional()
-    .describe("On action=status: maximum number of tasks returned (default 20, prioritizing active and most recent tasks)."),
+    .describe("Maximum number of tasks (action=status, default 20) or turns (action=history, default 20) returned."),
   compact: z
     .boolean()
     .optional()
@@ -430,6 +496,9 @@ export const GROUP_TOOL_SCHEMA = {
     .optional()
     .describe("Attached files delivered to mentioned members."),
   replyToSeq: z.number().int().positive().optional().describe("Optional message sequence number being replied to."),
+  seq: z.number().int().positive().optional().describe("On action=read: exact message sequence number for single-message paginated body retrieval."),
+  bodyOffset: z.number().int().nonnegative().optional().describe("On action=read with seq: UTF-16 character offset into the message body."),
+  bodyLimit: z.number().int().positive().optional().describe("On action=read with seq: maximum UTF-16 characters returned in this body page."),
   afterSeq: z.number().int().nonnegative().optional().describe("Return messages strictly after this sequence number."),
   sinceSeq: z.number().int().nonnegative().optional().describe("Alias for afterSeq on wait/read."),
   limit: z.number().int().positive().optional().describe("Maximum messages or discovered native sessions to return."),

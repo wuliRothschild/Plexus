@@ -304,9 +304,11 @@ export interface PlexusApiClient {
     req: SessionTurnRequest,
   ): Promise<{
     ok: boolean;
+    session?: SessionRecord;
     outcome?: unknown;
     steered?: boolean;
-    entries: SessionTranscriptEntry[];
+    bridgeDelegated?: boolean;
+    entries?: SessionTranscriptEntry[];
   }>;
   cancelSession(sessionId: string): Promise<{ ok: boolean; session: SessionRecord }>;
   deleteSession(sessionId: string): Promise<{ ok: boolean; deleted: boolean; sessionId: string }>;
@@ -605,6 +607,7 @@ export function createPlexusClient(
       if (opts?.host) qs.set("host", opts.host);
       if (opts?.cwd) qs.set("cwd", opts.cwd);
       if (opts?.cwdScope) qs.set("cwdScope", opts.cwdScope);
+      if (opts?.originScope) qs.set("originScope", opts.originScope);
       if (opts?.q) qs.set("q", opts.q);
       if (opts?.includeNative === false) qs.set("includeNative", "0");
       const suffix = qs.toString() ? `?${qs.toString()}` : "";

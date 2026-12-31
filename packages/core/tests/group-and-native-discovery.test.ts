@@ -389,8 +389,11 @@ describe("plexus-group protocol mentions, native discovery, MCP injection, and G
       groups.addMember(grp.id, { harnessId: "codex", nativeSessionId: "" }),
     ).toThrow();
 
-    // Verify read-only session mirror marks nativeUnrestricted=true and plexusOwnedNativeSession=false.
-    const mirrorMeta = daemon.sessions.getWithMetadata(`grp_${grp.id}_codex-1`);
+    // Verify read-only session mirror keyed on immutable memberInstanceId marks nativeUnrestricted=true and plexusOwnedNativeSession=false.
+    const codexMember = grp.members.find((m) => m.alias === "codex-1")!;
+    expect(codexMember.memberInstanceId).toBeTruthy();
+    expect(codexMember.mirrorSessionId).toBe(`grp_${grp.id}_${codexMember.memberInstanceId}`);
+    const mirrorMeta = daemon.sessions.getWithMetadata(codexMember.mirrorSessionId);
     expect(mirrorMeta?.metadata.nativeUnrestricted).toBe(true);
     expect(mirrorMeta?.metadata.plexusOwnedNativeSession).toBe(false);
 
@@ -533,15 +536,17 @@ describe("plexus-group protocol mentions, native discovery, MCP injection, and G
     });
     expect(renameOk.status).toBe(200);
     const renameBody = (await renameOk.json()) as {
-      group: { members: Array<{ alias: string; role?: string }> };
-      member: { alias: string; role?: string };
+      group: { members: Array<{ alias: string; role?: string; mirrorSessionId: string }> };
+      member: { alias: string; role?: string; mirrorSessionId: string; memberInstanceId: string };
     };
     expect(renameBody.member.alias).toBe("architect");
     expect(renameBody.member.role).toBe("Lead Reviewer");
+    // Mirror session ID is strictly invariant across renames!
+    expect(renameBody.member.memberInstanceId).toBe(codexMember.memberInstanceId);
+    expect(renameBody.member.mirrorSessionId).toBe(codexMember.mirrorSessionId);
     expect(renameBody.group.members.some((m) => m.alias === "architect")).toBe(true);
     expect(renameBody.group.members.some((m) => m.alias === "codex-1")).toBe(false);
-    expect(daemon.sessions.get(`grp_${grp.id}_codex-1`)).toBeUndefined();
-    const renamedMirror = daemon.sessions.getWithMetadata(`grp_${grp.id}_architect`);
+    const renamedMirror = daemon.sessions.getWithMetadata(codexMember.mirrorSessionId);
     expect(renamedMirror?.metadata.nativeUnrestricted).toBe(true);
     expect(renamedMirror?.metadata.plexusOwnedNativeSession).toBe(false);
     expect(renamedMirror?.metadata.groupAlias).toBe("architect");
@@ -554,7 +559,7 @@ describe("plexus-group protocol mentions, native discovery, MCP injection, and G
     expect(removeRes.status).toBe(200);
     const removeBody = (await removeRes.json()) as { group: { members: Array<{ alias: string }> } };
     expect(removeBody.group.members.some((m) => m.alias === "architect")).toBe(false);
-    expect(daemon.sessions.get(`grp_${grp.id}_architect`)).toBeUndefined();
+    expect(daemon.sessions.get(codexMember.mirrorSessionId)).toBeUndefined();
 
     const deleted = await groups.deleteGroup(grp.id);
     expect(deleted).toBe(true);

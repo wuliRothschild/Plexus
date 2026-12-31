@@ -1,16 +1,4 @@
-import type { BridgeEventRecord, BridgeTaskRecord } from "@plexus/protocol";
-
-export interface HostNotificationContext {
-  readonly event: BridgeEventRecord;
-  readonly task: BridgeTaskRecord;
-  readonly batchId?: string;
-}
-
-export interface HostNotificationProvider {
-  readonly id: string;
-  matches(recipient: string): boolean;
-  notify(ctx: HostNotificationContext): Promise<void> | void;
-}
+import type { BridgeEventRecord } from "@plexus/protocol";
 
 export interface PendingReminderSummary {
   readonly caller: string;
@@ -55,39 +43,4 @@ export function buildPendingReminderSummary(
     lines,
     hint: events.length > 0 ? "Run `plexus inbox` to collect full results." : "",
   };
-}
-
-/**
- * Pluggable progressive host notification hub.
- * Baseline `wait` + `inbox` works on every host with zero plugins; optional providers
- * (Antigravity sidecar bus, Codex doorbell/push, Pi extension) accelerate delivery cleanly.
- */
-export class HostNotifierRegistry {
-  private readonly providers = new Map<string, HostNotificationProvider>();
-
-  register(provider: HostNotificationProvider): void {
-    this.providers.set(provider.id, provider);
-  }
-
-  unregister(id: string): boolean {
-    return this.providers.delete(id);
-  }
-
-  listIds(): string[] {
-    return [...this.providers.keys()];
-  }
-
-  async dispatch(ctx: HostNotificationContext): Promise<void> {
-    const matching = [...this.providers.values()].filter((p) => p.matches(ctx.event.recipient));
-    if (matching.length === 0) return;
-    await Promise.all(
-      matching.map(async (provider) => {
-        try {
-          await provider.notify(ctx);
-        } catch {
-          // Host notifications are strictly best-effort accelerators; cursor delivery remains canonical.
-        }
-      }),
-    );
-  }
 }

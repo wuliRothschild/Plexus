@@ -1,8 +1,48 @@
 import { z } from "zod";
-import { HarnessIdSchema, type PermissionCeiling, type PermissionPolicy } from "./adapter.js";
+import {
+  HarnessIdSchema,
+  PermissionPolicySchema,
+  type PermissionCeiling,
+  type PermissionPolicy,
+} from "./adapter.js";
+import { OwnerHostKindSchema } from "./host-bridge.js";
+import {
+  PersistedAttachmentFileSchema,
+  PersistedAttachmentImageSchema,
+  SessionAttachmentFileSchema,
+  SessionAttachmentImageSchema,
+} from "./session-transcript.js";
+
+/** Canonical Bridge principal key (`user`, `<host>:<session>`, `task:<id>`, `task:<id>/<host>:<session>`). */
+export const BridgePrincipalKeySchema = z.string().min(1).max(320);
+export type BridgePrincipalKey = z.infer<typeof BridgePrincipalKeySchema>;
+
+export const BridgeTaskOriginSchema = z.enum(["spawned", "attached_plexus", "attached_native"]);
+export type BridgeTaskOrigin = z.infer<typeof BridgeTaskOriginSchema>;
+
+export const BridgeReplyDeliverySchema = z.enum(["inline", "notify_only"]);
+export type BridgeReplyDelivery = z.infer<typeof BridgeReplyDeliverySchema>;
+
+export const BridgeExternalDispatchDeliveryModeSchema = z.enum([
+  "sent",
+  "queued",
+  "steered",
+  "interrupted",
+  "unknown",
+]);
+export type BridgeExternalDispatchDeliveryMode = z.infer<
+  typeof BridgeExternalDispatchDeliveryModeSchema
+>;
 
 export const BridgePermissionTierSchema = z.enum(["read", "work", "full"]);
 export type BridgePermissionTier = z.infer<typeof BridgePermissionTierSchema>;
+
+/** Projects a granular `PermissionPolicy` down to its compatible legacy `BridgePermissionTier`. */
+export function permissionPolicyToBridgeTier(policy: PermissionPolicy): BridgePermissionTier {
+  if (policy === "read-only") return "read";
+  if (policy === "full-auto") return "full";
+  return "work";
+}
 
 export const SubagentRoutingModeSchema = z.enum(["native", "plexus_default", "plexus_only"]);
 export type SubagentRoutingMode = z.infer<typeof SubagentRoutingModeSchema>;
@@ -331,18 +371,57 @@ export type BridgeWorkspaceMode = z.infer<typeof BridgeWorkspaceModeSchema>;
 export const BridgeWorkspaceStatusSchema = z.enum(["active", "merged", "conflict", "discarded", "cleaned"]);
 export type BridgeWorkspaceStatus = z.infer<typeof BridgeWorkspaceStatusSchema>;
 
+export const QueuedBridgeTurnSchema = z
+  .object({
+    turnId: z.string().min(1).max(128).optional(),
+    prompt: z.string(),
+    images: z.array(SessionAttachmentImageSchema).max(12).optional(),
+    files: z.array(SessionAttachmentFileSchema).max(24).optional(),
+    persistedImages: z.array(PersistedAttachmentImageSchema).max(12).optional(),
+    persistedFiles: z.array(PersistedAttachmentFileSchema).max(24).optional(),
+    skills: z.array(z.string().min(1).max(128)).max(16).optional(),
+    report: z.boolean().default(true),
+    timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
+    replyDelivery: BridgeReplyDeliverySchema.optional(),
+    maxInlineChars: z.number().int().positive().max(1_000_000).optional(),
+    tier: BridgePermissionTierSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    enqueuedAt: z.number().int().nonnegative(),
+    source: z.enum(["spawn", "send", "switch_agent", "tell", "wake"]).optional(),
+    redactBusPayload: z.boolean().optional(),
+    transcriptPreAppended: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (v) =>
+      v.prompt.trim().length > 0 ||
+      (v.images !== undefined && v.images.length > 0) ||
+      (v.files !== undefined && v.files.length > 0),
+    { message: "QueuedBridgeTurn requires non-empty prompt or at least one attachment" },
+  );
+export type QueuedBridgeTurn = z.infer<typeof QueuedBridgeTurnSchema>;
+
 export const BridgeTaskRecordSchema = z
   .object({
     taskId: z.string().min(1).max(128),
     sessionId: z.string().min(1).max(256),
     name: z.string().max(128).optional(),
-    caller: z.string().min(1).max(256),
+    caller: BridgePrincipalKeySchema,
+    ownerHost: OwnerHostKindSchema.optional(),
+    ownerSessionId: z.string().max(256).optional(),
     parentTaskId: z.string().max(128).optional(),
     depth: z.number().int().nonnegative(),
+    origin: BridgeTaskOriginSchema.default("spawned").optional(),
     harnessId: HarnessIdSchema,
+    nativeHarnessId: HarnessIdSchema.optional(),
+    nativeSessionId: z.string().max(256).optional(),
     modelRef: z.string().max(512).optional(),
     effort: z.string().max(32).optional(),
     tier: BridgePermissionTierSchema,
+    permissionPolicy: PermissionPolicySchema.optional(),
+    reportOnTurnEnd: z.boolean().default(true).optional(),
+    executionGen: z.number().int().positive().default(1).optional(),
+    lastTurnSeq: z.number().int().nonnegative().default(0).optional(),
     cwd: z.string().min(1).max(1_024),
     workspaceMode: BridgeWorkspaceModeSchema.default("inherit").optional(),
     worktreePath: z.string().max(1_024).optional(),
@@ -369,12 +448,13 @@ export const BridgeEventRecordSchema = z
     seq: z.number().int().positive(),
     taskId: z.string().min(1).max(128),
     kind: BridgeEventKindSchema,
-    recipient: z.string().min(1).max(256),
+    recipient: BridgePrincipalKeySchema,
     summary: z.string(),
     body: z.string().optional(),
     turn: z.number().int().nonnegative().optional(),
     refId: z.string().max(128).optional(),
     fromTaskId: z.string().max(128).optional(),
+    busEventSeq: z.number().int().positive().optional(),
     wakesWait: z.boolean().default(true),
     createdAt: z.number().int().nonnegative(),
   })
@@ -386,13 +466,20 @@ export const BridgeSpawnRequestSchema = z
     harnessId: HarnessIdSchema.optional(),
     prompt: z.string().min(1),
     cwd: z.string().min(1).max(1_024).optional(),
+    fallbackCwd: z.string().min(1).max(1_024).optional(),
     workspaceMode: BridgeWorkspaceModeSchema.optional(),
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
+    ownerHost: OwnerHostKindSchema.optional(),
+    ownerSessionId: z.string().min(1).max(256).optional(),
     name: z.string().min(1).max(128).optional(),
     role: z.string().min(1).max(128).optional(),
     model: z.string().max(512).optional(),
     effort: z.string().max(32).optional(),
     tier: BridgePermissionTierSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    report: z.boolean().default(true).optional(),
+    replyDelivery: BridgeReplyDeliverySchema.optional(),
+    maxInlineChars: z.number().int().positive().max(1_000_000).optional(),
     timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
     systemPrompt: z.string().optional(),
   })
@@ -406,7 +493,7 @@ export type BridgeRunRequest = z.infer<typeof BridgeRunRequestSchema>;
 
 export const BridgeMergeRequestSchema = z
   .object({
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
     dryRun: z.boolean().default(false),
     cleanup: z.boolean().default(true),
     discard: z.boolean().default(false),
@@ -417,8 +504,16 @@ export type BridgeMergeRequest = z.infer<typeof BridgeMergeRequestSchema>;
 export const BridgeSendRequestSchema = z
   .object({
     prompt: z.string().optional(),
+    images: z.array(SessionAttachmentImageSchema).max(12).optional(),
+    files: z.array(SessionAttachmentFileSchema).max(24).optional(),
+    skills: z.array(z.string().min(1).max(128)).max(16).optional(),
     tier: BridgePermissionTierSchema.optional(),
-    caller: z.string().min(1).max(256).optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    now: z.boolean().default(false),
+    report: z.boolean().optional(),
+    replyDelivery: BridgeReplyDeliverySchema.optional(),
+    maxInlineChars: z.number().int().positive().max(1_000_000).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
     timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
   })
   .strict();
@@ -426,7 +521,9 @@ export type BridgeSendRequest = z.infer<typeof BridgeSendRequestSchema>;
 
 export const BridgeForkRequestSchema = z
   .object({
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
+    ownerHost: OwnerHostKindSchema.optional(),
+    ownerSessionId: z.string().min(1).max(256).optional(),
     harnessId: HarnessIdSchema.optional(),
     name: z.string().min(1).max(128).optional(),
     role: z.string().min(1).max(128).optional(),
@@ -434,7 +531,12 @@ export const BridgeForkRequestSchema = z
     model: z.string().max(512).optional(),
     effort: z.string().max(32).optional(),
     tier: BridgePermissionTierSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    report: z.boolean().default(true).optional(),
+    replyDelivery: BridgeReplyDeliverySchema.optional(),
+    maxInlineChars: z.number().int().positive().max(1_000_000).optional(),
     cwd: z.string().min(1).max(1_024).optional(),
+    fallbackCwd: z.string().min(1).max(1_024).optional(),
     workspaceMode: BridgeWorkspaceModeSchema.optional(),
     upToTurn: z.number().int().nonnegative().optional(),
     upToSeq: z.number().int().positive().optional(),
@@ -445,16 +547,131 @@ export type BridgeForkRequest = z.infer<typeof BridgeForkRequestSchema>;
 
 export const BridgeWakeRequestSchema = z
   .object({
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
     prompt: z.string().optional(),
+    report: z.boolean().optional(),
+    replyDelivery: BridgeReplyDeliverySchema.optional(),
+    maxInlineChars: z.number().int().positive().max(1_000_000).optional(),
     timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
   })
   .strict();
 export type BridgeWakeRequest = z.infer<typeof BridgeWakeRequestSchema>;
 
+export const BridgeStopRequestSchema = z
+  .object({
+    caller: BridgePrincipalKeySchema.optional(),
+    cascade: z.boolean().default(true),
+  })
+  .strict();
+export type BridgeStopRequest = z.infer<typeof BridgeStopRequestSchema>;
+
+export const BridgeSwitchAgentRequestSchema = z
+  .object({
+    caller: BridgePrincipalKeySchema.optional(),
+    harnessId: HarnessIdSchema.optional(),
+    model: z.string().max(512).optional(),
+    effort: z.string().max(32).optional(),
+    summarize: z.boolean().default(true),
+    prompt: z.string().optional(),
+    report: z.boolean().optional(),
+    replyDelivery: BridgeReplyDeliverySchema.optional(),
+    maxInlineChars: z.number().int().positive().max(1_000_000).optional(),
+    tier: BridgePermissionTierSchema.optional(),
+    permissionPolicy: PermissionPolicySchema.optional(),
+    timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
+  })
+  .strict();
+export type BridgeSwitchAgentRequest = z.infer<typeof BridgeSwitchAgentRequestSchema>;
+
+export const BridgeAttachRequestSchema = z
+  .object({
+    caller: BridgePrincipalKeySchema.optional(),
+    ownerHost: OwnerHostKindSchema.optional(),
+    ownerSessionId: z.string().min(1).max(256).optional(),
+    sessionId: z.string().min(1).max(256).optional(),
+    harnessId: HarnessIdSchema.optional(),
+    nativeSessionId: z.string().min(1).max(256).optional(),
+    name: z.string().min(1).max(128).optional(),
+    role: z.string().min(1).max(128).optional(),
+    cwd: z.string().min(1).max(1_024).optional(),
+    fallbackCwd: z.string().min(1).max(1_024).optional(),
+    report: z.boolean().default(true).optional(),
+    replyDelivery: BridgeReplyDeliverySchema.optional(),
+    maxInlineChars: z.number().int().positive().max(1_000_000).optional(),
+    timeoutMs: z.number().int().nonnegative().max(86_400_000).optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const hasPlexusSession = Boolean(val.sessionId?.trim());
+    const hasNativeTarget = Boolean(val.harnessId && val.nativeSessionId?.trim());
+    if (!hasPlexusSession && !hasNativeTarget) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sessionId"],
+        message: "Provide either `sessionId` (existing Plexus session) or both `harnessId` and `nativeSessionId`",
+      });
+    }
+    if (hasPlexusSession && hasNativeTarget) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sessionId"],
+        message: "Provide either `sessionId` OR (`harnessId` + `nativeSessionId`), not both",
+      });
+    }
+  });
+export type BridgeAttachRequest = z.infer<typeof BridgeAttachRequestSchema>;
+
+export const BridgeDetachRequestSchema = z
+  .object({
+    caller: BridgePrincipalKeySchema.optional(),
+  })
+  .strict();
+export type BridgeDetachRequest = z.infer<typeof BridgeDetachRequestSchema>;
+
+export const BridgeTaskGetResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    task: BridgeTaskRecordSchema.omit({ lastResult: true }),
+    reply: z.string().optional(),
+    eventSeq: z.number().int().positive().optional(),
+    turn: z.number().int().nonnegative().optional(),
+    replyOffset: z.number().int().nonnegative(),
+    replyLimit: z.number().int().positive(),
+    replyTotalChars: z.number().int().nonnegative(),
+    replyHasMore: z.boolean(),
+    nextOffset: z.number().int().nonnegative().optional(),
+    eventExpired: z.boolean().optional(),
+  })
+  .strict();
+export type BridgeTaskGetResponse = z.infer<typeof BridgeTaskGetResponseSchema>;
+
+export const BridgeHistoryTurnSchema = z
+  .object({
+    turn: z.number().int().nonnegative(),
+    user: z.string(),
+    assistant: z.string(),
+    status: z.string().max(64).optional(),
+    startedAt: z.number().int().nonnegative().optional(),
+    endedAt: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+export type BridgeHistoryTurn = z.infer<typeof BridgeHistoryTurnSchema>;
+
+export const BridgeHistoryResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    taskId: z.string().min(1).max(128),
+    sessionId: z.string().min(1).max(256),
+    turns: z.array(BridgeHistoryTurnSchema),
+    hasMore: z.boolean(),
+    nextBeforeTurn: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+export type BridgeHistoryResponse = z.infer<typeof BridgeHistoryResponseSchema>;
+
 export const BridgeReplyRequestSchema = z
   .object({
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
     answer: z.string().optional(),
     answers: z.record(z.string().min(1).max(128), z.array(z.string().max(4_096)).max(32)).optional(),
     cancel: z.boolean().optional(),
@@ -467,7 +684,7 @@ export const BridgeTellRequestSchema = z
     fromTaskId: z.string().min(1).max(128).optional(),
     targetTask: z.string().min(1).max(128),
     message: z.string().min(1),
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
   })
   .strict();
 export type BridgeTellRequest = z.infer<typeof BridgeTellRequestSchema>;
@@ -476,7 +693,7 @@ export const BridgeAskRequestSchema = z
   .object({
     question: z.string().min(1),
     context: z.string().optional(),
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
   })
   .strict();
 export type BridgeAskRequest = z.infer<typeof BridgeAskRequestSchema>;
@@ -486,7 +703,7 @@ export const MAX_MCP_WAIT_MS = 120_000;
 
 export const BridgeWaitRequestSchema = z
   .object({
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
     taskIds: z.array(z.string().min(1).max(128)).optional(),
     timeoutMs: z.number().int().nonnegative().max(1_800_000).default(30_000),
     waitAll: z.boolean().optional(),
@@ -502,7 +719,7 @@ export type BridgeWaitRequest = z.infer<typeof BridgeWaitRequestSchema>;
 
 export const BridgeInboxRequestSchema = z
   .object({
-    caller: z.string().min(1).max(256).optional(),
+    caller: BridgePrincipalKeySchema.optional(),
     taskIds: z.array(z.string().min(1).max(128)).optional(),
     maxTokens: z.number().int().min(256).max(100_000).default(4_500),
   })

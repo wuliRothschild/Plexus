@@ -308,7 +308,7 @@ export function detectHostPermissionPolicy(
     if (targetHost === "kettu") {
       return detectKettuPolicy(env, opts.sessionPermissionPolicy);
     }
-    // Honor an explicitly reported session permission policy for ANY host before host-global config files (P0-1).
+    // Honor an explicitly reported session permission policy for ANY host before host-global config files.
     if (opts.sessionPermissionPolicy) {
       return opts.sessionPermissionPolicy;
     }

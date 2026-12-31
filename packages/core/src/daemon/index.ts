@@ -47,6 +47,12 @@ export {
   type HostContextEntry,
   type PlexusDaemonOptions,
 } from "./server.js";
+export {
+  SessionRuntimeCoordinator,
+  type RuntimeLifecycleHooks,
+  type SessionAcquisitionScope,
+  type SessionRuntimeCoordinatorDeps,
+} from "./session-runtime-coordinator.js";
 export { registerSessionRoutes } from "./session-routes.js";
 export { SessionRegistryStore } from "./session-store.js";
 export {

@@ -14,8 +14,12 @@ import {
   PostGroupMessageRequestSchema,
   RenameGroupMemberRequestSchema,
   defaultBotLoopGuardConfig,
+  hostSessionToNativeSummary,
+  isBindableNativeHostSession,
   isSessionNotFoundError,
+  normalizeOwnerHostKind,
   parseGroupMentions,
+  sliceUtf16Safe,
   suggestGroupMemberAlias,
   type AddGroupMemberInput,
   type BotLoopGuardConfig,
@@ -27,17 +31,20 @@ import {
   type GroupMemberState,
   type GroupMessage,
   type GroupRoom,
+  type HarnessAdapter,
   type NativeHarnessSessionSummary,
   type PersistedAttachmentFile,
   type PersistedAttachmentImage,
   type PostGroupMessageRequest,
   type RenameGroupMemberRequest,
   type SendTurnAttachmentFile,
+  type SessionRecord,
 } from "@plexus/protocol";
 import { DEFAULT_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS } from "../../bus/message-broker.js";
 import type { PlexusDaemon } from "../../daemon/server.js";
 import {
-  discoverNativeHarnessSessions,
+  applyHostDescriptorVisibilityProjection,
+  discoverNativeHarnessSessionsDetailed,
   type SessionVisibilityContext,
 } from "../../runtime/native-session-discovery.js";
 import {
@@ -50,6 +57,8 @@ import type { KanbanService } from "../kanban/kanban-service.js";
 import { BotLoopGuard } from "./bot-loop-guard.js";
 
 const GROUP_MULTIMODAL_META_KEY = "__plexusMultimodal";
+const DEFAULT_GROUP_READ_BODY_LIMIT = 60_000;
+const MAX_GROUP_READ_BODY_LIMIT = 120_000;
 
 interface GroupDeliveryPayload {
   readonly requestedSkills: string[];
@@ -65,11 +74,13 @@ interface GroupDeliveryPayload {
 
 export class GroupError extends Error {
   readonly status: number;
+  readonly code?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = "GroupError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -93,6 +104,7 @@ interface RawGroupMemberRow {
   alias: string;
   harness_id: string;
   native_session_id: string;
+  member_instance_id: string | null;
   title: string | null;
   cwd: string | null;
   role: string | null;
@@ -125,6 +137,9 @@ interface RawGroupMessageRow {
 interface GroupWaiter {
   groupId: string;
   alias?: string;
+  memberInstanceId?: string;
+  harnessId?: string;
+  nativeSessionId?: string;
   channel?: string;
   mentionsOnly: boolean;
   sinceSeq: number;
@@ -134,12 +149,56 @@ interface GroupWaiter {
 
 interface ActiveMemberTurn {
   groupId: string;
+  memberInstanceId: string;
   alias: string;
   sessionId: string;
+  harnessId: string;
   abortController: AbortController;
 }
 
-function decodeMemberRow(row: RawGroupMemberRow): GroupMember {
+export interface GroupMessagePage {
+  groupId: string;
+  seq: number;
+  messageId: string;
+  channel: string;
+  fromKind: GroupMessage["fromKind"];
+  fromAlias: string;
+  body: string;
+  bodyOffset: number;
+  bodyLimit: number;
+  bodyTotalChars: number;
+  bodyHasMore: boolean;
+  nextBodyOffset: number | null;
+  attachments: {
+    images: PersistedAttachmentImage[];
+    files: PersistedAttachmentFile[];
+  };
+  skills: string[];
+  createdAt: number;
+}
+
+/**
+ * Single authoritative collision-free mirror session ID for a Group member.
+ * Strictly keyed on immutable `memberInstanceId` (invariant across renames and Unicode-safe).
+ */
+export function memberMirrorSessionId(groupId: string, memberInstanceId: string): string {
+  return `grp_${groupId}_${memberInstanceId}`;
+}
+
+function canonicalGroupHarnessId(harnessId: string): string {
+  return normalizeOwnerHostKind(harnessId) ?? harnessId.trim();
+}
+
+export type ResolvedGroupMember = GroupMember & {
+  memberInstanceId: string;
+  mirrorSessionId: string;
+};
+
+export type ResolvedGroupRoom = Omit<GroupRoom, "members"> & {
+  members: ResolvedGroupMember[];
+};
+
+function decodeMemberRow(row: RawGroupMemberRow): ResolvedGroupMember {
   let channels: string[] = [GROUP_DEFAULT_CHANNEL];
   try {
     const parsed = JSON.parse(row.channels_json) as unknown;
@@ -149,8 +208,14 @@ function decodeMemberRow(row: RawGroupMemberRow): GroupMember {
   } catch {
     channels = [GROUP_DEFAULT_CHANNEL];
   }
+  const memberInstanceId =
+    row.member_instance_id && row.member_instance_id.trim().length > 0
+      ? row.member_instance_id.trim()
+      : `gm_legacy_${row.alias}`;
   return {
     alias: row.alias,
+    memberInstanceId,
+    mirrorSessionId: memberMirrorSessionId(row.group_id, memberInstanceId),
     harnessId: row.harness_id,
     nativeSessionId: row.native_session_id,
     ...(row.title ? { title: row.title } : {}),
@@ -238,11 +303,6 @@ function decodeMessageRow(row: RawGroupMessageRow): GroupMessage {
   };
 }
 
-function memberMirrorSessionId(groupId: string, alias: string): string {
-  const safeAlias = alias.replace(/[^a-zA-Z0-9._-]+/g, "_");
-  return `grp_${groupId}_${safeAlias}`;
-}
-
 function formatGroupPromptEnvelope(opts: {
   group: GroupRoom;
   member: GroupMember;
@@ -310,7 +370,8 @@ function formatGroupPromptEnvelope(opts: {
  * Multi-runtime native-only group chat coordinator (`plexus-group`).
  *
  * Invariants:
- * - Every member MUST be a native Agent Harness session (`harnessId` + `nativeSessionId`).
+ * - Every member MUST be a native Agent Harness session (`harnessId` + `nativeSessionId`),
+ *   pinned to an immutable `memberInstanceId` and collision-free `mirrorSessionId = grp_${groupId}_${memberInstanceId}`.
  * - Plexus never creates hosted/managed sessions as group members (all Plexus-created sessions are subagents).
  * - Plexus never imposes permission or capability restrictions on native group members (`nativeUnrestricted: true`).
  * - Each group binds 1:1 to a shared `KanbanBoard` for collaborative task execution & subagent delegation.
@@ -318,7 +379,12 @@ function formatGroupPromptEnvelope(opts: {
 export class GroupService {
   readonly loopGuard = new BotLoopGuard();
   private readonly waiters = new Set<GroupWaiter>();
+  /** Keyed strictly on immutable `${groupId}:${memberInstanceId}`. */
   private readonly activeTurns = new Map<string, ActiveMemberTurn>();
+  /** Synchronously populated BEFORE any async `cancelSession()` in `removeMember`/`deleteGroup`. */
+  private readonly removingMemberInstances = new Set<string>();
+  private readonly removingMirrorSessionIds = new Set<string>();
+  private readonly deletingGroups = new Set<string>();
   private readonly pendingDeliveries = new Set<Promise<void>>();
   private unsubscribeKanban?: () => void;
   private disposed = false;
@@ -327,6 +393,7 @@ export class GroupService {
     private readonly daemon: PlexusDaemon,
     private readonly kanban: KanbanService,
   ) {
+    this.daemon.setGroupService(this);
     this.subscribeKanbanEvents();
   }
 
@@ -389,6 +456,356 @@ export class GroupService {
     return this.activeTurns.size;
   }
 
+  /**
+   * Authoritative live Group mirror gate checked synchronously at entry, after lane dequeue,
+   * and after EVERY async boundary strictly before any `sessions.upsert`, transcript append,
+   * `activeTurns.set`, `steerTurn`, or `sendTurn`.
+   */
+  isLiveGroupMirror(
+    groupId: string,
+    memberInstanceId: string,
+    mirrorSessionId: string,
+  ): ResolvedGroupMember | undefined {
+    if (this.disposed || !this.daemon.db.isOpen) return undefined;
+    if (
+      this.deletingGroups.has(groupId) ||
+      this.removingMemberInstances.has(`${groupId}:${memberInstanceId}`) ||
+      this.removingMirrorSessionIds.has(mirrorSessionId)
+    ) {
+      return undefined;
+    }
+    const row = this.daemon.db
+      .prepare(
+        `SELECT * FROM plexus_group_members
+         WHERE group_id = ? AND member_instance_id = ? AND state != 'removed'
+         LIMIT 1`,
+      )
+      .get(groupId, memberInstanceId) as RawGroupMemberRow | undefined;
+    if (!row) return undefined;
+    const mirror = this.daemon.sessions.get(mirrorSessionId);
+    if (!mirror) return undefined;
+    return decodeMemberRow(row);
+  }
+
+  /**
+   * Resolves whether `sessionId` is currently managed by a live or removing Group member.
+   * Used by `DELETE /api/sessions/:id`, `PATCH /api/sessions/:id`, `POST /api/sessions/:id/switch-model`,
+   * raw `{ session }` upserts, and `ModelSwitchService.switchSessionModel()` to enforce HTTP `409 group_member_managed_session`.
+   */
+  isGroupMirrorManagedByLiveMember(sessionId: string): {
+    managed: boolean;
+    removing: boolean;
+    groupId?: string;
+    memberInstanceId?: string;
+    member?: ResolvedGroupMember;
+  } {
+    if (this.removingMirrorSessionIds.has(sessionId)) {
+      return { managed: true, removing: true };
+    }
+    if (!this.daemon.db.isOpen) return { managed: false, removing: false };
+    const meta = this.daemon.sessions.getWithMetadata(sessionId);
+    if (!meta || meta.mode !== "group") {
+      return { managed: false, removing: false };
+    }
+    const groupId =
+      (typeof meta.metadata.groupId === "string" && meta.metadata.groupId.trim()) ||
+      meta.session.parentSessionId?.trim() ||
+      (meta.scopeId.startsWith("group:") ? meta.scopeId.slice("group:".length).trim() : "");
+    const memberInstanceId =
+      typeof meta.metadata.memberInstanceId === "string"
+        ? meta.metadata.memberInstanceId.trim()
+        : "";
+    if (groupId && this.deletingGroups.has(groupId)) {
+      return { managed: true, removing: true, groupId, ...(memberInstanceId ? { memberInstanceId } : {}) };
+    }
+    if (groupId && memberInstanceId && this.removingMemberInstances.has(`${groupId}:${memberInstanceId}`)) {
+      return { managed: true, removing: true, groupId, memberInstanceId };
+    }
+    let row: RawGroupMemberRow | undefined;
+    if (groupId && memberInstanceId) {
+      row = this.daemon.db
+        .prepare(
+          `SELECT * FROM plexus_group_members
+           WHERE group_id = ? AND member_instance_id = ? AND state != 'removed'
+           LIMIT 1`,
+        )
+        .get(groupId, memberInstanceId) as RawGroupMemberRow | undefined;
+    } else if (groupId && meta.session.nativeSessionId) {
+      row = this.daemon.db
+        .prepare(
+          `SELECT * FROM plexus_group_members
+           WHERE group_id = ? AND harness_id = ? AND native_session_id = ? AND state != 'removed'
+           LIMIT 1`,
+        )
+        .get(groupId, meta.session.harnessId, meta.session.nativeSessionId) as
+        | RawGroupMemberRow
+        | undefined;
+    }
+    if (!row) {
+      return { managed: false, removing: false, ...(groupId ? { groupId } : {}) };
+    }
+    const member = decodeMemberRow(row);
+    const removing =
+      this.deletingGroups.has(groupId) ||
+      this.removingMemberInstances.has(`${groupId}:${member.memberInstanceId}`);
+    return {
+      managed: true,
+      removing,
+      groupId,
+      memberInstanceId: member.memberInstanceId,
+      member,
+    };
+  }
+
+  /**
+   * True strictly when `sessionId` is a Group mirror whose owning member or group is currently
+   * being removed or has already been removed — used by `server.ts` adapter pinning proxy to
+   * block late handle pins from leaking after `removeMember()` / `deleteGroup()`.
+   */
+  isMirrorRemovedOrRemoving(sessionId: string): boolean {
+    if (this.removingMirrorSessionIds.has(sessionId)) return true;
+    if (!this.daemon.db.isOpen) return false;
+    const meta = this.daemon.sessions.getWithMetadata(sessionId);
+    if (!meta) {
+      // A `grp_*` session whose DB mirror row no longer exists was removed/deleted.
+      return sessionId.startsWith("grp_");
+    }
+    if (meta.mode !== "group") return false;
+    const status = this.isGroupMirrorManagedByLiveMember(sessionId);
+    return status.removing || !status.managed;
+  }
+
+  /**
+   * Self-heals a missing read-only mirror row for a live member (e.g., pre-0.1.7 live member whose
+   * mirror row was previously deleted), strictly refusing to resurrect removing/removed members.
+   */
+  ensureMemberMirrorSession(group: GroupRoom, member: ResolvedGroupMember): boolean {
+    if (
+      this.disposed ||
+      !this.daemon.db.isOpen ||
+      this.deletingGroups.has(group.id) ||
+      this.removingMemberInstances.has(`${group.id}:${member.memberInstanceId}`) ||
+      this.removingMirrorSessionIds.has(member.mirrorSessionId)
+    ) {
+      return false;
+    }
+    const activeRow = this.daemon.db
+      .prepare(
+        `SELECT 1 FROM plexus_group_members
+         WHERE group_id = ? AND member_instance_id = ? AND state != 'removed'
+         LIMIT 1`,
+      )
+      .get(group.id, member.memberInstanceId);
+    if (!activeRow) return false;
+    if (this.daemon.sessions.get(member.mirrorSessionId)) return true;
+    const now = Date.now();
+    this.daemon.sessions.upsert(
+      {
+        sessionId: member.mirrorSessionId,
+        harnessId: member.harnessId,
+        runtimeTier: "L1",
+        modelTarget: { harnessId: member.harnessId, providerId: member.harnessId, modelId: "default" },
+        nativeSessionId: member.nativeSessionId,
+        ...(member.harnessId === "antigravity"
+          ? { nativeDeepLink: `conversation://${member.nativeSessionId}` }
+          : {}),
+        cwd: member.cwd ?? group.cwd,
+        workspaceMode: "inherit",
+        status: "idle",
+        parentSessionId: group.id,
+        role: member.role ? `${member.alias} (${member.role})` : member.alias,
+        createdAt: member.joinedAt,
+        updatedAt: now,
+      },
+      {
+        mode: "group",
+        scopeId: `group:${group.id}`,
+        metadata: {
+          groupId: group.id,
+          groupAlias: member.alias,
+          memberInstanceId: member.memberInstanceId,
+          nativeUnrestricted: true,
+          plexusOwnedNativeSession: false,
+        },
+      },
+    );
+    return true;
+  }
+
+  /**
+   * SINGLE shared native mirror runtime acquisition helper consumed by BOTH GroupService Tier 3
+   * delivery AND `session-routes.ts` direct `/api/sessions/:id/turn` on `mode === "group"` mirrors.
+   *
+   * Guarantees:
+   * - NEVER calls Standalone `spawnSession()`, NEVER sets `plexusOwnedNativeSession: true`, and NEVER imposes permissionPolicy restrictions.
+   * - Rejects adapters lacking `resumeSession` (or Kettu without direct Tier-3 resume) with HTTP `422 group_native_resume_unsupported` (zero side effects).
+   * - Verifies `resumed.nativeSessionId` strictly matches `member.nativeSessionId` (`409 group_native_identity_mismatch`).
+   * - Re-verifies `!signal?.aborted && isLiveGroupMirror(...)` across every async boundary, releasing late handles cleanly without touching user native files.
+   */
+  /**
+   * Validates whether `candidateNativeSessionId` matches the immutable Group membership's
+   * authoritative `nativeSessionId` for a `mode === "group"` mirror session.
+   * Non-group sessions return `true`.
+   */
+  validateMirrorNativeSessionId(sessionId: string, candidateNativeSessionId: string): boolean {
+    const meta = this.daemon.sessions.getWithMetadata(sessionId);
+    if (!meta || meta.mode !== "group") return true;
+    const candidate = candidateNativeSessionId.trim();
+    if (!candidate) return false;
+    const groupId =
+      typeof meta.metadata.groupId === "string" && meta.metadata.groupId.trim()
+        ? meta.metadata.groupId.trim()
+        : meta.session.parentSessionId?.trim();
+    const memberInstanceId =
+      typeof meta.metadata.memberInstanceId === "string" && meta.metadata.memberInstanceId.trim()
+        ? meta.metadata.memberInstanceId.trim()
+        : undefined;
+    if (!groupId || !memberInstanceId) return false;
+    const liveGroup = this.getGroup(groupId);
+    const liveMember = liveGroup?.members.find(
+      (m) => m.memberInstanceId === memberInstanceId && m.state !== "removed",
+    );
+    if (!liveMember) return false;
+    return liveMember.nativeSessionId === candidate;
+  }
+
+  async acquireLiveNativeMirrorRuntime(opts: {
+    groupId: string;
+    memberInstanceId: string;
+    mirrorSessionId: string;
+    adapter: HarnessAdapter;
+    signal?: AbortSignal;
+    forceFreshResume?: boolean;
+  }): Promise<{
+    group: ResolvedGroupRoom;
+    member: ResolvedGroupMember;
+    resumedFresh: boolean;
+    resumedRecord?: SessionRecord;
+  }> {
+    const checkLive = (): { group: ResolvedGroupRoom; member: ResolvedGroupMember } => {
+      if (opts.signal?.aborted) {
+        throw new GroupError(409, `Group member turn aborted before acquisition`, "group_member_removed");
+      }
+      const liveMember = this.isLiveGroupMirror(
+        opts.groupId,
+        opts.memberInstanceId,
+        opts.mirrorSessionId,
+      );
+      const liveGroup = liveMember ? this.getGroup(opts.groupId) : undefined;
+      if (!liveMember || !liveGroup) {
+        throw new GroupError(
+          409,
+          `Group member for mirror "${opts.mirrorSessionId}" was removed`,
+          "group_member_removed",
+        );
+      }
+      return { group: liveGroup, member: liveMember };
+    };
+
+    const initial = checkLive();
+    const canonicalHarness = canonicalGroupHarnessId(initial.member.harnessId);
+    if (canonicalHarness === "kettu" || !opts.adapter.runtime.resumeSession) {
+      throw new GroupError(
+        422,
+        `Harness "${initial.member.harnessId}" does not support direct native session resume for Group member "${initial.member.alias}"`,
+        "group_native_resume_unsupported",
+      );
+    }
+
+    if (!opts.forceFreshResume) {
+      const { liveStatus, auth: afterStatus } = await this.daemon.probeLiveRuntimeAfterRetirement(
+        opts.mirrorSessionId,
+        opts.adapter,
+        () => checkLive(),
+      );
+      if (liveStatus && liveStatus.status !== "failed" && liveStatus.status !== "cancelled") {
+        if (
+          liveStatus.nativeSessionId !== undefined &&
+          liveStatus.nativeSessionId !== afterStatus.member.nativeSessionId
+        ) {
+          if (opts.adapter.runtime.terminateSession) {
+            await Promise.resolve(opts.adapter.runtime.terminateSession(opts.mirrorSessionId)).catch(() => {});
+          } else {
+            await opts.adapter.runtime.cancelSession(opts.mirrorSessionId).catch(() => {});
+          }
+          this.daemon.unpinSessionAdapter(opts.mirrorSessionId, opts.adapter);
+          throw new GroupError(
+            409,
+            `Native session identity mismatch on live handle: expected "${afterStatus.member.nativeSessionId}", got "${liveStatus.nativeSessionId}"`,
+            "group_native_identity_mismatch",
+          );
+        }
+        // Synchronously claim a new acquisition epoch before reusing so stale cancelled cleanup cannot touch it.
+        this.daemon.advanceSessionAcquireEpoch(opts.mirrorSessionId);
+        return {
+          group: afterStatus.group,
+          member: afterStatus.member,
+          resumedFresh: false,
+        };
+      }
+    }
+
+    const beforeResume = checkLive();
+    const resumed = await opts.adapter.runtime.resumeSession({
+      sessionId: opts.mirrorSessionId,
+      nativeSessionId: beforeResume.member.nativeSessionId,
+      cwd: beforeResume.member.cwd || beforeResume.group.cwd,
+      parentSessionId: beforeResume.group.id,
+      role: beforeResume.member.alias,
+      nativeUnrestricted: true,
+    });
+
+    const releaseLateHandle = async () => {
+      if (opts.adapter.runtime.terminateSession) {
+        await Promise.resolve(opts.adapter.runtime.terminateSession(opts.mirrorSessionId)).catch(() => {});
+      } else {
+        await opts.adapter.runtime.cancelSession(opts.mirrorSessionId).catch(() => {});
+      }
+      this.daemon.unpinSessionAdapter(opts.mirrorSessionId, opts.adapter);
+    };
+
+    if (
+      resumed.nativeSessionId !== undefined &&
+      resumed.nativeSessionId !== beforeResume.member.nativeSessionId
+    ) {
+      await releaseLateHandle();
+      throw new GroupError(
+        409,
+        `Native session identity mismatch on resume: expected "${beforeResume.member.nativeSessionId}", got "${resumed.nativeSessionId}"`,
+        "group_native_identity_mismatch",
+      );
+    }
+
+    let afterResume: { group: ResolvedGroupRoom; member: ResolvedGroupMember };
+    try {
+      afterResume = checkLive();
+    } catch (err) {
+      await releaseLateHandle();
+      throw err;
+    }
+
+    const verifiedRecord: SessionRecord = {
+      ...resumed,
+      sessionId: opts.mirrorSessionId,
+      nativeSessionId: afterResume.member.nativeSessionId,
+      parentSessionId: afterResume.group.id,
+      role: afterResume.member.role
+        ? `${afterResume.member.alias} (${afterResume.member.role})`
+        : afterResume.member.alias,
+    };
+    return {
+      group: afterResume.group,
+      member: afterResume.member,
+      resumedFresh: true,
+      resumedRecord: verifiedRecord,
+    };
+  }
+
+  /**
+   * Delegates Group native session discovery directly to the unified unbounded 9-host
+   * `discoverNativeHarnessSessionsDetailed({ unbounded: true, includeKettu: true })` +
+   * `HostBridgeRegistry.listAggregatedSessions` pipeline.
+   */
   discoverNativeSessions(opts: {
     harnessId?: string;
     query?: string;
@@ -396,13 +813,45 @@ export class GroupService {
     userHomeDir?: string;
     visibility?: SessionVisibilityContext;
   } = {}): NativeHarnessSessionSummary[] {
-    return discoverNativeHarnessSessions({
-      ...opts,
+    const detailed = discoverNativeHarnessSessionsDetailed({
+      unbounded: true,
+      includeKettu: true,
+      harnessStateDir: this.daemon.paths.harnessStateDir,
+      ...(opts.userHomeDir ? { userHomeDir: opts.userHomeDir } : {}),
       activeHostContexts: this.daemon.listHostContexts(),
     });
+    const aggregated = this.daemon.bridges.listAggregatedSessions({
+      ...(opts.harnessId ? { host: opts.harnessId } : {}),
+      cwdScope: "all",
+      nativeSessions: detailed.sessions,
+      archivedNativeKeys: detailed.archivedKeys,
+    });
+    const projected = opts.visibility
+      ? applyHostDescriptorVisibilityProjection(aggregated, opts.visibility)
+      : aggregated;
+    const query = opts.query?.trim().toLowerCase() ?? "";
+    const filtered = projected
+      .filter((desc) => isBindableNativeHostSession(desc))
+      .filter((desc) => {
+        if (!query) return true;
+        return (
+          (desc.title?.toLowerCase().includes(query) ?? false) ||
+          desc.sessionId.toLowerCase().includes(query) ||
+          (desc.cwd?.toLowerCase().includes(query) ?? false) ||
+          (desc.projectName?.toLowerCase().includes(query) ?? false) ||
+          desc.hostKind.toLowerCase().includes(query) ||
+          (desc.model?.toLowerCase().includes(query) ?? false)
+        );
+      })
+      .map((desc) => hostSessionToNativeSummary(desc));
+
+    if (opts.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0) {
+      return filtered.slice(0, Math.floor(opts.limit));
+    }
+    return filtered;
   }
 
-  private decodeGroupRow(row: RawGroupRow): GroupRoom {
+  private decodeGroupRow(row: RawGroupRow): ResolvedGroupRoom {
     const memberRows = this.daemon.db
       .prepare(
         `SELECT * FROM plexus_group_members WHERE group_id = ? AND state != 'removed' ORDER BY joined_at ASC, alias ASC`,
@@ -458,14 +907,14 @@ export class GroupService {
     };
   }
 
-  getGroup(groupId: string): GroupRoom | undefined {
+  getGroup(groupId: string): ResolvedGroupRoom | undefined {
     const row = this.daemon.db
       .prepare(`SELECT * FROM plexus_groups WHERE group_id = ?`)
       .get(groupId) as RawGroupRow | undefined;
     return row ? this.decodeGroupRow(row) : undefined;
   }
 
-  listGroups(): GroupRoom[] {
+  listGroups(): ResolvedGroupRoom[] {
     const rows = this.daemon.db
       .prepare(`SELECT * FROM plexus_groups ORDER BY updated_at DESC`)
       .all() as unknown as RawGroupRow[];
@@ -553,72 +1002,159 @@ export class GroupService {
   async deleteGroup(groupId: string): Promise<boolean> {
     const existing = this.getGroup(groupId);
     if (!existing) return false;
-    await this.pauseGroup(groupId);
-    this.loopGuard.delete(groupId);
 
-    // Clean up mirror session rows strictly owned by this group (never touch user native sessions).
     const mirrorSessions = this.daemon.sessions.list({ scopeId: `group:${groupId}` });
-    for (const mirror of mirrorSessions) {
-      const adapter = this.daemon.getAdapterForSession(mirror.sessionId, mirror.harnessId);
-      if (adapter?.runtime.terminateSession) {
-        await Promise.resolve(adapter.runtime.terminateSession(mirror.sessionId)).catch(() => {});
+    const memberKeys = existing.members.map((m) => `${groupId}:${m.memberInstanceId}`);
+    const mirrorIds = new Set<string>([
+      ...existing.members.map((m) => m.mirrorSessionId),
+      ...mirrorSessions.map((s) => s.sessionId),
+    ]);
+
+    // Synchronously seal ALL new direct `/turn`, `/wake`, Tier 3, steer, and preparation entries
+    // AND acquire independent native writer teardown leases BEFORE any `await` or DB deletion.
+    const memberTeardownLeases = existing.members.map((m) => ({
+      mirrorSessionId: m.mirrorSessionId,
+      harnessId: m.harnessId,
+      lease: this.daemon.beginNativeWriterTeardownLeases("group-delete", m.mirrorSessionId, [
+        { harnessId: m.harnessId, nativeSessionId: m.nativeSessionId },
+      ]),
+    }));
+    const confirmedByMirror = new Map<string, boolean>();
+    let deleted = false;
+    this.deletingGroups.add(groupId);
+    for (const key of memberKeys) this.removingMemberInstances.add(key);
+    for (const sid of mirrorIds) {
+      this.removingMirrorSessionIds.add(sid);
+      this.daemon.invalidateSessionAcquisitions(sid);
+      this.daemon.cancelSessionActivity(sid);
+    }
+    for (const waiter of [...this.waiters]) {
+      if (waiter.groupId === groupId) {
+        waiter.cleanup();
+        waiter.resolve([]);
       }
-      this.daemon.unpinSessionAdapter(mirror.sessionId);
-      this.daemon.transcripts.deleteBySession(mirror.sessionId);
-      this.daemon.sessions.delete(mirror.sessionId);
-      this.daemon.bus.publish({
-        scope: `group:${groupId}`,
-        type: "session.deleted",
-        senderId: mirror.sessionId,
-        payload: { sessionId: mirror.sessionId },
+    }
+
+    try {
+      await this.pauseGroup(groupId);
+      this.loopGuard.delete(groupId);
+
+      deleted = this.daemon.db.transaction(() => {
+        this.daemon.outbox.cancelByGroup(groupId);
+        for (const sid of mirrorIds) {
+          this.daemon.transcripts.deleteBySession(sid);
+          this.daemon.sessions.delete(sid);
+        }
+        const { changes } = this.daemon.db.run(
+          `DELETE FROM plexus_groups WHERE group_id = ?`,
+          groupId,
+        );
+        return Number(changes) > 0;
       });
-    }
+      if (!deleted) return false;
 
-    const { changes } = this.daemon.db.run(`DELETE FROM plexus_groups WHERE group_id = ?`, groupId);
-    if (Number(changes) === 0) return false;
-    cleanupManagedAttachments(this.daemon.paths.groupAttachmentsDir, groupId);
-
-    // Cascade-delete the group's dedicated 1:1 Kanban board when no other remaining group references it.
-    let deletedBoardId: string | undefined;
-    if (existing.boardId) {
-      const otherRef = this.daemon.db
-        .prepare(`SELECT COUNT(*) AS cnt FROM plexus_groups WHERE board_id = ?`)
-        .get(existing.boardId) as { cnt: number } | undefined;
-      if ((otherRef?.cnt ?? 0) === 0 && this.kanban.deleteBoard(existing.boardId)) {
-        deletedBoardId = existing.boardId;
+      // Retire all group mirror runtimes after DB delete commits while teardown leases hold native locks.
+      const mirrorTargets = new Map<string, { sessionId: string; harnessId: string }>();
+      for (const m of existing.members) {
+        mirrorTargets.set(m.mirrorSessionId, { sessionId: m.mirrorSessionId, harnessId: m.harnessId });
       }
-    }
+      for (const s of mirrorSessions) {
+        if (!mirrorTargets.has(s.sessionId)) {
+          mirrorTargets.set(s.sessionId, { sessionId: s.sessionId, harnessId: s.harnessId });
+        }
+      }
+      const deletedMirrorIds: string[] = [];
+      for (const mirror of mirrorTargets.values()) {
+        const retired = await this.daemon
+          .retireSessionRuntimeForDeletion(mirror.sessionId, mirror.harnessId)
+          .catch(() => ({ confirmedExited: false }));
+        confirmedByMirror.set(mirror.sessionId, retired.confirmedExited);
+        deletedMirrorIds.push(mirror.sessionId);
+      }
 
-    this.daemon.bus.publish({
-      scope: "global",
-      type: "group.deleted",
-      payload: { groupId, ...(deletedBoardId ? { deletedBoardId } : {}) },
-    });
-    return true;
+      for (const sid of deletedMirrorIds) {
+        this.daemon.bus.publish({
+          scope: `group:${groupId}`,
+          type: "session.deleted",
+          senderId: sid,
+          payload: { sessionId: sid },
+        });
+      }
+      cleanupManagedAttachments(this.daemon.paths.groupAttachmentsDir, groupId);
+
+      // Cascade-delete the group's dedicated 1:1 Kanban board when no other remaining group references it.
+      let deletedBoardId: string | undefined;
+      if (existing.boardId) {
+        const otherRef = this.daemon.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM plexus_groups WHERE board_id = ?`)
+          .get(existing.boardId) as { cnt: number } | undefined;
+        if ((otherRef?.cnt ?? 0) === 0 && this.kanban.deleteBoard(existing.boardId)) {
+          deletedBoardId = existing.boardId;
+        }
+      }
+
+      this.daemon.bus.publish({
+        scope: "global",
+        type: "group.deleted",
+        payload: { groupId, ...(deletedBoardId ? { deletedBoardId } : {}) },
+      });
+      return true;
+    } finally {
+      for (const entry of memberTeardownLeases) {
+        entry.lease.releaseIfSafe({
+          ownershipRemoved: deleted,
+          confirmedExited: confirmedByMirror.get(entry.mirrorSessionId) ?? false,
+        });
+      }
+      this.deletingGroups.delete(groupId);
+      for (const key of memberKeys) this.removingMemberInstances.delete(key);
+      for (const sid of mirrorIds) this.removingMirrorSessionIds.delete(sid);
+    }
   }
 
   /**
    * Adds an existing native Agent Harness session to the group.
    * Strictly rejects non-native or empty session references; never creates a managed session.
+   * Atomically writes member row, immutable collision-free mirror row, and `member_joined` system message in ONE SQLite tx.
    */
   addMember(groupId: string, rawInput: AddGroupMemberInput): { group: GroupRoom; member: GroupMember } {
     const input = AddGroupMemberInputSchema.parse(rawInput);
+    if (this.deletingGroups.has(groupId)) {
+      throw new GroupError(409, `Group "${groupId}" is being deleted`, "group_deleting");
+    }
     const group = this.getGroup(groupId);
     if (!group) throw new GroupError(404, `Unknown group "${groupId}"`);
 
+    const canonicalHarness = canonicalGroupHarnessId(input.harnessId);
     const duplicateNative = group.members.find(
       (m) =>
-        m.harnessId.toLowerCase() === input.harnessId.toLowerCase() &&
+        canonicalGroupHarnessId(m.harnessId).toLowerCase() === canonicalHarness.toLowerCase() &&
         m.nativeSessionId === input.nativeSessionId,
     );
     if (duplicateNative) {
+      this.ensureMemberMirrorSession(group, duplicateNative);
       return { group, member: duplicateNative };
+    }
+
+    // Enforce unified normalized single-writer lock across Group members, active non-detached
+    // Bridge tasks, and active Standalone sessions.
+    try {
+      this.daemon.bridge.assertNativeSessionWriterLockFree(
+        canonicalHarness,
+        input.nativeSessionId,
+      );
+    } catch (err) {
+      throw new GroupError(
+        409,
+        err instanceof Error ? err.message : String(err),
+        "native_session_already_bound",
+      );
     }
 
     const alias =
       input.alias?.trim() ||
       suggestGroupMemberAlias(
-        input.harnessId,
+        canonicalHarness,
         group.members.map((m) => m.alias),
       );
     if (group.members.some((m) => m.alias.toLowerCase() === alias.toLowerCase())) {
@@ -628,16 +1164,19 @@ export class GroupService {
     const channels = [...new Set([GROUP_DEFAULT_CHANNEL, ...(input.channels ?? [])])];
     const now = Date.now();
     const headSeq = Math.max(0, group.nextSeq - 1);
+    const memberInstanceId = `gm_${randomUUID().slice(0, 12)}`;
+    const mirrorId = memberMirrorSessionId(groupId, memberInstanceId);
 
     this.daemon.db.transaction(() => {
       this.daemon.db.run(
         `INSERT INTO plexus_group_members (
-          group_id, alias, harness_id, native_session_id, title, cwd, role, project_id,
+          group_id, alias, harness_id, native_session_id, member_instance_id, title, cwd, role, project_id,
           channels_json, state, last_read_seq, last_post_seq, joined_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?, 0, ?, ?)
         ON CONFLICT(group_id, alias) DO UPDATE SET
           harness_id = excluded.harness_id,
           native_session_id = excluded.native_session_id,
+          member_instance_id = excluded.member_instance_id,
           title = excluded.title,
           cwd = excluded.cwd,
           role = excluded.role,
@@ -647,8 +1186,9 @@ export class GroupService {
           updated_at = excluded.updated_at`,
         groupId,
         alias,
-        input.harnessId,
+        canonicalHarness,
         input.nativeSessionId,
+        memberInstanceId,
         input.title ?? null,
         input.cwd ?? group.cwd,
         input.role ?? null,
@@ -664,16 +1204,16 @@ export class GroupService {
         groupId,
       );
 
-      // Register a read-only inspection mirror in plexus_sessions with plexusOwnedNativeSession=false
-      // so Plexus NEVER deletes or isolates the user's native session files.
+      // Register a read-only inspection mirror keyed on immutable `memberInstanceId`
+      // with `plexusOwnedNativeSession: false` so Plexus NEVER deletes or isolates user native files.
       this.daemon.sessions.upsert(
         {
-          sessionId: memberMirrorSessionId(groupId, alias),
-          harnessId: input.harnessId,
+          sessionId: mirrorId,
+          harnessId: canonicalHarness,
           runtimeTier: "L1",
-          modelTarget: { harnessId: input.harnessId, providerId: input.harnessId, modelId: "default" },
+          modelTarget: { harnessId: canonicalHarness, providerId: canonicalHarness, modelId: "default" },
           nativeSessionId: input.nativeSessionId,
-          ...(input.harnessId === "antigravity"
+          ...(canonicalHarness === "antigravity"
             ? { nativeDeepLink: `conversation://${input.nativeSessionId}` }
             : {}),
           cwd: input.cwd ?? group.cwd,
@@ -690,23 +1230,31 @@ export class GroupService {
           metadata: {
             groupId,
             groupAlias: alias,
+            memberInstanceId,
             nativeUnrestricted: true,
             plexusOwnedNativeSession: false,
           },
         },
       );
+
+      this.appendMessageInternal(groupId, {
+        channel: GROUP_DEFAULT_CHANNEL,
+        fromKind: "system",
+        fromId: "system",
+        fromAlias: "系统",
+        body: `原生成员 @${alias}（${canonicalHarness} · ${input.title ?? input.nativeSessionId.slice(0, 8)}）已加入群聊。`,
+        metadata: {
+          event: "member_joined",
+          alias,
+          harnessId: canonicalHarness,
+          nativeSessionId: input.nativeSessionId,
+          memberInstanceId,
+        },
+      });
     });
 
     const updatedGroup = this.getGroup(groupId)!;
-    const member = updatedGroup.members.find((m) => m.alias === alias)!;
-    this.appendMessageInternal(groupId, {
-      channel: GROUP_DEFAULT_CHANNEL,
-      fromKind: "system",
-      fromId: "system",
-      fromAlias: "系统",
-      body: `原生成员 @${member.alias}（${member.harnessId} · ${member.title ?? member.nativeSessionId.slice(0, 8)}）已加入群聊。`,
-      metadata: { event: "member_joined", alias: member.alias, harnessId: member.harnessId },
-    });
+    const member = updatedGroup.members.find((m) => m.memberInstanceId === memberInstanceId)!;
     this.daemon.bus.publish({
       scope: `group:${groupId}`,
       type: "group.member_joined",
@@ -721,15 +1269,21 @@ export class GroupService {
     rawInput: RenameGroupMemberRequest,
   ): { group: GroupRoom; member: GroupMember } {
     const input = RenameGroupMemberRequestSchema.parse(rawInput);
+    if (this.deletingGroups.has(groupId)) {
+      throw new GroupError(409, `Group "${groupId}" is being deleted`, "group_deleting");
+    }
     const group = this.getGroup(groupId);
     if (!group) throw new GroupError(404, `Unknown group "${groupId}"`);
     const member = group.members.find((m) => m.alias.toLowerCase() === oldAlias.toLowerCase());
     if (!member) throw new GroupError(404, `Member "@${oldAlias}" not found in group "${groupId}"`);
+    if (this.removingMemberInstances.has(`${groupId}:${member.memberInstanceId}`)) {
+      throw new GroupError(409, `Member "@${member.alias}" is currently being removed`, "group_member_removed");
+    }
 
     const nextAlias = input.alias.trim();
     const collision = group.members.find(
       (m) =>
-        m.alias.toLowerCase() !== member.alias.toLowerCase() &&
+        m.memberInstanceId !== member.memberInstanceId &&
         m.alias.toLowerCase() === nextAlias.toLowerCase(),
     );
     if (collision) {
@@ -745,34 +1299,34 @@ export class GroupService {
     }
 
     const now = Date.now();
-    const oldMirrorId = memberMirrorSessionId(groupId, member.alias);
-    const newMirrorId = memberMirrorSessionId(groupId, nextAlias);
-    const existingMirror = this.daemon.sessions.getWithMetadata(oldMirrorId);
+    // `mirrorSessionId` is strictly invariant across renames!
+    const mirrorId = member.mirrorSessionId;
+    const canonicalHarness = canonicalGroupHarnessId(member.harnessId);
+    const existingMirror = this.daemon.sessions.getWithMetadata(mirrorId);
 
     this.daemon.db.transaction(() => {
-      this.daemon.db.run(
+      const upd = this.daemon.db.run(
         `UPDATE plexus_group_members
          SET alias = ?, role = ?, updated_at = ?
-         WHERE group_id = ? AND alias = ?`,
+         WHERE group_id = ? AND member_instance_id = ? AND state != 'removed'`,
         nextAlias,
         nextRole ?? null,
         now,
         groupId,
-        member.alias,
+        member.memberInstanceId,
       );
+      if (Number(upd.changes) !== 1) {
+        throw new GroupError(409, `Member "@${member.alias}" was concurrently removed`, "group_member_removed");
+      }
       this.daemon.db.run(
         `UPDATE plexus_groups SET updated_at = ? WHERE group_id = ?`,
         now,
         groupId,
       );
 
-      if (oldMirrorId !== newMirrorId) {
-        this.daemon.transcripts.rekeySession(oldMirrorId, newMirrorId);
-        this.daemon.db.run(`DELETE FROM plexus_sessions WHERE session_id = ?`, oldMirrorId);
-      }
       this.daemon.sessions.upsert(
         {
-          sessionId: newMirrorId,
+          sessionId: mirrorId,
           harnessId: member.harnessId,
           runtimeTier: existingMirror?.session.runtimeTier ?? "L1",
           modelTarget: existingMirror?.session.modelTarget ?? {
@@ -781,7 +1335,7 @@ export class GroupService {
             modelId: "default",
           },
           nativeSessionId: member.nativeSessionId,
-          ...(member.harnessId === "antigravity"
+          ...(canonicalHarness === "antigravity"
             ? { nativeDeepLink: `conversation://${member.nativeSessionId}` }
             : {}),
           cwd: member.cwd ?? group.cwd,
@@ -799,47 +1353,61 @@ export class GroupService {
             ...(existingMirror?.metadata ?? {}),
             groupId,
             groupAlias: nextAlias,
+            memberInstanceId: member.memberInstanceId,
             nativeUnrestricted: true,
             plexusOwnedNativeSession: false,
           },
         },
       );
+
+      if (aliasChanged) {
+        this.daemon.outbox.updateGroupMemberAlias(
+          groupId,
+          canonicalHarness,
+          member.nativeSessionId,
+          member.memberInstanceId,
+          nextAlias,
+        );
+        this.appendMessageInternal(groupId, {
+          channel: GROUP_DEFAULT_CHANNEL,
+          fromKind: "system",
+          fromId: "system",
+          fromAlias: "系统",
+          body: `成员 @${member.alias} 已更名为 @${nextAlias}。`,
+          metadata: {
+            event: "member_renamed",
+            oldAlias: member.alias,
+            alias: nextAlias,
+            harnessId: canonicalHarness,
+            nativeSessionId: member.nativeSessionId,
+            memberInstanceId: member.memberInstanceId,
+          },
+        });
+      }
     });
 
     if (aliasChanged) {
-      const oldTurnKey = `${groupId}:${member.alias}`;
-      const active = this.activeTurns.get(oldTurnKey);
+      const turnKey = `${groupId}:${member.memberInstanceId}`;
+      const active = this.activeTurns.get(turnKey);
       if (active) {
-        this.activeTurns.delete(oldTurnKey);
-        this.activeTurns.set(`${groupId}:${nextAlias}`, {
-          ...active,
-          alias: nextAlias,
-          sessionId: newMirrorId,
-        });
+        active.alias = nextAlias;
       }
       for (const waiter of this.waiters) {
-        if (waiter.groupId === groupId && waiter.alias?.toLowerCase() === member.alias.toLowerCase()) {
+        if (
+          waiter.groupId === groupId &&
+          (waiter.memberInstanceId
+            ? waiter.memberInstanceId === member.memberInstanceId
+            : waiter.alias?.toLowerCase() === member.alias.toLowerCase())
+        ) {
           waiter.alias = nextAlias;
         }
       }
     }
 
     const updatedGroup = this.getGroup(groupId)!;
-    const updatedMember = updatedGroup.members.find((m) => m.alias === nextAlias)!;
-    if (aliasChanged) {
-      this.appendMessageInternal(groupId, {
-        channel: GROUP_DEFAULT_CHANNEL,
-        fromKind: "system",
-        fromId: "system",
-        fromAlias: "系统",
-        body: `成员 @${member.alias} 已更名为 @${updatedMember.alias}。`,
-        metadata: {
-          event: "member_renamed",
-          oldAlias: member.alias,
-          alias: updatedMember.alias,
-        },
-      });
-    }
+    const updatedMember = updatedGroup.members.find(
+      (m) => m.memberInstanceId === member.memberInstanceId,
+    )!;
     this.daemon.bus.publish({
       scope: `group:${groupId}`,
       type: "group.member_renamed",
@@ -847,8 +1415,9 @@ export class GroupService {
         groupId,
         oldAlias: member.alias,
         alias: updatedMember.alias,
-        oldMirrorSessionId: oldMirrorId,
-        mirrorSessionId: newMirrorId,
+        memberInstanceId: member.memberInstanceId,
+        oldMirrorSessionId: mirrorId,
+        mirrorSessionId: mirrorId,
         member: updatedMember,
         group: updatedGroup,
       },
@@ -862,61 +1431,165 @@ export class GroupService {
     const member = group.members.find((m) => m.alias.toLowerCase() === alias.toLowerCase());
     if (!member) throw new GroupError(404, `Member "@${alias}" not found in group "${groupId}"`);
 
-    const mirrorId = memberMirrorSessionId(groupId, member.alias);
-    const turnKey = `${groupId}:${member.alias}`;
-    const active = this.activeTurns.get(turnKey);
+    const memberKey = `${groupId}:${member.memberInstanceId}`;
+    const mirrorId = member.mirrorSessionId;
+    const canonicalHarness = canonicalGroupHarnessId(member.harnessId);
+    const expectedAdapter = this.daemon.getAdapterForSession(mirrorId, member.harnessId);
+
+    // Synchronously seal ALL new direct `/turn`, `/wake`, Tier 3, hot steer, lane dequeue, and preparation entries BEFORE any `await`!
+    this.removingMemberInstances.add(memberKey);
+    this.removingMirrorSessionIds.add(mirrorId);
+    this.daemon.invalidateSessionAcquisitions(mirrorId);
+
+    const active = this.activeTurns.get(memberKey);
     if (active) {
       active.abortController.abort("member_removed");
-      this.activeTurns.delete(turnKey);
-      const adapter = this.daemon.getAdapterForSession(mirrorId, member.harnessId);
-      if (adapter) {
-        await Promise.race([
-          adapter.runtime.cancelSession(mirrorId).catch(() => {}),
-          new Promise<void>((resolveTimeout) => setTimeout(resolveTimeout, 1_500)),
-        ]);
-      }
-      this.daemon.unpinSessionAdapter(mirrorId);
+      this.activeTurns.delete(memberKey);
     }
+    // Deadlock-free cancellation of any direct `/turn` or `/wake` preparation or execution on `mirrorId`.
+    this.daemon.cancelSessionActivity(mirrorId);
 
     for (const waiter of [...this.waiters]) {
-      if (waiter.groupId === groupId && waiter.alias?.toLowerCase() === member.alias.toLowerCase()) {
+      if (
+        waiter.groupId === groupId &&
+        (waiter.memberInstanceId
+          ? waiter.memberInstanceId === member.memberInstanceId
+          : waiter.alias?.toLowerCase() === member.alias.toLowerCase())
+      ) {
         waiter.cleanup();
         waiter.resolve([]);
       }
     }
 
-    const now = Date.now();
-    this.daemon.db.transaction(() => {
-      this.daemon.db.run(
-        `DELETE FROM plexus_group_members WHERE group_id = ? AND alias = ?`,
-        groupId,
-        member.alias,
-      );
-      // Remove only Plexus's read-only mirror rows; native session files are never touched.
-      this.daemon.db.run(`DELETE FROM plexus_sessions WHERE session_id = ?`, mirrorId);
-      this.daemon.transcripts.deleteBySession(mirrorId);
-      this.daemon.db.run(
-        `UPDATE plexus_groups SET updated_at = ? WHERE group_id = ?`,
-        now,
-        groupId,
-      );
-    });
+    // Synchronously acquire independent native writer teardown lease before removing persisted membership.
+    const teardownLeases = this.daemon.beginNativeWriterTeardownLeases("group-remove", mirrorId, [
+      { harnessId: member.harnessId, nativeSessionId: member.nativeSessionId },
+    ]);
+    let deletedByCas = false;
+    let removeConfirmedExited = false;
+    try {
+      let cancelFailedOrTimedOut = false;
+      if (expectedAdapter) {
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const outcome = await Promise.race([
+            expectedAdapter.runtime
+              .cancelSession(mirrorId)
+              .then(() => "ok" as const)
+              .catch(() => "failed" as const),
+            new Promise<"timeout">((resolveTimeout) => {
+              timeoutHandle = setTimeout(() => resolveTimeout("timeout"), 1_500);
+            }),
+          ]);
+          if (outcome !== "ok") {
+            cancelFailedOrTimedOut = true;
+          }
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
+      }
 
-    const updated = this.getGroup(groupId)!;
-    this.appendMessageInternal(groupId, {
-      channel: GROUP_DEFAULT_CHANNEL,
-      fromKind: "system",
-      fromId: "system",
-      fromAlias: "系统",
-      body: `成员 @${member.alias} 已移出群聊（原生会话本体不受影响）。`,
-      metadata: { event: "member_removed", alias: member.alias },
-    });
-    this.daemon.bus.publish({
-      scope: `group:${groupId}`,
-      type: "group.member_removed",
-      payload: { groupId, alias: member.alias, mirrorSessionId: mirrorId, group: updated },
-    });
-    return updated;
+      const now = Date.now();
+      deletedByCas = this.daemon.db.transaction(() => {
+        const res = this.daemon.db.run(
+          `DELETE FROM plexus_group_members
+           WHERE group_id = ? AND member_instance_id = ? AND harness_id = ? AND native_session_id = ? AND alias = ?`,
+          groupId,
+          member.memberInstanceId,
+          member.harnessId,
+          member.nativeSessionId,
+          member.alias,
+        );
+        if (Number(res.changes) !== 1) {
+          const stillSame = this.daemon.db
+            .prepare(
+              `SELECT alias FROM plexus_group_members WHERE group_id = ? AND member_instance_id = ? AND state != 'removed' LIMIT 1`,
+            )
+            .get(groupId, member.memberInstanceId) as { alias?: string } | undefined;
+          if (stillSame) {
+            throw new GroupError(
+              409,
+              `Member "@${member.alias}" was concurrently renamed to "@${stillSame.alias}" during removal`,
+              "member_renamed_in_flight",
+            );
+          }
+          return false;
+        }
+        // Remove only Plexus's read-only mirror rows; native session files are never touched.
+        this.daemon.db.run(`DELETE FROM plexus_sessions WHERE session_id = ?`, mirrorId);
+        this.daemon.transcripts.deleteBySession(mirrorId);
+        this.daemon.outbox.cancelByGroupMember(
+          groupId,
+          canonicalHarness,
+          member.nativeSessionId,
+          member.memberInstanceId,
+        );
+        this.daemon.db.run(
+          `UPDATE plexus_groups SET updated_at = ? WHERE group_id = ?`,
+          now,
+          groupId,
+        );
+        this.appendMessageInternal(groupId, {
+          channel: GROUP_DEFAULT_CHANNEL,
+          fromKind: "system",
+          fromId: "system",
+          fromAlias: "系统",
+          body: `成员 @${member.alias} 已移出群聊（原生会话本体不受影响）。`,
+          metadata: {
+            event: "member_removed",
+            alias: member.alias,
+            harnessId: canonicalHarness,
+            nativeSessionId: member.nativeSessionId,
+            memberInstanceId: member.memberInstanceId,
+          },
+        });
+        return true;
+      });
+
+      if (deletedByCas) {
+        const retired = await this.daemon
+          .retireSessionRuntimeForDeletion(mirrorId, member.harnessId, {
+            skipCancel: Boolean(expectedAdapter),
+            priorCancelFailed: cancelFailedOrTimedOut,
+            ...(expectedAdapter ? { priorCancelAdapter: expectedAdapter } : {}),
+          })
+          .catch(() => ({ confirmedExited: false }));
+        removeConfirmedExited = retired.confirmedExited;
+      }
+      // Re-read authoritative Group snapshot AFTER waiting for runtime retirement so members
+      // added during A's termination are preserved in both the event and HTTP response.
+      const updated = this.getGroup(groupId);
+      if (deletedByCas) {
+        this.daemon.bus.publish({
+          scope: `group:${groupId}`,
+          type: "session.deleted",
+          senderId: mirrorId,
+          payload: { sessionId: mirrorId },
+        });
+        this.daemon.bus.publish({
+          scope: `group:${groupId}`,
+          type: "group.member_removed",
+          payload: {
+            groupId,
+            alias: member.alias,
+            memberInstanceId: member.memberInstanceId,
+            mirrorSessionId: mirrorId,
+            ...(updated ? { group: updated } : {}),
+          },
+        });
+      }
+      if (!updated) {
+        throw new GroupError(404, `Group "${groupId}" no longer exists`);
+      }
+      return updated;
+    } finally {
+      teardownLeases.releaseIfSafe({
+        ownershipRemoved: deletedByCas,
+        confirmedExited: removeConfirmedExited,
+      });
+      this.removingMemberInstances.delete(memberKey);
+      this.removingMirrorSessionIds.delete(mirrorId);
+    }
   }
 
   manageChannel(groupId: string, rawAction: GroupChannelAction): GroupRoom {
@@ -973,11 +1646,11 @@ export class GroupService {
           ? [...new Set([...member.channels, action.channel])]
           : member.channels.filter((c) => c.toLowerCase() !== action.channel.toLowerCase());
       this.daemon.db.run(
-        `UPDATE plexus_group_members SET channels_json = ?, updated_at = ? WHERE group_id = ? AND alias = ?`,
+        `UPDATE plexus_group_members SET channels_json = ?, updated_at = ? WHERE group_id = ? AND member_instance_id = ?`,
         JSON.stringify(nextMemberChannels),
         now,
         groupId,
-        member.alias,
+        member.memberInstanceId,
       );
     }
 
@@ -1035,12 +1708,9 @@ export class GroupService {
       if (turn.groupId !== groupId) continue;
       turn.abortController.abort("group_paused");
       this.activeTurns.delete(key);
-      const member = group.members.find((m) => m.alias === turn.alias);
-      if (member) {
-        const adapter = this.daemon.getAdapterForSession(turn.sessionId, member.harnessId);
-        if (adapter) {
-          await adapter.runtime.cancelSession(turn.sessionId).catch(() => {});
-        }
+      const adapter = this.daemon.getAdapterForSession(turn.sessionId, turn.harnessId);
+      if (adapter) {
+        await adapter.runtime.cancelSession(turn.sessionId).catch(() => {});
       }
     }
 
@@ -1118,21 +1788,84 @@ export class GroupService {
     return rows.map(decodeMessageRow);
   }
 
-  private setMemberState(groupId: string, alias: string, state: GroupMemberState): void {
+  /**
+   * Character-offset paginated reader for arbitrarily large Group messages (e.g. 200k-char CJK
+   * messages surviving 512 KiB MCP frame limits cleanly without emergency shedding).
+   */
+  readMessagePaginated(
+    groupId: string,
+    opts: { seq: number; bodyOffset?: number; bodyLimit?: number },
+  ): GroupMessagePage | undefined {
+    const row = this.daemon.db
+      .prepare(`SELECT * FROM plexus_group_messages WHERE group_id = ? AND seq = ? LIMIT 1`)
+      .get(groupId, Math.floor(opts.seq)) as RawGroupMessageRow | undefined;
+    if (!row) return undefined;
+    const decoded = decodeMessageRow(row);
+    const full = decoded.body;
+    const totalChars = full.length;
+    const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(opts.bodyOffset ?? 0)));
+    const safeLimit = Math.max(
+      1,
+      Math.min(MAX_GROUP_READ_BODY_LIMIT, Math.floor(opts.bodyLimit ?? DEFAULT_GROUP_READ_BODY_LIMIT)),
+    );
+    const remaining = full.slice(safeOffset);
+    const slice = sliceUtf16Safe(remaining, safeLimit);
+    const nextOffset = safeOffset + slice.length;
+    const hasMore = nextOffset < totalChars;
+    return {
+      groupId: decoded.groupId,
+      seq: decoded.seq,
+      messageId: decoded.id,
+      channel: decoded.channel,
+      fromKind: decoded.fromKind,
+      fromAlias: decoded.fromAlias,
+      body: slice,
+      bodyOffset: safeOffset,
+      bodyLimit: safeLimit,
+      bodyTotalChars: totalChars,
+      bodyHasMore: hasMore,
+      nextBodyOffset: hasMore ? nextOffset : null,
+      attachments: {
+        images: decoded.images ?? [],
+        files: decoded.files ?? [],
+      },
+      skills: decoded.skills ?? [],
+      createdAt: decoded.createdAt,
+    };
+  }
+
+  private setMemberStateByInstance(
+    groupId: string,
+    memberInstanceId: string,
+    fallbackAlias: string,
+    state: GroupMemberState,
+  ): void {
     if (!this.daemon.db.isOpen) return;
+    if (
+      this.deletingGroups.has(groupId) ||
+      this.removingMemberInstances.has(`${groupId}:${memberInstanceId}`)
+    ) {
+      return;
+    }
     const now = Date.now();
-    this.daemon.db.run(
-      `UPDATE plexus_group_members SET state = ?, updated_at = ? WHERE group_id = ? AND alias = ?`,
+    const res = this.daemon.db.run(
+      `UPDATE plexus_group_members SET state = ?, updated_at = ?
+       WHERE group_id = ? AND member_instance_id = ? AND state != 'removed'`,
       state,
       now,
       groupId,
-      alias,
+      memberInstanceId,
     );
+    if (Number(res.changes) === 0) return;
+    const liveRow = this.daemon.db
+      .prepare(`SELECT alias FROM plexus_group_members WHERE group_id = ? AND member_instance_id = ? LIMIT 1`)
+      .get(groupId, memberInstanceId) as { alias?: string } | undefined;
+    const alias = liveRow?.alias ?? fallbackAlias;
     this.daemon.bus.publish({
       scope: `group:${groupId}`,
       type: "group.member_state",
       senderId: alias,
-      payload: { groupId, alias, state, updatedAt: now },
+      payload: { groupId, alias, memberInstanceId, state, updatedAt: now },
     });
   }
 
@@ -1144,6 +1877,7 @@ export class GroupService {
       fromKind: GroupMessage["fromKind"];
       fromId: string;
       fromAlias: string;
+      fromMemberInstanceId?: string;
       body: string;
       skills?: string[];
       images?: PersistedAttachmentImage[];
@@ -1151,7 +1885,7 @@ export class GroupService {
       replyToSeq?: number;
       metadata?: Record<string, unknown>;
     },
-  ): { message: GroupMessage; targetAliases: string[]; group: GroupRoom } {
+  ): { message: GroupMessage; targetAliases: string[]; group: ResolvedGroupRoom } {
     return this.daemon.db.transaction(() => {
       const group = this.getGroup(groupId);
       if (!group) throw new GroupError(404, `Unknown group "${groupId}"`);
@@ -1225,16 +1959,29 @@ export class GroupService {
       );
 
       if (input.fromKind === "member") {
-        this.daemon.db.run(
-          `UPDATE plexus_group_members
-           SET last_post_seq = ?, last_read_seq = MAX(last_read_seq, ?), updated_at = ?
-           WHERE group_id = ? AND alias = ?`,
-          seq,
-          seq,
-          now,
-          groupId,
-          input.fromAlias,
-        );
+        if (input.fromMemberInstanceId) {
+          this.daemon.db.run(
+            `UPDATE plexus_group_members
+             SET last_post_seq = ?, last_read_seq = MAX(last_read_seq, ?), updated_at = ?
+             WHERE group_id = ? AND member_instance_id = ? AND state != 'removed'`,
+            seq,
+            seq,
+            now,
+            groupId,
+            input.fromMemberInstanceId,
+          );
+        } else {
+          this.daemon.db.run(
+            `UPDATE plexus_group_members
+             SET last_post_seq = ?, last_read_seq = MAX(last_read_seq, ?), updated_at = ?
+             WHERE group_id = ? AND alias = ? AND state != 'removed'`,
+            seq,
+            seq,
+            now,
+            groupId,
+            input.fromAlias,
+          );
+        }
       }
 
       const message: GroupMessage = {
@@ -1299,17 +2046,19 @@ export class GroupService {
     return wokenAliases;
   }
 
-  private hasActiveWaiterFor(groupId: string, alias: string): boolean {
+  private hasActiveWaiterFor(groupId: string, member: ResolvedGroupMember): boolean {
     for (const w of this.waiters) {
-      if (w.groupId === groupId && w.alias?.toLowerCase() === alias.toLowerCase()) {
-        return true;
-      }
+      if (w.groupId !== groupId) continue;
+      if (w.memberInstanceId && w.memberInstanceId === member.memberInstanceId) return true;
+      if (!w.memberInstanceId && w.alias?.toLowerCase() === member.alias.toLowerCase()) return true;
     }
     return false;
   }
 
   /**
    * Zero-polling recoverable wait (`swarm_wait` equivalent) for native sessions attached via MCP/CLI.
+   * Binds `last_read_seq` updates strictly to immutable `(groupId, harnessId, nativeSessionId, memberInstanceId)`
+   * so alias renames and reuse never cross-contaminate read watermarks.
    */
   waitMessages(
     groupId: string,
@@ -1325,6 +2074,9 @@ export class GroupService {
     const group = this.getGroup(groupId);
     if (!group) throw new GroupError(404, `Unknown group "${groupId}"`);
 
+    const matchedMember = opts.alias
+      ? group.members.find((m) => m.alias.toLowerCase() === opts.alias!.toLowerCase())
+      : undefined;
     const sinceSeq = Math.max(0, opts.sinceSeq ?? 0);
     const mentionsOnly = opts.mentionsOnly ?? Boolean(opts.alias);
     const timeoutMs = Math.max(
@@ -1332,22 +2084,31 @@ export class GroupService {
       Math.min(MAX_WAIT_TIMEOUT_MS, opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
     );
 
+    const advanceReadSeq = (seq: number) => {
+      if (!this.daemon.db.isOpen || seq <= sinceSeq) return;
+      if (matchedMember) {
+        this.daemon.db.run(
+          `UPDATE plexus_group_members
+           SET last_read_seq = MAX(last_read_seq, ?), updated_at = ?
+           WHERE group_id = ? AND harness_id = ? AND native_session_id = ? AND member_instance_id = ? AND state != 'removed'`,
+          seq,
+          Date.now(),
+          groupId,
+          matchedMember.harnessId,
+          matchedMember.nativeSessionId,
+          matchedMember.memberInstanceId,
+        );
+      }
+    };
+
     // Check unread backlog immediately before parking.
     const backlog = this.listMessages(groupId, { afterSeq: sinceSeq, channel: opts.channel, limit: 100 })
       .filter((m) =>
-        mentionsOnly && opts.alias ? m.mentionAll || m.mentions.includes(opts.alias) : true,
+        mentionsOnly && opts.alias ? m.mentionAll || m.mentions.includes(matchedMember?.alias ?? opts.alias) : true,
       );
     if (backlog.length > 0) {
       const maxSeq = backlog[backlog.length - 1]!.seq;
-      if (opts.alias) {
-        this.daemon.db.run(
-          `UPDATE plexus_group_members SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE group_id = ? AND alias = ?`,
-          maxSeq,
-          Date.now(),
-          groupId,
-          opts.alias,
-        );
-      }
+      advanceReadSeq(maxSeq);
       return Promise.resolve({ timedOut: false, messages: backlog, cursorSeq: maxSeq });
     }
 
@@ -1361,15 +2122,7 @@ export class GroupService {
         this.waiters.delete(waiter);
         const cursorSeq =
           messages.length > 0 ? messages[messages.length - 1]!.seq : sinceSeq;
-        if (opts.alias && cursorSeq > sinceSeq && this.daemon.db.isOpen) {
-          this.daemon.db.run(
-            `UPDATE plexus_group_members SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE group_id = ? AND alias = ?`,
-            cursorSeq,
-            Date.now(),
-            groupId,
-            opts.alias,
-          );
-        }
+        advanceReadSeq(cursorSeq);
         resolveWait({ timedOut, messages, cursorSeq });
       };
 
@@ -1379,7 +2132,14 @@ export class GroupService {
 
       const waiter: GroupWaiter = {
         groupId,
-        alias: opts.alias,
+        alias: matchedMember?.alias ?? opts.alias,
+        ...(matchedMember
+          ? {
+              memberInstanceId: matchedMember.memberInstanceId,
+              harnessId: matchedMember.harnessId,
+              nativeSessionId: matchedMember.nativeSessionId,
+            }
+          : {}),
         channel: opts.channel,
         mentionsOnly,
         sinceSeq,
@@ -1420,7 +2180,6 @@ export class GroupService {
       input.fromAlias?.trim() || (fromKind === "user" ? "用户" : fromKind === "system" ? "系统" : "member");
     const fromId = input.fromId?.trim() || (fromKind === "user" ? "user" : fromAlias);
 
-    // Human user message always clears cooldown immediately.
     if (fromKind === "user") {
       this.loopGuard.reset(groupId);
       this.daemon.db.run(
@@ -1429,13 +2188,12 @@ export class GroupService {
       );
     }
 
-    // Track which native members currently have an active MCP wait before commit wakes them.
-    const preWaitingAliases = new Set<string>();
+    const preWaitingInstances = new Set<string>();
     const preGroup = this.getGroup(groupId);
     if (!preGroup) throw new GroupError(404, `Unknown group "${groupId}"`);
     for (const m of preGroup.members) {
-      if (this.hasActiveWaiterFor(groupId, m.alias)) {
-        preWaitingAliases.add(m.alias);
+      if (this.hasActiveWaiterFor(groupId, m)) {
+        preWaitingInstances.add(m.memberInstanceId);
       }
     }
 
@@ -1460,12 +2218,18 @@ export class GroupService {
       runtimeFiles: staged.runtimeFiles,
     };
 
+    const senderMember =
+      fromKind === "member"
+        ? preGroup.members.find((m) => m.alias.toLowerCase() === fromAlias.toLowerCase())
+        : undefined;
+
     const { message, targetAliases, group } = this.appendMessageInternal(groupId, {
       messageId,
       channel,
       fromKind,
       fromId,
       fromAlias,
+      ...(senderMember ? { fromMemberInstanceId: senderMember.memberInstanceId } : {}),
       body: input.body,
       ...(preparedSkills.requestedSkills.length > 0
         ? { skills: preparedSkills.requestedSkills }
@@ -1484,7 +2248,6 @@ export class GroupService {
       return { message, dispatchedAliases: [] };
     }
 
-    // Enforce sliding-window BotLoopGuard strictly on autonomous member-to-member dispatches.
     if (fromKind === "member") {
       const verdict = this.loopGuard.admit(groupId, group.loopGuard);
       if (!verdict.allowed) {
@@ -1520,7 +2283,7 @@ export class GroupService {
       const member = group.members.find((m) => m.alias === alias);
       if (!member || member.state === "paused" || member.state === "removed") continue;
       dispatchedAliases.push(alias);
-      if (preWaitingAliases.has(alias)) {
+      if (preWaitingInstances.has(member.memberInstanceId)) {
         // Tier 1: live MCP/CLI waiter already received the message via afterCommit.
         continue;
       }
@@ -1596,273 +2359,361 @@ export class GroupService {
   }
 
   private async deliverToNativeMember(
-    group: GroupRoom,
-    member: GroupMember,
+    group: ResolvedGroupRoom,
+    member: ResolvedGroupMember,
     message: GroupMessage,
     delivery?: GroupDeliveryPayload,
   ): Promise<void> {
     if (this.disposed || !this.daemon.db.isOpen) return;
 
-    // Tier 2: Antigravity native live conversation push via registered Host Bridge / Sidecar callback.
-    if (
-      member.harnessId === "antigravity" &&
+    const canonicalHarness = canonicalGroupHarnessId(member.harnessId);
+    const memberInstanceId = member.memberInstanceId;
+    const sessionId = member.mirrorSessionId;
+    const turnKey = `${group.id}:${memberInstanceId}`;
+
+    // Tier 2: Host-bridge native live wakeup (Kettu ALWAYS via HostWakeupDispatcher + parked_offline;
+    // Antigravity when Host Bridge or Sidecar SSE is active). Never synchronously advances `last_read_seq` —
+    // `OutboxStore.complete()` commits completion + `last_read_seq` atomically on confirmed delivery.
+    const isKettuWakeup = canonicalHarness === "kettu";
+    const isAgyWakeup =
+      canonicalHarness === "antigravity" &&
       (this.daemon.bridges.hasOnlineBridge("antigravity") ||
-        this.daemon.hasActiveAntigravitySidecarSse())
-    ) {
+        this.daemon.hasActiveAntigravitySidecarSse());
+
+    if (isKettuWakeup || isAgyWakeup) {
+      if (
+        this.deletingGroups.has(group.id) ||
+        this.removingMemberInstances.has(turnKey)
+      ) {
+        return;
+      }
+      const basePayload: Record<string, unknown> = {
+        ownerHost: canonicalHarness,
+        harnessId: canonicalHarness,
+        groupId: group.id,
+        nativeSessionId: member.nativeSessionId,
+        targetConversationId: member.nativeSessionId,
+        memberInstanceId,
+        seq: message.seq,
+        channel: message.channel,
+        targetAlias: member.alias,
+        ...(member.projectId ? { projectId: member.projectId } : {}),
+      };
+      const extra: Record<string, unknown> = {};
+      if (message.skills && message.skills.length > 0) {
+        extra.skills = message.skills;
+      }
+      if (message.images && message.images.length > 0) {
+        extra.images = message.images.map((img) => ({
+          ...(img.name ? { name: img.name } : {}),
+          mimeType: img.mimeType,
+          ...(img.size !== undefined ? { size: img.size } : {}),
+          ...(img.path ? { path: img.path } : {}),
+        }));
+      }
+      if (message.files && message.files.length > 0) {
+        extra.files = message.files.map((f) => ({
+          name: f.name,
+          ...(f.mimeType ? { mimeType: f.mimeType } : {}),
+          ...(f.size !== undefined ? { size: f.size } : {}),
+          ...(f.path ? { path: f.path } : {}),
+        }));
+      }
+      const maxBusBytes = this.daemon.settings.get().retention.maxBusPayloadBytes;
+      const candidate = Object.keys(extra).length > 0 ? { ...basePayload, ...extra } : basePayload;
+      const finalPayload =
+        Buffer.byteLength(JSON.stringify(candidate), "utf8") <= Math.max(1024, maxBusBytes - 512)
+          ? candidate
+          : basePayload;
+
       this.daemon.bus.publish({
         scope: `group:${group.id}`,
         type: "group.native_wakeup",
         senderId: message.fromAlias,
         targetIds: [member.nativeSessionId],
-        payload: {
-          ownerHost: "antigravity",
-          harnessId: member.harnessId,
-          groupId: group.id,
-          groupName: group.name,
-          boardId: group.boardId,
-          seq: message.seq,
-          channel: message.channel,
-          fromAlias: message.fromAlias,
-          targetAlias: member.alias,
-          targetConversationId: member.nativeSessionId,
-          ...(member.projectId ? { projectId: member.projectId } : {}),
-          body: message.body,
-          ...(message.skills && message.skills.length > 0 ? { skills: message.skills } : {}),
-          ...(message.images && message.images.length > 0
-            ? {
-                images: message.images.map((img) => ({
-                  ...(img.name ? { name: img.name } : {}),
-                  mimeType: img.mimeType,
-                  ...(img.size !== undefined ? { size: img.size } : {}),
-                  ...(img.path ? { path: img.path } : {}),
-                })),
-              }
-            : {}),
-          ...(message.files && message.files.length > 0
-            ? {
-                files: message.files.map((f) => ({
-                  name: f.name,
-                  ...(f.mimeType ? { mimeType: f.mimeType } : {}),
-                  ...(f.size !== undefined ? { size: f.size } : {}),
-                  ...(f.path ? { path: f.path } : {}),
-                })),
-              }
-            : {}),
-          roster: group.members
-            .filter((m) => m.state !== "removed")
-            .map((m) => `@${m.alias} (${m.harnessId})`),
-        },
+        payload: finalPayload,
       });
-      this.daemon.db.run(
-        `UPDATE plexus_group_members SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE group_id = ? AND alias = ?`,
-        message.seq,
-        Date.now(),
-        group.id,
-        member.alias,
-      );
       return;
     }
 
     // Tier 3: Direct unrestricted native session resume via registered harness adapter.
-    const sessionId = memberMirrorSessionId(group.id, member.alias);
-    const adapter = this.daemon.getAdapterForSession(sessionId, member.harnessId);
-    if (!adapter || !(await adapter.runtime.isAvailable())) {
-      this.appendMessageInternal(group.id, {
-        channel: message.channel,
-        fromKind: "system",
-        fromId: "system",
-        fromAlias: "系统",
-        body: `成员 @${member.alias} 对应的运行时「${member.harnessId}」当前未注册或不可用，消息 #${message.seq} 已留在群消息板等待其上线读取。`,
-        metadata: { event: "member_unavailable", alias: member.alias, harnessId: member.harnessId },
-      });
-      return;
-    }
+    // Self-heal missing mirror if member is genuinely live.
+    this.ensureMemberMirrorSession(group, member);
+    const liveAtEntry = this.isLiveGroupMirror(group.id, memberInstanceId, sessionId);
+    if (!liveAtEntry) return;
 
-    const turnKey = `${group.id}:${member.alias}`;
-    const recentHistory = this.listMessages(group.id, { channel: message.channel, limit: 20 });
-    const prompt = formatGroupPromptEnvelope({
-      group,
-      member,
-      message,
-      recentHistory,
-      skillPromptPrefix: delivery?.skillPromptPrefix,
-    });
-    const hasBinaryOrFileAttachments = Boolean(
-      (delivery?.runtimeImages.length ?? 0) > 0 || (delivery?.runtimeFiles.length ?? 0) > 0,
-    );
+    const prepController = new AbortController();
+    const unregisterPrep = this.daemon.registerSessionPrepController(sessionId, prepController);
+    try {
+      const adapter = this.daemon.getAdapterForSession(sessionId, member.harnessId);
+      const available = adapter ? await adapter.runtime.isAvailable() : false;
+      const liveAfterAvail = !prepController.signal.aborted
+        ? this.isLiveGroupMirror(group.id, memberInstanceId, sessionId)
+        : undefined;
+      if (!liveAfterAvail) return;
 
-    // If this native member is already mid-turn and its runtime supports live steering,
-    // steer directly for text-only updates; queue multimodal turns so attachments are never dropped.
-    const activeTurn = this.activeTurns.get(turnKey);
-    if (activeTurn && adapter.runtime.steerTurn && !hasBinaryOrFileAttachments) {
-      try {
-        await adapter.runtime.steerTurn(sessionId, prompt);
-        return;
-      } catch {
-        // Fall through to lane-queued turn below.
-      }
-    }
-
-    await this.daemon.lanes.enqueue(`group:${group.id}:${member.alias}`, async () => {
-      if (this.disposed || !this.daemon.db.isOpen) return;
-      const freshGroup = this.getGroup(group.id);
-      const freshMember = freshGroup?.members.find((m) => m.alias === member.alias);
-      if (!freshGroup || freshGroup.paused || !freshMember || freshMember.state === "removed") {
+      if (!adapter || !available) {
+        this.appendMessageInternal(group.id, {
+          channel: message.channel,
+          fromKind: "system",
+          fromId: "system",
+          fromAlias: "系统",
+          body: `成员 @${liveAfterAvail.alias} 对应的运行时「${liveAfterAvail.harnessId}」当前未注册或不可用，消息 #${message.seq} 已留在群消息板等待其上线读取。`,
+          metadata: {
+            event: "member_unavailable",
+            alias: liveAfterAvail.alias,
+            memberInstanceId,
+            harnessId: liveAfterAvail.harnessId,
+          },
+        });
         return;
       }
 
-      const preTurnPostSeq = freshMember.lastPostSeq;
-      const abortController = new AbortController();
-      this.activeTurns.set(turnKey, {
-        groupId: group.id,
-        alias: member.alias,
-        sessionId,
-        abortController,
+      const recentHistory = this.listMessages(group.id, { channel: message.channel, limit: 20 });
+      const liveGroupNow = this.getGroup(group.id) ?? group;
+      const prompt = formatGroupPromptEnvelope({
+        group: liveGroupNow,
+        member: liveAfterAvail,
+        message,
+        recentHistory,
+        skillPromptPrefix: delivery?.skillPromptPrefix,
       });
-      this.setMemberState(group.id, member.alias, "working");
+      const hasBinaryOrFileAttachments = Boolean(
+        (delivery?.runtimeImages.length ?? 0) > 0 || (delivery?.runtimeFiles.length ?? 0) > 0,
+      );
 
-      try {
-        const ensureResumed = async () => {
-          if (!adapter.runtime.resumeSession) {
-            throw new Error(
-              `Harness "${member.harnessId}" does not support native session resume`,
-            );
+      // Hot steer for text-only updates while a turn is already active (honest boolean return).
+      const activeTurn = this.activeTurns.get(turnKey);
+      if (activeTurn && adapter.runtime.steerTurn && !hasBinaryOrFileAttachments) {
+        if (!prepController.signal.aborted && this.isLiveGroupMirror(group.id, memberInstanceId, sessionId)) {
+          try {
+            const steered = await adapter.runtime.steerTurn(sessionId, prompt);
+            if (steered !== false) {
+              return;
+            }
+          } catch {
+            // Fall through to lane-queued turn below.
           }
-          await adapter.runtime.resumeSession({
-            sessionId,
-            nativeSessionId: member.nativeSessionId,
-            cwd: member.cwd || group.cwd,
-            parentSessionId: group.id,
-            role: member.alias,
-            nativeUnrestricted: true,
-          });
-        };
+        } else {
+          return;
+        }
+      }
 
-        const live = await adapter.runtime.getSessionStatus(sessionId);
-        let resumedFresh = false;
-        if (!live || live.status === "failed" || live.status === "cancelled") {
-          await ensureResumed();
-          resumedFresh = true;
+      // ALL Tier 3 deliveries serialize on the shared immutable `session:${mirrorSessionId}` lane
+      // (identical lane as direct mirror `/turn` and `/wake`) -> strict `maxConcurrentSendTurn === 1`!
+      await this.daemon.lanes.enqueue(`session:${sessionId}`, async () => {
+        if (this.disposed || !this.daemon.db.isOpen || prepController.signal.aborted) return;
+        const freshGroup = this.getGroup(group.id);
+        const freshMember = this.isLiveGroupMirror(group.id, memberInstanceId, sessionId);
+        if (!freshGroup || freshGroup.paused || !freshMember) {
+          return;
         }
 
-        const dispatchTurn = () =>
-          adapter.runtime.sendTurn(
-            {
-              sessionId,
-              prompt,
-              ...(delivery && delivery.runtimeImages.length > 0
-                ? { images: delivery.runtimeImages }
-                : {}),
-              ...(delivery && delivery.runtimeFiles.length > 0
-                ? { files: delivery.runtimeFiles }
-                : {}),
-              ...(delivery && delivery.requestedSkills.length > 0
-                ? { skills: delivery.requestedSkills }
-                : {}),
-              signal: abortController.signal,
-            },
-            (evt) => {
-              if (!this.daemon.db.isOpen) return;
-              this.daemon.bus.publish({
-                scope: `group:${group.id}`,
-                type: "group.member_stream",
-                senderId: member.alias,
-                payload: {
-                  groupId: group.id,
-                  alias: member.alias,
-                  channel: message.channel,
-                  kind: evt.kind,
-                  data: evt.data,
-                },
+        const preTurnPostSeq = freshMember.lastPostSeq;
+        const abortController = new AbortController();
+        const onPrepAbort = () => abortController.abort(prepController.signal.reason ?? "member_removed");
+        prepController.signal.addEventListener("abort", onPrepAbort, { once: true });
+        if (prepController.signal.aborted) {
+          abortController.abort(prepController.signal.reason ?? "member_removed");
+          return;
+        }
+
+        const unregisterTurnPrep = this.daemon.registerSessionPrepController(sessionId, abortController);
+        this.activeTurns.set(turnKey, {
+          groupId: group.id,
+          memberInstanceId,
+          alias: freshMember.alias,
+          sessionId,
+          harnessId: freshMember.harnessId,
+          abortController,
+        });
+        this.setMemberStateByInstance(group.id, memberInstanceId, freshMember.alias, "working");
+
+        try {
+          const acquired = await this.acquireLiveNativeMirrorRuntime({
+            groupId: group.id,
+            memberInstanceId,
+            mirrorSessionId: sessionId,
+            adapter,
+            signal: abortController.signal,
+          });
+          const liveForTurn = this.isLiveGroupMirror(group.id, memberInstanceId, sessionId);
+          if (!liveForTurn || abortController.signal.aborted) {
+            return;
+          }
+
+          const latestGroup = this.getGroup(group.id) ?? acquired.group;
+          const livePrompt = formatGroupPromptEnvelope({
+            group: latestGroup,
+            member: liveForTurn,
+            message,
+            recentHistory: this.listMessages(group.id, { channel: message.channel, limit: 20 }),
+            skillPromptPrefix: delivery?.skillPromptPrefix,
+          });
+
+          const dispatchTurn = () =>
+            adapter.runtime.sendTurn(
+              {
+                sessionId,
+                prompt: livePrompt,
+                ...(delivery && delivery.runtimeImages.length > 0
+                  ? { images: delivery.runtimeImages }
+                  : {}),
+                ...(delivery && delivery.runtimeFiles.length > 0
+                  ? { files: delivery.runtimeFiles }
+                  : {}),
+                ...(delivery && delivery.requestedSkills.length > 0
+                  ? { skills: delivery.requestedSkills }
+                  : {}),
+                signal: abortController.signal,
+              },
+              (evt) => {
+                if (!this.daemon.db.isOpen) return;
+                const streamMember = this.isLiveGroupMirror(group.id, memberInstanceId, sessionId);
+                if (!streamMember) return;
+                this.daemon.bus.publish({
+                  scope: `group:${group.id}`,
+                  type: "group.member_stream",
+                  senderId: streamMember.alias,
+                  payload: {
+                    groupId: group.id,
+                    alias: streamMember.alias,
+                    memberInstanceId,
+                    channel: message.channel,
+                    kind: evt.kind,
+                    data: evt.data,
+                  },
+                });
+              },
+            );
+
+          let outcome;
+          try {
+            outcome = await dispatchTurn();
+          } catch (turnErr) {
+            if (!acquired.resumedFresh && isSessionNotFoundError(turnErr) && !abortController.signal.aborted) {
+              await adapter.runtime.terminateSession?.(sessionId).catch(() => {});
+              await this.acquireLiveNativeMirrorRuntime({
+                groupId: group.id,
+                memberInstanceId,
+                mirrorSessionId: sessionId,
+                adapter,
+                signal: abortController.signal,
+                forceFreshResume: true,
               });
-            },
+              if (!this.isLiveGroupMirror(group.id, memberInstanceId, sessionId) || abortController.signal.aborted) {
+                return;
+              }
+              outcome = await dispatchTurn();
+            } else {
+              throw turnErr;
+            }
+          }
+
+          if (!this.daemon.db.isOpen) return;
+          const afterMember = this.isLiveGroupMirror(group.id, memberInstanceId, sessionId);
+          if (!afterMember) return;
+
+          this.daemon.db.run(
+            `UPDATE plexus_group_members
+             SET last_read_seq = MAX(last_read_seq, ?), updated_at = ?
+             WHERE group_id = ? AND harness_id = ? AND native_session_id = ? AND member_instance_id = ? AND state != 'removed'`,
+            message.seq,
+            Date.now(),
+            group.id,
+            afterMember.harnessId,
+            afterMember.nativeSessionId,
+            memberInstanceId,
           );
 
-        let outcome;
-        try {
-          outcome = await dispatchTurn();
-        } catch (turnErr) {
-          if (!resumedFresh && isSessionNotFoundError(turnErr) && !abortController.signal.aborted) {
-            await adapter.runtime.terminateSession?.(sessionId).catch(() => {});
-            await ensureResumed();
-            outcome = await dispatchTurn();
+          const alreadyPosted = afterMember.lastPostSeq > preTurnPostSeq;
+
+          if (outcome.status === "completed") {
+            this.setMemberStateByInstance(group.id, memberInstanceId, afterMember.alias, "waiting");
+            const replyText = outcome.text?.trim();
+            if (replyText && !alreadyPosted) {
+              this.postMessage(group.id, {
+                channel: message.channel,
+                fromKind: "member",
+                fromId: afterMember.nativeSessionId,
+                fromAlias: afterMember.alias,
+                body: replyText,
+                replyToSeq: message.seq,
+              });
+            }
+          } else if (outcome.status === "cancelled" || abortController.signal.aborted) {
+            const pausedNow = this.getGroup(group.id)?.paused === true;
+            this.setMemberStateByInstance(
+              group.id,
+              memberInstanceId,
+              afterMember.alias,
+              pausedNow ? "paused" : "waiting",
+            );
           } else {
-            throw turnErr;
-          }
-        }
-
-        if (!this.daemon.db.isOpen) return;
-        this.daemon.db.run(
-          `UPDATE plexus_group_members SET last_read_seq = MAX(last_read_seq, ?), updated_at = ? WHERE group_id = ? AND alias = ?`,
-          message.seq,
-          Date.now(),
-          group.id,
-          member.alias,
-        );
-
-        // If the member replied directly without calling `plexus_group(action: "post")`, mirror its reply
-        // onto the group board so peers mentioned in its reply wake seamlessly.
-        const afterMember = this.getGroup(group.id)?.members.find((m) => m.alias === member.alias);
-        const alreadyPosted = (afterMember?.lastPostSeq ?? 0) > preTurnPostSeq;
-
-        if (outcome.status === "completed") {
-          this.setMemberState(group.id, member.alias, "waiting");
-          const replyText = outcome.text?.trim();
-          if (replyText && !alreadyPosted) {
-            this.postMessage(group.id, {
+            this.setMemberStateByInstance(group.id, memberInstanceId, afterMember.alias, "stopped");
+            this.appendMessageInternal(group.id, {
               channel: message.channel,
-              fromKind: "member",
-              fromId: member.nativeSessionId,
-              fromAlias: member.alias,
-              body: replyText,
-              replyToSeq: message.seq,
+              fromKind: "system",
+              fromId: "system",
+              fromAlias: "系统",
+              body: `成员 @${afterMember.alias} 执行中断：${outcome.error ?? "原生会话未能完成本轮回复"}`,
+              metadata: {
+                event: "member_turn_failed",
+                alias: afterMember.alias,
+                memberInstanceId,
+                error: outcome.error,
+              },
             });
           }
-        } else if (outcome.status === "cancelled" || abortController.signal.aborted) {
-          const pausedNow = this.getGroup(group.id)?.paused === true;
-          this.setMemberState(group.id, member.alias, pausedNow ? "paused" : "waiting");
-        } else {
-          this.setMemberState(group.id, member.alias, "stopped");
-          this.appendMessageInternal(group.id, {
-            channel: message.channel,
-            fromKind: "system",
-            fromId: "system",
-            fromAlias: "系统",
-            body: `成员 @${member.alias} 执行中断：${outcome.error ?? "原生会话未能完成本轮回复"}`,
-            metadata: { event: "member_turn_failed", alias: member.alias, error: outcome.error },
-          });
+        } catch (err) {
+          if (err instanceof GroupError && err.code === "group_member_removed") {
+            return;
+          }
+          if (this.daemon.db.isOpen) {
+            const stillLive = this.isLiveGroupMirror(group.id, memberInstanceId, sessionId);
+            if (!stillLive) return;
+            this.setMemberStateByInstance(group.id, memberInstanceId, stillLive.alias, "stopped");
+            const errText = err instanceof Error ? err.message : String(err);
+            this.appendMessageInternal(group.id, {
+              channel: message.channel,
+              fromKind: "system",
+              fromId: "system",
+              fromAlias: "系统",
+              body: `唤醒原生成员 @${stillLive.alias} 失败：${errText}`,
+              metadata: {
+                event: "member_dispatch_error",
+                alias: stillLive.alias,
+                memberInstanceId,
+                error: errText,
+              },
+            });
+          }
+        } finally {
+          prepController.signal.removeEventListener("abort", onPrepAbort);
+          unregisterTurnPrep();
+          if (this.activeTurns.get(turnKey)?.abortController === abortController) {
+            this.activeTurns.delete(turnKey);
+          }
+          // Release idle Codex app-server handles immediately after each group turn so
+          // the native Codex thread's single-writer lock is never left held between turns.
+          if (canonicalHarness === "codex" && adapter.runtime.terminateSession) {
+            await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
+          }
         }
-      } catch (err) {
-        if (this.daemon.db.isOpen) {
-          this.setMemberState(group.id, member.alias, "stopped");
-          const errText = err instanceof Error ? err.message : String(err);
-          this.appendMessageInternal(group.id, {
-            channel: message.channel,
-            fromKind: "system",
-            fromId: "system",
-            fromAlias: "系统",
-            body: `唤醒原生成员 @${member.alias} 失败：${errText}`,
-            metadata: { event: "member_dispatch_error", alias: member.alias, error: errText },
-          });
-        }
-      } finally {
-        if (this.activeTurns.get(turnKey)?.abortController === abortController) {
-          this.activeTurns.delete(turnKey);
-        }
-        // Release idle Codex app-server handles immediately after each group turn so
-        // the native Codex thread's single-writer lock is never left held between turns
-        // or while the user interacts with the thread in Codex Desktop.
-        if (member.harnessId === "codex" && adapter.runtime.terminateSession) {
-          await Promise.resolve(adapter.runtime.terminateSession(sessionId)).catch(() => {});
-        }
-      }
-    });
+      });
+    } finally {
+      unregisterPrep();
+    }
   }
 
   registerRoutes(daemon: PlexusDaemon): void {
     const handleError = (ctx: { sendJson: (status: number, body: unknown) => void }, err: unknown) => {
       const status = err instanceof GroupError ? err.status : 400;
-      ctx.sendJson(status, { error: err instanceof Error ? err.message : String(err) });
+      const code = err instanceof GroupError ? err.code : undefined;
+      ctx.sendJson(status, {
+        ...(code ? { code } : {}),
+        error: err instanceof Error ? err.message : String(err),
+      });
     };
 
     daemon.addRoute(async (ctx) => {
@@ -1904,6 +2755,26 @@ export class GroupService {
           const group = this.getGroup(groupId);
           if (!group) {
             ctx.sendJson(404, { error: `Unknown group "${groupId}"` });
+            return true;
+          }
+          const seqParam = ctx.url.searchParams.get("seq");
+          if (seqParam !== null && Number.isFinite(Number(seqParam))) {
+            const bodyOffsetParam = ctx.url.searchParams.get("bodyOffset");
+            const bodyLimitParam = ctx.url.searchParams.get("bodyLimit");
+            const page = this.readMessagePaginated(groupId, {
+              seq: Number(seqParam),
+              ...(bodyOffsetParam !== null && Number.isFinite(Number(bodyOffsetParam))
+                ? { bodyOffset: Number(bodyOffsetParam) }
+                : {}),
+              ...(bodyLimitParam !== null && Number.isFinite(Number(bodyLimitParam))
+                ? { bodyLimit: Number(bodyLimitParam) }
+                : {}),
+            });
+            if (!page) {
+              ctx.sendJson(404, { error: `Message #${seqParam} not found in group "${groupId}"` });
+              return true;
+            }
+            ctx.sendJson(200, { group, ...page });
             return true;
           }
           const afterSeqParam = ctx.url.searchParams.get("afterSeq");
@@ -1982,6 +2853,26 @@ export class GroupService {
       if (messagesMatch) {
         const groupId = decodeURIComponent(messagesMatch[1]!);
         if (ctx.method === "GET") {
+          const seqParam = ctx.url.searchParams.get("seq");
+          if (seqParam !== null && Number.isFinite(Number(seqParam))) {
+            const bodyOffsetParam = ctx.url.searchParams.get("bodyOffset");
+            const bodyLimitParam = ctx.url.searchParams.get("bodyLimit");
+            const page = this.readMessagePaginated(groupId, {
+              seq: Number(seqParam),
+              ...(bodyOffsetParam !== null && Number.isFinite(Number(bodyOffsetParam))
+                ? { bodyOffset: Number(bodyOffsetParam) }
+                : {}),
+              ...(bodyLimitParam !== null && Number.isFinite(Number(bodyLimitParam))
+                ? { bodyLimit: Number(bodyLimitParam) }
+                : {}),
+            });
+            if (!page) {
+              ctx.sendJson(404, { error: `Message #${seqParam} not found in group "${groupId}"` });
+              return true;
+            }
+            ctx.sendJson(200, page);
+            return true;
+          }
           const afterSeqParam = ctx.url.searchParams.get("afterSeq");
           const channel = ctx.url.searchParams.get("channel") ?? undefined;
           const limitParam = ctx.url.searchParams.get("limit");
@@ -2123,6 +3014,7 @@ export class GroupService {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.daemon.clearGroupService(this);
     this.unsubscribeKanban?.();
     this.unsubscribeKanban = undefined;
     for (const waiter of [...this.waiters]) {

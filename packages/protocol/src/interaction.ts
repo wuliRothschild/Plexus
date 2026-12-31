@@ -91,7 +91,7 @@ export const InteractionRequestSchema = z
     questions: z.array(InteractionQuestionSchema).max(32).optional(),
     status: InteractionStatusSchema,
     decision: InteractionDecisionSchema.optional(),
-    responderId: z.string().max(256).optional(),
+    responderId: z.string().max(320).optional(),
     runId: z.string().max(256).optional(),
     holeSiteId: z.string().max(256).optional(),
     briefState: InteractionBriefStateSchema.optional(),

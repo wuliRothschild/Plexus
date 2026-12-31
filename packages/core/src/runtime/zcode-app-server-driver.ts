@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   accessSync,
   constants,
@@ -44,6 +45,7 @@ import { TYPED_ASK_SCHEMA_EPILOGUE_MARKER, buildTypedAskSchemaEpilogue } from ".
 import {
   buildIsolatedChildEnv,
 } from "./process-isolation.js";
+import { RuntimeProcessSupervisor } from "./process-supervisor.js";
 import {
   injectModelGatewayEnv,
   killChildCleanly,
@@ -91,6 +93,7 @@ interface ActiveTurnWaiter {
 }
 
 interface ActiveZCodeSession {
+  readonly runtimeInstanceId: string;
   record: SessionRecord;
   child: ChildProcessWithoutNullStreams;
   nativeSessionId: string;
@@ -117,6 +120,11 @@ interface ActiveZCodeSession {
   pendingUserInputAborts: Map<string, AbortController>;
   activeTurn?: ActiveTurnWaiter;
   closed: boolean;
+  closing?: boolean;
+  closingPromise?: Promise<void>;
+  boundNotified?: boolean;
+  closedNotified: boolean;
+  suppressClosedHook?: boolean;
 }
 
 function compareSemverDesc(a: string, b: string): number {
@@ -553,8 +561,9 @@ function requestZCodeRpc(
   method: string,
   params: Record<string, unknown>,
   timeoutMs = 20_000,
+  opts?: { allowWhileClosing?: boolean },
 ): Promise<unknown> {
-  if (state.closed) {
+  if (state.closed || (state.closing && !opts?.allowWhileClosing)) {
     return Promise.reject(new Error(`ZCode session "${state.record.sessionId}" is closed`));
   }
   const id = `plexus-zc-${++state.nextRequestId}`;
@@ -740,9 +749,14 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
   private readonly getMcpServers?: AcpDriverOptions["getMcpServers"];
   private readonly onPermissionRequest?: AcpDriverOptions["onPermissionRequest"];
   private readonly onUserInputRequest?: AcpDriverOptions["onUserInputRequest"];
+  private readonly isAcquisitionAuthoritative?: AcpDriverOptions["isAcquisitionAuthoritative"];
+  private readonly onRuntimeInstanceBound?: AcpDriverOptions["onRuntimeInstanceBound"];
+  private readonly onRuntimeInstanceReplaced?: AcpDriverOptions["onRuntimeInstanceReplaced"];
+  private readonly onNativeSessionIdBound?: AcpDriverOptions["onNativeSessionIdBound"];
   private readonly onSessionClosed?: AcpDriverOptions["onSessionClosed"];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly sessions = new Map<string, ActiveZCodeSession>();
+  private readonly processSupervisor = new RuntimeProcessSupervisor<ActiveZCodeSession>();
 
   readonly runtime: RuntimeDriver;
 
@@ -762,8 +776,14 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     this.getMcpServers = options.getMcpServers;
     this.onPermissionRequest = options.onPermissionRequest;
     this.onUserInputRequest = options.onUserInputRequest;
+    this.isAcquisitionAuthoritative = options.isAcquisitionAuthoritative;
+    this.onRuntimeInstanceBound = options.onRuntimeInstanceBound;
+    this.onRuntimeInstanceReplaced = options.onRuntimeInstanceReplaced;
+    this.onNativeSessionIdBound = options.onNativeSessionIdBound;
     this.onSessionClosed = options.onSessionClosed;
     this.baseEnv = options.env ?? process.env;
+    (this as unknown as Record<symbol, boolean>)[Symbol.for("plexus.preRpcAcquisitionFenced")] =
+      Boolean(options.isAcquisitionAuthoritative);
 
     this.runtime = {
       harnessId: this.profile.id,
@@ -1257,6 +1277,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     };
 
     const state: ActiveZCodeSession = {
+      runtimeInstanceId: `rt_${randomUUID()}`,
       record,
       child,
       nativeSessionId: "",
@@ -1274,7 +1295,9 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       pendingRequests: new Map(),
       pendingUserInputAborts: new Map(),
       closed: false,
+      closedNotified: false,
     };
+    this.processSupervisor.trackPendingSpawn(input.sessionId, state);
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (d: string) => {
@@ -1322,6 +1345,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
 
     child.once("close", (code) => {
       state.closed = true;
+      this.processSupervisor.untrackPendingSpawn(input.sessionId, state);
       if (state.gatewayToken) {
         this.gateway.revokeSessionToken(state.gatewayToken);
         state.gatewayToken = undefined;
@@ -1334,13 +1358,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
         }
         state.mcpCleanup = undefined;
       }
-      if (this.onSessionClosed) {
-        try {
-          this.onSessionClosed(state.record.sessionId);
-        } catch {
-          // Ignore session closed hook errors.
-        }
-      }
+      this.emitSessionClosedOnce(state);
       const errMsg = `ZCode app-server "${this.profile.id}" exited (code=${code})${state.stderrTail.length ? `: ${state.stderrTail.join("").slice(-400)}` : ""}`;
       for (const [reqId, pending] of state.pendingRequests.entries()) {
         clearTimeout(pending.timer);
@@ -1377,13 +1395,69 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     return "build";
   }
 
+  private emitSessionClosedOnce(state: ActiveZCodeSession): void {
+    if (state.closedNotified || state.suppressClosedHook || !state.boundNotified) return;
+    state.closedNotified = true;
+    if (this.onSessionClosed) {
+      try {
+        this.onSessionClosed(state.record.sessionId, state.runtimeInstanceId);
+      } catch {
+        // Ignore hook errors.
+      }
+    }
+  }
+
+  private assertAcquisitionAuthoritative(sessionId: string): void {
+    if (this.isAcquisitionAuthoritative && !this.isAcquisitionAuthoritative(sessionId)) {
+      const err = new Error(
+        `ZCode harness "${this.profile.id}" acquisition invalidated for session "${sessionId}"`,
+      ) as Error & { code?: string };
+      err.code = "runtime_instance_rejected";
+      throw err;
+    }
+  }
+
+  private async commitValidatedSession(sessionId: string, state: ActiveZCodeSession): Promise<void> {
+    if (
+      this.onRuntimeInstanceBound &&
+      !this.onRuntimeInstanceBound(sessionId, state.runtimeInstanceId)
+    ) {
+      state.suppressClosedHook = true;
+      await this.terminateChildProcess(state);
+      const err = new Error(
+        `ZCode harness "${this.profile.id}" runtime instance binding rejected for session "${sessionId}"`,
+      ) as Error & { code?: string };
+      err.code = "runtime_instance_rejected";
+      throw err;
+    }
+    this.processSupervisor.untrackPendingSpawn(sessionId, state);
+    state.boundNotified = true;
+    this.sessions.set(sessionId, state);
+    if (state.nativeSessionId && this.onNativeSessionIdBound) {
+      try {
+        this.onNativeSessionIdBound(sessionId, state.nativeSessionId, state.runtimeInstanceId);
+      } catch {
+        // Ignore callback error.
+      }
+    }
+  }
+
   private async spawnSessionImpl(input: SpawnSessionInput): Promise<SessionRecord> {
     const existing = this.sessions.get(input.sessionId);
-    if (existing && !existing.closed) {
+    if (
+      existing &&
+      !existing.closed &&
+      existing.record.status !== "failed" &&
+      existing.record.status !== "cancelled"
+    ) {
       return existing.record;
+    }
+    if (existing) {
+      await this.terminateSession(input.sessionId);
     }
 
     const effectivePolicy = input.permissionPolicy ?? this.profile.permissionPolicy;
+    this.assertAcquisitionAuthoritative(input.sessionId);
     const { state, personalConfigPath, builtinConfigPath } = this.openChildProcess({
       sessionId: input.sessionId,
       cwd: input.cwd,
@@ -1398,6 +1472,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     });
 
     try {
+      this.assertAcquisitionAuthoritative(input.sessionId);
       const mcpResolved =
         this.profile.injectPlexusMcp !== false && this.getMcpServers
           ? await this.getMcpServers({
@@ -1411,6 +1486,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
         state.mcpCleanup = mcpResolved.cleanup;
       }
+      this.assertAcquisitionAuthoritative(input.sessionId);
 
       const modelSelection = resolveZCodeModelSelection(
         input.modelTarget,
@@ -1441,9 +1517,10 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
         nativeSessionId: nativeId,
         updatedAt: Date.now(),
       };
-      this.sessions.set(input.sessionId, state);
+      await this.commitValidatedSession(input.sessionId, state);
       return state.record;
     } catch (err) {
+      state.suppressClosedHook = true;
       await this.terminateChildProcess(state);
       throw err;
     }
@@ -1451,8 +1528,16 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
 
   private async resumeSessionImpl(input: ResumeSessionInput): Promise<SessionRecord> {
     const existing = this.sessions.get(input.sessionId);
-    if (existing && !existing.closed) {
+    if (
+      existing &&
+      !existing.closed &&
+      existing.record.status !== "failed" &&
+      existing.record.status !== "cancelled"
+    ) {
       return existing.record;
+    }
+    if (existing) {
+      await this.terminateSession(input.sessionId);
     }
 
     const target: ModelTarget = input.modelTarget ?? {
@@ -1462,6 +1547,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     };
 
     const effectivePolicy = input.permissionPolicy ?? this.profile.permissionPolicy;
+    this.assertAcquisitionAuthoritative(input.sessionId);
     const { state } = this.openChildProcess({
       sessionId: input.sessionId,
       cwd: input.cwd,
@@ -1476,6 +1562,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     });
 
     try {
+      this.assertAcquisitionAuthoritative(input.sessionId);
       const mcpResolved =
         this.profile.injectPlexusMcp !== false && this.getMcpServers
           ? await this.getMcpServers({
@@ -1489,6 +1576,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
         state.mcpCleanup = mcpResolved.cleanup;
       }
+      this.assertAcquisitionAuthoritative(input.sessionId);
 
       await requestZCodeRpc(state, "session/resume", {
         sessionId: input.nativeSessionId,
@@ -1505,9 +1593,10 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
         status: "idle",
         updatedAt: Date.now(),
       };
-      this.sessions.set(input.sessionId, state);
+      await this.commitValidatedSession(input.sessionId, state);
       return state.record;
     } catch (err) {
+      state.suppressClosedHook = true;
       await this.terminateChildProcess(state);
       throw err;
     }
@@ -1521,6 +1610,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     };
 
     const effectivePolicy = input.permissionPolicy ?? this.profile.permissionPolicy;
+    this.assertAcquisitionAuthoritative(input.newSessionId);
     const { state } = this.openChildProcess({
       sessionId: input.newSessionId,
       cwd: input.cwd,
@@ -1534,6 +1624,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     });
 
     try {
+      this.assertAcquisitionAuthoritative(input.newSessionId);
       const mcpResolved =
         this.profile.injectPlexusMcp !== false && this.getMcpServers
           ? await this.getMcpServers({
@@ -1547,6 +1638,7 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
       if (!Array.isArray(mcpResolved) && mcpResolved.cleanup) {
         state.mcpCleanup = mcpResolved.cleanup;
       }
+      this.assertAcquisitionAuthoritative(input.newSessionId);
 
       const res = (await requestZCodeRpc(state, "session/fork", {
         sessionId: input.sourceNativeSessionId,
@@ -1573,9 +1665,10 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
         status: "idle",
         updatedAt: Date.now(),
       };
-      this.sessions.set(input.newSessionId, state);
+      await this.commitValidatedSession(input.newSessionId, state);
       return state.record;
     } catch (err) {
+      state.suppressClosedHook = true;
       await this.terminateChildProcess(state);
       throw err;
     }
@@ -1746,60 +1839,91 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
     }
   }
 
-  private async steerTurnImpl(sessionId: string, prompt: string): Promise<void> {
+  private async steerTurnImpl(sessionId: string, prompt: string): Promise<boolean> {
     const state = this.sessions.get(sessionId);
     if (!state || state.closed || !state.nativeSessionId) {
-      throw new Error(`Cannot steer closed or unknown ZCode session "${sessionId}"`);
+      return false;
     }
     await requestZCodeRpc(state, "session/send", {
       sessionId: state.nativeSessionId,
       content: prompt,
     });
+    return true;
   }
 
-  private async terminateChildProcess(state: ActiveZCodeSession): Promise<void> {
-    if (state.gatewayToken) {
-      this.gateway.revokeSessionToken(state.gatewayToken);
-      state.gatewayToken = undefined;
+  private terminateChildProcess(
+    state: ActiveZCodeSession,
+    opts?: { sendStop?: boolean },
+  ): Promise<void> {
+    if (state.closingPromise) {
+      return state.closingPromise;
     }
-    if (state.mcpCleanup) {
-      try {
-        state.mcpCleanup();
-      } catch {
-        // Ignore MCP token cleanup errors.
+    // Synchronously mark `closing` (not `closed`) so graceful `session/stop` / `session/close`
+    // RPCs still reach the live ZCode child while blocking new turn RPCs.
+    state.closing = true;
+    return this.processSupervisor.closeState(state, async () => {
+      if (state.gatewayToken) {
+        this.gateway.revokeSessionToken(state.gatewayToken);
+        state.gatewayToken = undefined;
       }
-      state.mcpCleanup = undefined;
-    }
-    if (this.onSessionClosed) {
-      try {
-        this.onSessionClosed(state.record.sessionId);
-      } catch {
-        // Ignore hook errors.
+      if (state.mcpCleanup) {
+        try {
+          state.mcpCleanup();
+        } catch {
+          // Ignore MCP token cleanup errors.
+        }
+        state.mcpCleanup = undefined;
       }
-    }
-    if (state.closed) return;
-    if (state.nativeSessionId) {
-      await requestZCodeRpc(
-        state,
-        "session/close",
-        { sessionId: state.nativeSessionId },
-        1_200,
-      ).catch(() => {});
-    }
-    await waitForChildTreeTermination(state.child, 1500, state.child.exitCode === null);
-    state.closed = true;
+      this.emitSessionClosedOnce(state);
+      if (!state.closed) {
+        if (opts?.sendStop && state.nativeSessionId && state.child.exitCode === null) {
+          await requestZCodeRpc(
+            state,
+            "session/stop",
+            { sessionId: state.nativeSessionId },
+            1_000,
+            { allowWhileClosing: true },
+          ).catch(() => {});
+        }
+        if (state.nativeSessionId && state.child.exitCode === null) {
+          await requestZCodeRpc(
+            state,
+            "session/close",
+            { sessionId: state.nativeSessionId },
+            1_200,
+            { allowWhileClosing: true },
+          ).catch(() => {});
+        }
+        state.closed = true;
+        await waitForChildTreeTermination(
+          state.child,
+          1500,
+          state.child.exitCode === null && state.child.signalCode === null,
+        );
+        return;
+      }
+      if (state.child.exitCode === null && state.child.signalCode === null) {
+        await waitForChildTreeTermination(state.child, 1500, true);
+      }
+    });
   }
 
   async terminateSession(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
-    await this.terminateChildProcess(state);
-    this.sessions.delete(sessionId);
+    if (state) {
+      this.sessions.delete(sessionId);
+    }
+    await this.processSupervisor.closeSessionTargets(
+      sessionId,
+      state ? [state] : [],
+      (s) => this.terminateChildProcess(s),
+    );
   }
 
   async dispose(): Promise<void> {
-    await Promise.all([...this.sessions.values()].map((s) => this.terminateChildProcess(s)));
+    const activeStates = [...this.sessions.values()];
     this.sessions.clear();
+    await this.processSupervisor.disposeAll(activeStates, (s) => this.terminateChildProcess(s));
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -1808,13 +1932,16 @@ export class ZCodeAppServerHarnessAdapter implements HarnessAdapter, AsyncDispos
 
   private async cancelSessionImpl(sessionId: string): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state) return;
-    if (state.nativeSessionId && !state.closed) {
-      await requestZCodeRpc(state, "session/stop", { sessionId: state.nativeSessionId }, 1_000).catch(
-        () => {},
+    try {
+      await this.processSupervisor.closeSessionTargets(
+        sessionId,
+        state ? [state] : [],
+        (s) => this.terminateChildProcess(s, { sendStop: true }),
       );
+    } finally {
+      if (state) {
+        state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
+      }
     }
-    await this.terminateChildProcess(state);
-    state.record = { ...state.record, status: "cancelled", updatedAt: Date.now() };
   }
 }

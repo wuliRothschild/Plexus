@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Cpu, X } from "lucide-react";
+import { AlertTriangle, Cpu } from "lucide-react";
 import type { RuntimeModelCatalogEntry } from "@plexus/protocol";
 import { getMessages } from "../../i18n/messages.js";
 import { usePlexusStore } from "../../store/plexus-store.js";
+import { ModalShell } from "../layout/ModalShell.js";
 import { RuntimeModelSelector } from "./RuntimeModelSelector.js";
 
 export interface ModelSwitchModalProps {
@@ -84,57 +85,55 @@ export function ModelSwitchModal({
   };
 
   return (
-    <div className="plexus-modal-backdrop" role="dialog" aria-modal="true" aria-label={appMsg.switchModelTitle}>
-      <form className="plexus-modal-card" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="plexus-row-between">
-          <div className="plexus-row-gap" style={{ gap: 6 }}>
-            <Cpu size={15} style={{ color: "var(--plexus-accent)" }} />
-            <strong>{appMsg.switchModelTitle}</strong>
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={appMsg.switchModelTitle}
+      size="md"
+      busy={busy}
+      icon={<Cpu size={15} style={{ color: "var(--plexus-accent)" }} />}
+      title={appMsg.switchModelTitle}
+      subtitle={`${subjectLabel}${currentModel ? ` · ${currentModel}` : ""}`}
+      closeLabel={wfMsg.cancelBtn}
+      onSubmit={(e) => void handleSubmit(e)}
+      footer={
+        <>
+          <span />
+          <div className="plexus-row-gap" style={{ gap: 8 }}>
+            <button type="button" className="plexus-btn-secondary" onClick={onClose} disabled={busy}>
+              {wfMsg.cancelBtn}
+            </button>
+            <button
+              type="submit"
+              className="plexus-btn-primary"
+              disabled={!effectiveTarget || busy}
+            >
+              {isRunning ? appMsg.switchModelConfirm : appMsg.switchModelConfirmIdle}
+            </button>
           </div>
-          <button type="button" className="plexus-icon-btn" onClick={onClose} aria-label={wfMsg.cancelBtn}>
-            <X size={14} />
-          </button>
+        </>
+      }
+    >
+      {isRunning ? (
+        <div className="sc-notice" data-testid="model-switch-running-warning">
+          <AlertTriangle size={13} style={{ marginRight: 6, verticalAlign: "middle" }} />
+          <span>{appMsg.switchModelRunningWarning}</span>
         </div>
+      ) : null}
 
-        <div className="plexus-mono-muted" style={{ fontSize: 12 }}>
-          {subjectLabel}
-          {currentModel ? ` · ${currentModel}` : ""}
-        </div>
+      <div className="plexus-confirm-section" style={{ gap: 8 }}>
+        <RuntimeModelSelector
+          value={draftTarget}
+          onChange={setDraftTarget}
+          runtimeCatalog={runtimeCatalog}
+          availableModels={availableModels}
+          catalogLoading={catalogLoading}
+          onRefreshCatalog={onRefreshCatalog}
+          disabled={busy}
+        />
+      </div>
 
-        {isRunning ? (
-          <div className="sc-notice" data-testid="model-switch-running-warning">
-            <AlertTriangle size={13} style={{ marginRight: 6, verticalAlign: "middle" }} />
-            <span>{appMsg.switchModelRunningWarning}</span>
-          </div>
-        ) : null}
-
-        <div className="plexus-confirm-section" style={{ gap: 8 }}>
-          <RuntimeModelSelector
-            value={draftTarget}
-            onChange={setDraftTarget}
-            runtimeCatalog={runtimeCatalog}
-            availableModels={availableModels}
-            catalogLoading={catalogLoading}
-            onRefreshCatalog={onRefreshCatalog}
-            disabled={busy}
-          />
-        </div>
-
-        {error ? <div className="plexus-inline-error">{error}</div> : null}
-
-        <div className="plexus-row-between" style={{ justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" className="plexus-btn-xs" onClick={onClose}>
-            {wfMsg.cancelBtn}
-          </button>
-          <button
-            type="submit"
-            className="plexus-btn-primary"
-            disabled={!effectiveTarget || busy}
-          >
-            {isRunning ? appMsg.switchModelConfirm : appMsg.switchModelConfirmIdle}
-          </button>
-        </div>
-      </form>
-    </div>
+      {error ? <div className="plexus-inline-error">{error}</div> : null}
+    </ModalShell>
   );
 }

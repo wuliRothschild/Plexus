@@ -25,6 +25,8 @@ export interface WaitRecoverableInput {
   afterSeq?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional caller visibility predicate evaluated strictly on persisted `plexus_messages` rows. */
+  filter?: (msg: AgentMessage) => boolean;
 }
 
 export interface WaitRecoverableResult {
@@ -38,6 +40,8 @@ export interface ReadBoundedInput {
   afterSeq?: number;
   maxBytes?: number;
   limit?: number;
+  /** Optional caller visibility predicate applied strictly BEFORE limit, byte budget, and cursor advance. */
+  filter?: (msg: AgentMessage) => boolean;
 }
 
 export interface ReadBoundedResult {
@@ -61,6 +65,18 @@ export interface SendMessageInput {
   metadata?: Record<string, unknown>;
 }
 
+export interface SendMessageOptions {
+  /**
+   * Optional transactional authorization guard invoked BEFORE any database write or bus publish,
+   * receiving the single authoritative normalized `effectiveTargets` (including `@mentions` parsed from `body`).
+   */
+  authorizeSend?: (ctx: {
+    input: SendMessageInput;
+    effectiveTargets: string[];
+    mergedMentions: string[];
+  }) => void;
+}
+
 export interface PeerWaitInput {
   scope: string;
   target: string;
@@ -74,6 +90,7 @@ export interface RaiseEscalationInput {
   scope: string;
   actorId: string;
   actorName?: string;
+  responderId?: string;
   ownerHost?: OwnerHostKind;
   parentSessionId?: string;
   runId?: string;
@@ -177,22 +194,30 @@ export class MessageBroker {
     }
   }
 
-  send(input: SendMessageInput): AgentMessage {
+  send(input: SendMessageInput, opts?: SendMessageOptions): AgentMessage {
     return this.db.transaction(() => {
       const id = `msg_${randomUUID()}`;
       const createdAt = Date.now();
       const parsedMentions = extractMentions(input.body);
       const mergedMentions = [...new Set([...(input.mentions ?? []), ...parsedMentions])];
-      const targetList = [
-        ...(input.toSessionId ? [input.toSessionId] : []),
-        ...mergedMentions,
+      const effectiveTargets = [
+        ...new Set([
+          ...(input.toSessionId ? [input.toSessionId] : []),
+          ...mergedMentions,
+        ]),
       ];
+
+      opts?.authorizeSend?.({
+        input,
+        effectiveTargets,
+        mergedMentions,
+      });
 
       const busEnvelope = this.bus.publish({
         scope: input.scope,
         type: `message.${input.kind}`,
         senderId: input.fromSessionId,
-        targetIds: targetList.length > 0 ? targetList : undefined,
+        targetIds: effectiveTargets.length > 0 ? effectiveTargets : undefined,
         payload: {
           messageId: id,
           kind: input.kind,
@@ -261,7 +286,72 @@ export class MessageBroker {
     });
   }
 
-  listMessages(opts: { scope?: string; limit?: number; afterCreatedAt?: number } = {}): AgentMessage[] {
+  private decodeMessageRow(row: {
+    message_id: string;
+    scope_id: string;
+    from_actor: string;
+    to_actors_json: string;
+    kind: string;
+    content: string;
+    qid: string | null;
+    metadata_json: string | null;
+    created_at: number;
+  }): AgentMessage {
+    const routing = JSON.parse(row.to_actors_json) as {
+      toSessionId?: string;
+      mentions?: string[];
+      sequence?: number;
+      fromName?: string;
+      replyToId?: string;
+    };
+    return {
+      id: row.message_id,
+      scope: row.scope_id,
+      sequence: routing.sequence ?? 0,
+      kind: row.kind as AgentMessageKind,
+      fromSessionId: row.from_actor,
+      ...(routing.fromName ? { fromName: routing.fromName } : {}),
+      ...(routing.toSessionId ? { toSessionId: routing.toSessionId } : {}),
+      ...(routing.mentions && routing.mentions.length > 0 ? { mentions: routing.mentions } : {}),
+      ...(row.qid ? { qid: row.qid } : {}),
+      ...(routing.replyToId ? { replyToId: routing.replyToId } : {}),
+      body: row.content,
+      ...(row.metadata_json ? { metadata: JSON.parse(row.metadata_json) as Record<string, unknown> } : {}),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  getMessageById(messageId: string): AgentMessage | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT message_id, scope_id, from_actor, to_actors_json, kind, content, qid, metadata_json, created_at
+         FROM plexus_messages
+         WHERE message_id = ?`,
+      )
+      .get(messageId) as
+      | {
+          message_id: string;
+          scope_id: string;
+          from_actor: string;
+          to_actors_json: string;
+          kind: string;
+          content: string;
+          qid: string | null;
+          metadata_json: string | null;
+          created_at: number;
+        }
+      | undefined;
+    return row ? this.decodeMessageRow(row) : undefined;
+  }
+
+  listMessages(
+    opts: {
+      scope?: string;
+      limit?: number;
+      afterCreatedAt?: number;
+      filter?: (msg: AgentMessage) => boolean;
+    } = {},
+  ): AgentMessage[] {
     const clauses: string[] = [];
     const params: SQLInputValue[] = [];
     if (opts.scope !== undefined) {
@@ -273,8 +363,9 @@ export class MessageBroker {
       params.push(opts.afterCreatedAt);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limitSql = opts.limit !== undefined ? " LIMIT ?" : "";
-    if (opts.limit !== undefined) params.push(opts.limit);
+    const applySqlLimit = opts.limit !== undefined && !opts.filter;
+    const limitSql = applySqlLimit ? " LIMIT ?" : "";
+    if (applySqlLimit && opts.limit !== undefined) params.push(opts.limit);
 
     const rows = this.db
       .prepare(
@@ -295,30 +386,12 @@ export class MessageBroker {
       created_at: number;
     }>;
 
-    return rows.map((row) => {
-      const routing = JSON.parse(row.to_actors_json) as {
-        toSessionId?: string;
-        mentions?: string[];
-        sequence?: number;
-        fromName?: string;
-        replyToId?: string;
-      };
-      return {
-        id: row.message_id,
-        scope: row.scope_id,
-        sequence: routing.sequence ?? 0,
-        kind: row.kind as AgentMessageKind,
-        fromSessionId: row.from_actor,
-        ...(routing.fromName ? { fromName: routing.fromName } : {}),
-        ...(routing.toSessionId ? { toSessionId: routing.toSessionId } : {}),
-        ...(routing.mentions && routing.mentions.length > 0 ? { mentions: routing.mentions } : {}),
-        ...(row.qid ? { qid: row.qid } : {}),
-        ...(routing.replyToId ? { replyToId: routing.replyToId } : {}),
-        body: row.content,
-        ...(row.metadata_json ? { metadata: JSON.parse(row.metadata_json) as Record<string, unknown> } : {}),
-        createdAt: Number(row.created_at),
-      };
-    });
+    const decoded = rows.map((row) => this.decodeMessageRow(row));
+    const filtered = opts.filter ? decoded.filter(opts.filter) : decoded;
+    if (opts.filter && opts.limit !== undefined) {
+      return filtered.slice(0, Math.max(0, Math.floor(opts.limit)));
+    }
+    return filtered;
   }
 
   peerWait(input: PeerWaitInput): Promise<AgentMessage> {
@@ -382,10 +455,11 @@ export class MessageBroker {
       if (msg.sequence <= afterSeq) return false;
       if (input.fromSessionId && msg.fromSessionId !== input.fromSessionId) return false;
       if (input.target && !matchesTarget(msg, input.target)) return false;
+      if (input.filter && !input.filter(msg)) return false;
       return true;
     };
 
-    const existing = this.listMessages({ scope: input.scope }).find(matchesFilter);
+    const existing = this.listMessages({ scope: input.scope, filter: input.filter }).find(matchesFilter);
     if (existing) {
       return Promise.resolve({
         timedOut: false,
@@ -422,34 +496,15 @@ export class MessageBroker {
           if (!evt.type.startsWith("message.") || evt.sequence <= afterSeq) return;
           const p = evt.payload as {
             messageId?: string;
-            kind?: AgentMessageKind;
-            fromSessionId?: string;
-            fromName?: string;
-            toSessionId?: string;
-            mentions?: string[];
-            qid?: string;
-            replyToId?: string;
-            body?: string;
-            metadata?: Record<string, unknown>;
           };
-          if (!p.messageId || typeof p.body !== "string") return;
-          const candidate: AgentMessage = {
-            id: p.messageId,
-            scope: evt.scope,
-            sequence: evt.sequence,
-            kind: p.kind ?? "peer_send",
-            fromSessionId: p.fromSessionId ?? "unknown",
-            ...(p.fromName ? { fromName: p.fromName } : {}),
-            ...(p.toSessionId ? { toSessionId: p.toSessionId } : {}),
-            ...(p.mentions ? { mentions: p.mentions } : {}),
-            ...(p.qid ? { qid: p.qid } : {}),
-            ...(p.replyToId ? { replyToId: p.replyToId } : {}),
-            body: p.body,
-            ...(p.metadata ? { metadata: p.metadata } : {}),
-            createdAt: evt.createdAt,
-          };
-          if (matchesFilter(candidate)) {
-            finish({ timedOut: false, cursorSeq: candidate.sequence, message: candidate });
+          if (typeof p.messageId !== "string" || !p.messageId.trim()) return;
+          // Strictly verify against the authoritative persisted `plexus_messages` row
+          // so forged/unpersisted bus events can NEVER resolve a wait or leak data.
+          const persisted = this.getMessageById(p.messageId);
+          if (!persisted) return;
+          if (persisted.scope !== evt.scope || persisted.sequence !== evt.sequence) return;
+          if (matchesFilter(persisted)) {
+            finish({ timedOut: false, cursorSeq: persisted.sequence, message: persisted });
           }
         },
         { scope: input.scope },
@@ -462,7 +517,7 @@ export class MessageBroker {
       };
 
       // Re-scan once after subscribing so no concurrent commit between scan and subscribe is lost.
-      const raced = this.listMessages({ scope: input.scope }).find(matchesFilter);
+      const raced = this.listMessages({ scope: input.scope, filter: input.filter }).find(matchesFilter);
       if (raced) {
         finish({ timedOut: false, cursorSeq: raced.sequence, message: raced });
         return;
@@ -483,7 +538,9 @@ export class MessageBroker {
     const maxBytes = Math.max(128, Math.min(MAX_READ_MAX_BYTES, Math.floor(rawBudget)));
     const limit = input.limit ?? 200;
 
-    const all = this.listMessages({ scope: input.scope }).filter((m) => m.sequence > afterSeq);
+    const all = this.listMessages({ scope: input.scope, filter: input.filter }).filter(
+      (m) => m.sequence > afterSeq,
+    );
     const totalBytes = all.reduce(
       (sum, msg) => sum + Buffer.byteLength(msg.body, "utf8"),
       0,
@@ -578,6 +635,7 @@ export class MessageBroker {
           scope: input.scope,
           sourceKind: "broker_escalation",
           sessionId: input.actorId,
+          ...(input.responderId ? { responderId: input.responderId } : {}),
           ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
           ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
           ...(input.actorName ? { actorName: input.actorName } : {}),
@@ -653,12 +711,18 @@ export class MessageBroker {
     });
   }
 
-  replyEscalation(qid: string, answer: string, responderId = "human"): EscalationRecord {
+  replyEscalation(
+    qid: string,
+    answer: string,
+    responderId = "human",
+    opts?: { authorizeReply?: (existing: EscalationRecord) => void },
+  ): EscalationRecord {
     return this.db.transaction(() => {
       const existing = this.getEscalation(qid);
       if (!existing) {
         throw new Error(`Unknown escalation ${qid}`);
       }
+      opts?.authorizeReply?.(existing);
       const answeredAt = Date.now();
       this.db.run(
         `UPDATE plexus_escalations SET status = 'resolved', answer = ?, answered_at = ? WHERE qid = ?`,
@@ -715,10 +779,18 @@ export class MessageBroker {
    * Cancels a pending escalation cleanly without fabricating an agent reply message,
    * dismissing any mirrored Inbox interaction and rejecting waiting callers.
    */
-  cancelEscalation(qid: string, reason = "Cancelled"): boolean {
+  cancelEscalation(
+    qid: string,
+    reason = "Cancelled",
+    opts?: { authorizeCancel?: (existing: EscalationRecord) => void },
+  ): boolean {
     return this.db.transaction(() => {
       const existing = this.getEscalation(qid);
-      if (!existing || existing.status !== "pending") {
+      if (!existing) {
+        return false;
+      }
+      opts?.authorizeCancel?.(existing);
+      if (existing.status !== "pending") {
         return false;
       }
       const answeredAt = Date.now();

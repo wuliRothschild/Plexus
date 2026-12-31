@@ -30,6 +30,7 @@ export interface RaiseInteractionInput {
   sessionId: string;
   ownerHost?: OwnerHostKind;
   parentSessionId?: string;
+  responderId?: string;
   actorName?: string;
   title: string;
   prompt: string;
@@ -57,6 +58,7 @@ export interface PublishDecisionBriefInput {
   sessionId?: string;
   ownerHost?: OwnerHostKind;
   parentSessionId?: string;
+  responderId?: string;
   actorName?: string;
   title: string;
   prompt: string;
@@ -252,6 +254,7 @@ export class InteractionStore {
       sessionId: input.sessionId,
       ...(input.ownerHost ? { ownerHost: input.ownerHost } : {}),
       ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
+      ...(input.responderId ? { responderId: input.responderId } : {}),
       ...(input.actorName ? { actorName: input.actorName } : {}),
       title: input.title,
       prompt: input.prompt,
@@ -269,7 +272,7 @@ export class InteractionStore {
   }
 
   private enqueueParentWakeIfNeeded(record: InteractionRequest): void {
-    // Single Wakeup Authority (P0-4):
+    // Single Wakeup Authority:
     // - Workflow-owned interactions (`runId` set), workflow escalations (`broker_escalation` in `run:*`),
     //   and external host owners (`ownerHost !== "plexus"`) wake exclusively through `HostWakeupDispatcher`
     //   (`host.wakeup`), NEVER via legacy `interaction.wake_parent`.
@@ -280,6 +283,14 @@ export class InteractionStore {
       record.sourceKind === "broker_escalation" &&
       (isWorkflowOwned || record.scope.startsWith("run:"));
     const isExternalOwner = Boolean(record.ownerHost && record.ownerHost !== "plexus");
+    // Determine internal Bridge approver strictly from persisted designated principal (`task:*`),
+    // never from `sess_bt_` session-ID prefix inference (so attached_plexus parents never get woken twice).
+    const isBridgeParentTask =
+      record.scope.startsWith("bridge:") &&
+      Boolean(
+        record.responderId?.startsWith("task:") ||
+          record.parentSessionId?.startsWith("task:"),
+      );
     if (
       !record.parentSessionId ||
       record.status !== "pending" ||
@@ -287,7 +298,8 @@ export class InteractionStore {
       record.briefState === "ready" ||
       isWorkflowOwned ||
       isWorkflowEscalation ||
-      isExternalOwner
+      isExternalOwner ||
+      isBridgeParentTask
     ) {
       return;
     }
@@ -318,8 +330,8 @@ export class InteractionStore {
       `INSERT INTO plexus_interactions (
         interaction_id, scope_id, source_kind, session_id, owner_host, parent_session_id,
         run_id, hole_site_id, actor_name,
-        title, prompt, context_json, options_json, status, meta_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        title, prompt, context_json, options_json, status, responder_id, meta_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       record.interactionId,
       record.scope,
       record.sourceKind,
@@ -334,6 +346,7 @@ export class InteractionStore {
       record.context !== undefined ? JSON.stringify(record.context) : null,
       record.options ? JSON.stringify(record.options) : null,
       record.status,
+      record.responderId ?? null,
       serializeMetaJson(record),
       record.createdAt,
       record.updatedAt,
@@ -578,12 +591,17 @@ export class InteractionStore {
     return rows.map(decodeRow);
   }
 
-  escalateToHuman(interactionId: string, reason?: string): InteractionRequest {
+  escalateToHuman(
+    interactionId: string,
+    reason?: string,
+    opts?: { authorizeEscalate?: (existing: InteractionRequest) => void },
+  ): InteractionRequest {
     return this.db.transaction(() => {
       const existing = this.get(interactionId);
       if (!existing) {
         throw new Error(`Unknown interaction "${interactionId}"`);
       }
+      opts?.authorizeEscalate?.(existing);
       if (existing.status === "answered" || existing.status === "cancelled" || existing.status === "expired") {
         return existing;
       }
@@ -616,12 +634,14 @@ export class InteractionStore {
     interactionId: string,
     decision: InteractionDecision,
     responderId = "human",
+    opts?: { authorizeRespond?: (existing: InteractionRequest) => void },
   ): InteractionRequest {
     return this.db.transaction(() => {
       const existing = this.get(interactionId);
       if (!existing) {
         throw new Error(`Unknown interaction "${interactionId}"`);
       }
+      opts?.authorizeRespond?.(existing);
       if (existing.status !== "pending" && existing.status !== "escalated") {
         throw new InteractionAlreadyResolvedError(existing);
       }

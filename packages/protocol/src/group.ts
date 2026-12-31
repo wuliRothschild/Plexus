@@ -72,6 +72,8 @@ export function defaultBotLoopGuardConfig(): BotLoopGuardConfig {
 export const GroupMemberSchema = z
   .object({
     alias: GroupAliasSchema,
+    memberInstanceId: z.string().trim().min(1).max(128).optional(),
+    mirrorSessionId: z.string().trim().min(1).max(256).optional(),
     harnessId: HarnessIdSchema,
     nativeSessionId: z.string().trim().min(1).max(256),
     title: z.string().max(512).optional(),
@@ -337,6 +339,11 @@ export function parseGroupMentions(
     mentionAll,
     channelMentions: [...channelSet],
   };
+}
+
+/** Single canonical collision-free mirror session ID derived from immutable `memberInstanceId`. */
+export function memberMirrorSessionId(groupId: string, memberInstanceId: string): string {
+  return `grp_${groupId}_${memberInstanceId}`;
 }
 
 /** Suggests clean sequential aliases such as `codex-1`, `codex-2`, `dsh-1`, `agy-1`. */

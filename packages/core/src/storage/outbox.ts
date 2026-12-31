@@ -5,7 +5,15 @@ import { systemClock } from "../kernel/clock.js";
 import type { SessionLaneRegistry } from "../kernel/session-lane.js";
 import type { PlexusDatabase } from "./database.js";
 
-export type OutboxStatus = "pending" | "running" | "completed" | "cancelled" | "dead";
+export type OutboxStatus =
+  | "pending"
+  | "running"
+  | "parked_offline"
+  | "completed"
+  | "cancelled"
+  | "dead";
+
+const ACTIVE_OUTBOX_STATUSES_SQL = "('pending', 'running', 'parked_offline')";
 
 export interface OutboxClaimGuard {
   claimToken: string;
@@ -24,6 +32,14 @@ export interface OutboxEntry<T = Record<string, unknown>> {
   runId?: string;
   wakeId?: string;
   deadLetterReason?: string;
+  sourceBusSeq?: number;
+  bridgeTaskId?: string;
+  bridgeEventSeq?: number;
+  groupId?: string;
+  groupHarnessId?: string;
+  groupNativeSessionId?: string;
+  groupMemberInstanceId?: string;
+  groupMessageSeq?: number;
   payload: T;
   status: OutboxStatus;
   attempts: number;
@@ -43,16 +59,26 @@ export interface EnqueueOutboxInput {
   ownerSessionId?: string;
   runId?: string;
   wakeId?: string;
+  sourceBusSeq?: number;
+  bridgeTaskId?: string;
+  bridgeEventSeq?: number;
+  groupId?: string;
+  groupHarnessId?: string;
+  groupNativeSessionId?: string;
+  groupMemberInstanceId?: string;
+  groupMessageSeq?: number;
   payload: Record<string, unknown>;
   availableAt?: number;
 }
 
 /**
  * Structured error thrown by outbox topic handlers to customize retry backoff,
- * max-attempt budget, or immediate terminal dead-lettering (e.g. HTTP 410 / 404 session_not_found).
+ * max-attempt budget, offline parking, or immediate terminal dead-lettering (e.g. HTTP 410 / 404 session_not_found).
  */
 export class OutboxDeliveryError extends Error {
   readonly deadLetterReason?: string;
+  readonly parkOfflineHost?: string;
+  readonly postParkCheckOnline?: () => boolean;
   readonly backoffMs?: number;
   readonly maxAttempts?: number;
 
@@ -60,6 +86,8 @@ export class OutboxDeliveryError extends Error {
     message: string,
     opts?: {
       deadLetterReason?: string;
+      parkOfflineHost?: string;
+      postParkCheckOnline?: () => boolean;
       backoffMs?: number;
       maxAttempts?: number;
     },
@@ -67,6 +95,8 @@ export class OutboxDeliveryError extends Error {
     super(message);
     this.name = "OutboxDeliveryError";
     if (opts?.deadLetterReason) this.deadLetterReason = opts.deadLetterReason;
+    if (opts?.parkOfflineHost) this.parkOfflineHost = opts.parkOfflineHost;
+    if (opts?.postParkCheckOnline) this.postParkCheckOnline = opts.postParkCheckOnline;
     if (opts?.backoffMs !== undefined) this.backoffMs = opts.backoffMs;
     if (opts?.maxAttempts !== undefined) this.maxAttempts = opts.maxAttempts;
   }
@@ -84,6 +114,14 @@ interface RawOutboxRow {
   run_id: string | null;
   wake_id: string | null;
   dead_letter_reason: string | null;
+  source_bus_seq: number | null;
+  bridge_task_id: string | null;
+  bridge_event_seq: number | null;
+  group_id: string | null;
+  group_harness_id: string | null;
+  group_native_session_id: string | null;
+  group_member_instance_id: string | null;
+  group_message_seq: number | null;
   payload_json: string;
   status: OutboxStatus;
   attempts: number;
@@ -96,6 +134,8 @@ interface RawOutboxRow {
 const SELECT_OUTBOX_COLS = `
   id, topic, lane_key, dedupe_key, claim_token, delivery_epoch,
   owner_host, owner_session_id, run_id, wake_id, dead_letter_reason,
+  source_bus_seq, bridge_task_id, bridge_event_seq,
+  group_id, group_harness_id, group_native_session_id, group_member_instance_id, group_message_seq,
   payload_json, status, attempts, available_at, last_error, created_at, updated_at
 `.trim();
 
@@ -112,6 +152,18 @@ function decodeRow(row: RawOutboxRow): OutboxEntry {
     ...(row.run_id !== null ? { runId: row.run_id } : {}),
     ...(row.wake_id !== null ? { wakeId: row.wake_id } : {}),
     ...(row.dead_letter_reason !== null ? { deadLetterReason: row.dead_letter_reason } : {}),
+    ...(row.source_bus_seq !== null ? { sourceBusSeq: Number(row.source_bus_seq) } : {}),
+    ...(row.bridge_task_id !== null ? { bridgeTaskId: row.bridge_task_id } : {}),
+    ...(row.bridge_event_seq !== null ? { bridgeEventSeq: Number(row.bridge_event_seq) } : {}),
+    ...(row.group_id !== null ? { groupId: row.group_id } : {}),
+    ...(row.group_harness_id !== null ? { groupHarnessId: row.group_harness_id } : {}),
+    ...(row.group_native_session_id !== null
+      ? { groupNativeSessionId: row.group_native_session_id }
+      : {}),
+    ...(row.group_member_instance_id !== null
+      ? { groupMemberInstanceId: row.group_member_instance_id }
+      : {}),
+    ...(row.group_message_seq !== null ? { groupMessageSeq: Number(row.group_message_seq) } : {}),
     payload: JSON.parse(row.payload_json) as Record<string, unknown>,
     status: row.status,
     attempts: Number(row.attempts),
@@ -151,8 +203,8 @@ export class OutboxStore {
 
       if (input.dedupeKey) {
         const dedupeStatuses = input.dedupeCompleted
-          ? "('pending', 'running', 'completed')"
-          : "('pending', 'running')";
+          ? "('pending', 'running', 'parked_offline', 'completed')"
+          : ACTIVE_OUTBOX_STATUSES_SQL;
         const existing = this.db
           .prepare(
             `SELECT id FROM plexus_outbox
@@ -167,12 +219,50 @@ export class OutboxStore {
 
       const now = this.clock.now();
       const availableAt = input.availableAt ?? now;
+      const meta =
+        typeof input.payload.metadata === "object" && input.payload.metadata !== null
+          ? (input.payload.metadata as Record<string, unknown>)
+          : undefined;
+      const sourceBusSeq =
+        input.sourceBusSeq ??
+        (typeof input.payload.eventSeq === "number" ? input.payload.eventSeq : undefined);
+      const bridgeTaskId =
+        input.bridgeTaskId ??
+        (typeof meta?.bridgeTaskId === "string"
+          ? meta.bridgeTaskId
+          : typeof meta?.taskId === "string"
+            ? meta.taskId
+            : undefined);
+      const bridgeEventSeq =
+        input.bridgeEventSeq ??
+        (typeof meta?.bridgeEventSeq === "number" ? meta.bridgeEventSeq : undefined);
+      const groupId =
+        input.groupId ?? (typeof meta?.groupId === "string" ? meta.groupId : undefined);
+      const groupHarnessId =
+        input.groupHarnessId ??
+        (typeof meta?.harnessId === "string" ? meta.harnessId : undefined);
+      const groupNativeSessionId =
+        input.groupNativeSessionId ??
+        (typeof meta?.nativeSessionId === "string" ? meta.nativeSessionId : undefined);
+      const groupMemberInstanceId =
+        input.groupMemberInstanceId ??
+        (typeof meta?.memberInstanceId === "string" ? meta.memberInstanceId : undefined);
+      const groupMessageSeq =
+        input.groupMessageSeq ??
+        (typeof meta?.groupMessageSeq === "number"
+          ? meta.groupMessageSeq
+          : typeof meta?.seq === "number"
+            ? meta.seq
+            : undefined);
+
       const result = this.db.run(
         `INSERT INTO plexus_outbox (
           topic, lane_key, dedupe_key, claim_token, delivery_epoch,
           owner_host, owner_session_id, run_id, wake_id, dead_letter_reason,
+          source_bus_seq, bridge_task_id, bridge_event_seq,
+          group_id, group_harness_id, group_native_session_id, group_member_instance_id, group_message_seq,
           payload_json, status, attempts, available_at, created_at, updated_at
-        ) VALUES (?, ?, ?, NULL, 0, ?, ?, ?, ?, NULL, ?, 'pending', 0, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, NULL, 0, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`,
         input.topic,
         input.laneKey ?? null,
         input.dedupeKey ?? null,
@@ -180,6 +270,14 @@ export class OutboxStore {
         input.ownerSessionId ?? null,
         input.runId ?? null,
         input.wakeId ?? null,
+        sourceBusSeq ?? null,
+        bridgeTaskId ?? null,
+        bridgeEventSeq ?? null,
+        groupId ?? null,
+        groupHarnessId ?? null,
+        groupNativeSessionId ?? null,
+        groupMemberInstanceId ?? null,
+        groupMessageSeq ?? null,
         JSON.stringify(input.payload),
         availableAt,
         now,
@@ -289,26 +387,130 @@ export class OutboxStore {
     return Number(res.changes) === 1;
   }
 
+  /**
+   * Single-source atomic completion transaction: commits BOTH `plexus_outbox.status = 'completed'`
+   * CAS (`claim_token + delivery_epoch`, `changes === 1`) AND, when persisted Group confirmation
+   * metadata is present on the row, advances the single matching `plexus_group_members.last_read_seq`
+   * in the exact same SQLite transaction (surviving `SQLITE_BUSY` retries with zero lost callbacks!).
+   */
   complete(id: number, guard?: OutboxClaimGuard): boolean {
     const now = this.clock.now();
-    const res = guard
-      ? this.db.run(
-          `UPDATE plexus_outbox
-           SET status = 'completed', claim_token = NULL, last_error = NULL, updated_at = ?
-           WHERE id = ? AND status = 'running' AND claim_token = ? AND delivery_epoch = ?`,
+    return this.db.transaction(() => {
+      const row = guard
+        ? (this.db
+            .prepare(
+              `SELECT group_id, group_harness_id, group_native_session_id,
+                      group_member_instance_id, group_message_seq
+               FROM plexus_outbox
+               WHERE id = ? AND status = 'running' AND claim_token = ? AND delivery_epoch = ?`,
+            )
+            .get(id, guard.claimToken, guard.deliveryEpoch) as
+            | {
+                group_id: string | null;
+                group_harness_id: string | null;
+                group_native_session_id: string | null;
+                group_member_instance_id: string | null;
+                group_message_seq: number | null;
+              }
+            | undefined)
+        : (this.db
+            .prepare(
+              `SELECT group_id, group_harness_id, group_native_session_id,
+                      group_member_instance_id, group_message_seq
+               FROM plexus_outbox
+               WHERE id = ? AND status = 'running'`,
+            )
+            .get(id) as
+            | {
+                group_id: string | null;
+                group_harness_id: string | null;
+                group_native_session_id: string | null;
+                group_member_instance_id: string | null;
+                group_message_seq: number | null;
+              }
+            | undefined);
+      if (!row) return false;
+
+      const res = guard
+        ? this.db.run(
+            `UPDATE plexus_outbox
+             SET status = 'completed', claim_token = NULL, last_error = NULL, updated_at = ?
+             WHERE id = ? AND status = 'running' AND claim_token = ? AND delivery_epoch = ?`,
+            now,
+            id,
+            guard.claimToken,
+            guard.deliveryEpoch,
+          )
+        : this.db.run(
+            `UPDATE plexus_outbox
+             SET status = 'completed', claim_token = NULL, last_error = NULL, updated_at = ?
+             WHERE id = ? AND status = 'running'`,
+            now,
+            id,
+          );
+      if (Number(res.changes) !== 1) return false;
+
+      if (
+        row.group_id &&
+        row.group_harness_id &&
+        row.group_native_session_id &&
+        row.group_member_instance_id &&
+        row.group_message_seq !== null &&
+        Number(row.group_message_seq) > 0
+      ) {
+        this.db.run(
+          `UPDATE plexus_group_members
+           SET last_read_seq = MAX(last_read_seq, ?), updated_at = ?
+           WHERE group_id = ? AND harness_id = ? AND native_session_id = ?
+             AND member_instance_id = ? AND state != 'removed'`,
+          Number(row.group_message_seq),
           now,
-          id,
-          guard.claimToken,
-          guard.deliveryEpoch,
-        )
-      : this.db.run(
-          `UPDATE plexus_outbox
-           SET status = 'completed', claim_token = NULL, last_error = NULL, updated_at = ?
-           WHERE id = ? AND status = 'running'`,
-          now,
-          id,
+          row.group_id,
+          row.group_harness_id,
+          row.group_native_session_id,
+          row.group_member_instance_id,
         );
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Parks a claimed `running` entry in `parked_offline` when zero active host bridges are online,
+   * rolling back the claim attempt increment so prolonged offline absence never exhausts `maxAttempts`.
+   */
+  parkOffline(id: number, guard: OutboxClaimGuard, error: string): boolean {
+    const now = this.clock.now();
+    const res = this.db.run(
+      `UPDATE plexus_outbox
+       SET status = 'parked_offline',
+           claim_token = NULL,
+           attempts = MAX(0, attempts - 1),
+           available_at = ?,
+           last_error = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'running' AND claim_token = ? AND delivery_epoch = ?`,
+      now,
+      error.slice(0, 2_048),
+      now,
+      id,
+      guard.claimToken,
+      guard.deliveryEpoch,
+    );
     return Number(res.changes) === 1;
+  }
+
+  /** Wakes all `parked_offline` entries targeting `ownerHost` back to `pending` preserving their original `wake_id`. */
+  wakeParkedForHost(ownerHost: string, now = this.clock.now()): number {
+    const res = this.db.run(
+      `UPDATE plexus_outbox
+       SET status = 'pending', available_at = ?, updated_at = ?
+       WHERE owner_host = ? AND status = 'parked_offline'`,
+      now,
+      now,
+      ownerHost,
+    );
+    return Number(res.changes ?? 0);
   }
 
   fail(
@@ -404,7 +606,7 @@ export class OutboxStore {
 
   /**
    * Synchronously verifies that a claimed running outbox entry has NOT been cancelled, retargeted,
-   * or superseded (epoch-bumped) during async pre-delivery work such as `/resolve-sessions` (P0-4/P0-5).
+   * or superseded (epoch-bumped) during async pre-delivery work such as `/resolve-sessions`.
    */
   isClaimStillCurrent(id: number, claimToken: string | undefined, deliveryEpoch: number): boolean {
     if (!claimToken) return true;
@@ -423,7 +625,7 @@ export class OutboxStore {
     const res = this.db.run(
       `UPDATE plexus_outbox
        SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?
-       WHERE dedupe_key = ? AND status IN ('pending', 'running')`,
+       WHERE dedupe_key = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}`,
       now,
       dedupeKey,
     );
@@ -435,11 +637,139 @@ export class OutboxStore {
     const res = this.db.run(
       `UPDATE plexus_outbox
        SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?
-       WHERE run_id = ? AND status IN ('pending', 'running')`,
+       WHERE run_id = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}`,
       now,
       runId,
     );
     return Number(res.changes);
+  }
+
+  cancelByInteraction(interactionId: string): number {
+    const now = this.clock.now();
+    const res = this.db.run(
+      `UPDATE plexus_outbox
+       SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?
+       WHERE status IN ${ACTIVE_OUTBOX_STATUSES_SQL}
+         AND (dedupe_key = ? OR json_extract(payload_json, '$.metadata.interactionId') = ?)`,
+      now,
+      `wake:interaction:${interactionId}`,
+      interactionId,
+    );
+    return Number(res.changes);
+  }
+
+  /** Atomically updates targetAlias metadata on waiting/parked Group Outbox rows matching the 4-tuple. */
+  updateGroupMemberAlias(
+    groupId: string,
+    canonicalHarnessId: string,
+    nativeSessionId: string,
+    memberInstanceId: string,
+    nextAlias: string,
+  ): number {
+    const now = this.clock.now();
+    return this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT id, payload_json
+           FROM plexus_outbox
+           WHERE group_id = ? AND group_harness_id = ?
+             AND group_native_session_id = ? AND group_member_instance_id = ?
+             AND status IN ('pending', 'parked_offline')`,
+        )
+        .all(groupId, canonicalHarnessId, nativeSessionId, memberInstanceId) as Array<{
+        id: number;
+        payload_json: string;
+      }>;
+      let updated = 0;
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+          const meta =
+            typeof parsed.metadata === "object" && parsed.metadata !== null
+              ? { ...(parsed.metadata as Record<string, unknown>), targetAlias: nextAlias }
+              : { targetAlias: nextAlias };
+          parsed.metadata = meta;
+          const res = this.db.run(
+            `UPDATE plexus_outbox SET payload_json = ?, updated_at = ? WHERE id = ?`,
+            JSON.stringify(parsed),
+            now,
+            row.id,
+          );
+          updated += Number(res.changes ?? 0);
+        } catch {
+          // Keep original payload if unparseable.
+        }
+      }
+      return updated;
+    });
+  }
+
+  cancelByGroupMember(
+    groupId: string,
+    canonicalHarnessId: string,
+    nativeSessionId: string,
+    memberInstanceId: string,
+  ): number {
+    const now = this.clock.now();
+    const res = this.db.run(
+      `UPDATE plexus_outbox
+       SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?
+       WHERE group_id = ? AND group_harness_id = ?
+         AND group_native_session_id = ? AND group_member_instance_id = ?
+         AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}`,
+      now,
+      groupId,
+      canonicalHarnessId,
+      nativeSessionId,
+      memberInstanceId,
+    );
+    return Number(res.changes ?? 0);
+  }
+
+  cancelByGroup(groupId: string): number {
+    const now = this.clock.now();
+    const res = this.db.run(
+      `UPDATE plexus_outbox
+       SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?
+       WHERE group_id = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}`,
+      now,
+      groupId,
+    );
+    return Number(res.changes ?? 0);
+  }
+
+  cancelByBridgeTask(taskId: string): number {
+    const now = this.clock.now();
+    const res = this.db.run(
+      `UPDATE plexus_outbox
+       SET status = 'cancelled', claim_token = NULL, delivery_epoch = delivery_epoch + 1, updated_at = ?
+       WHERE bridge_task_id = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}`,
+      now,
+      taskId,
+    );
+    return Number(res.changes ?? 0);
+  }
+
+  /** Returns true when any active (`pending`/`running`/`parked_offline`) Outbox entry references this Bridge task/event. */
+  hasActiveBridgeRef(bridgeTaskId: string, bridgeEventSeq?: number): boolean {
+    const row =
+      bridgeEventSeq !== undefined
+        ? this.db
+            .prepare(
+              `SELECT 1 FROM plexus_outbox
+               WHERE bridge_task_id = ? AND bridge_event_seq = ?
+                 AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}
+               LIMIT 1`,
+            )
+            .get(bridgeTaskId, bridgeEventSeq)
+        : this.db
+            .prepare(
+              `SELECT 1 FROM plexus_outbox
+               WHERE bridge_task_id = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}
+               LIMIT 1`,
+            )
+            .get(bridgeTaskId);
+    return Boolean(row);
   }
 
   /**
@@ -457,7 +787,7 @@ export class OutboxStore {
         .prepare(
           `SELECT ${SELECT_OUTBOX_COLS}
            FROM plexus_outbox
-           WHERE run_id = ? AND status IN ('pending', 'running')`,
+           WHERE run_id = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}`,
         )
         .all(runId) as unknown as RawOutboxRow[];
       if (rows.length === 0) return 0;
@@ -505,7 +835,7 @@ export class OutboxStore {
                available_at = ?,
                last_error = NULL,
                updated_at = ?
-           WHERE id = ? AND status IN ('pending', 'running')`,
+           WHERE id = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL}`,
           target.ownerHost,
           target.ownerSessionId,
           nextLaneKey,
@@ -522,10 +852,11 @@ export class OutboxStore {
   }
 
   /**
-   * Immediately clears backoff timers for pending wakeups targeting `ownerHost`
-   * when that host's bridge registers or reconnects.
+   * Immediately wakes parked offline entries and clears backoff timers for pending wakeups
+   * targeting `ownerHost` when that host's bridge registers or reconnects.
    */
   resetBackoffForHost(ownerHost: string, now = this.clock.now()): number {
+    const parkedWoken = this.wakeParkedForHost(ownerHost, now);
     const res = this.db.run(
       `UPDATE plexus_outbox
        SET available_at = ?, updated_at = ?
@@ -535,7 +866,7 @@ export class OutboxStore {
       ownerHost,
       now,
     );
-    return Number(res.changes ?? 0);
+    return parkedWoken + Number(res.changes ?? 0);
   }
 
   /** Summarizes the latest wakeup delivery health for a workflow run. */
@@ -564,6 +895,8 @@ export class OutboxStore {
     let state: WakeupStatusSummary["state"] = "idle";
     if (row.status === "completed") {
       state = "delivered";
+    } else if (row.status === "parked_offline") {
+      state = "offline";
     } else if (row.status === "dead") {
       state = row.dead_letter_reason === "session_not_found" ? "target_missing" : "dead_letter";
     } else if (row.status === "pending" || row.status === "running") {
@@ -632,13 +965,13 @@ export class OutboxStore {
       ? (this.db
           .prepare(
             `SELECT ${SELECT_OUTBOX_COLS}
-             FROM plexus_outbox WHERE topic = ? AND status IN ('pending', 'running') ORDER BY id ASC`,
+             FROM plexus_outbox WHERE topic = ? AND status IN ${ACTIVE_OUTBOX_STATUSES_SQL} ORDER BY id ASC`,
           )
           .all(topic) as unknown as RawOutboxRow[])
       : (this.db
           .prepare(
             `SELECT ${SELECT_OUTBOX_COLS}
-             FROM plexus_outbox WHERE status IN ('pending', 'running') ORDER BY id ASC`,
+             FROM plexus_outbox WHERE status IN ${ACTIVE_OUTBOX_STATUSES_SQL} ORDER BY id ASC`,
           )
           .all() as unknown as RawOutboxRow[]);
     return rows.map(decodeRow);
@@ -682,6 +1015,14 @@ type PendingOutboxFinalizer =
       guard: OutboxClaimGuard;
       reason: string;
       message: string;
+    }
+  | {
+      kind: "park_offline";
+      id: number;
+      guard: OutboxClaimGuard;
+      ownerHost: string;
+      message: string;
+      postParkCheckOnline?: () => boolean;
     }
   | { kind: "release"; id: number; guard: OutboxClaimGuard; backoffMs: number };
 
@@ -740,6 +1081,11 @@ export class OutboxWorker implements AsyncDisposable {
             pending.message,
             pending.guard,
           );
+        } else if (pending.kind === "park_offline") {
+          const parked = this.opts.store.parkOffline(pending.id, pending.guard, pending.message);
+          if (parked && pending.postParkCheckOnline?.()) {
+            this.opts.store.wakeParkedForHost(pending.ownerHost);
+          }
         } else {
           this.opts.store.releaseClaim(pending.id, pending.guard, pending.backoffMs);
         }
@@ -802,6 +1148,32 @@ export class OutboxWorker implements AsyncDisposable {
         message,
       });
       this.opts.onError?.(err, `outbox.dead_letter:${id}`);
+    }
+  }
+
+  private safeParkOffline(
+    id: number,
+    ownerHost: string,
+    message: string,
+    guard: OutboxClaimGuard,
+    postParkCheckOnline?: () => boolean,
+  ): void {
+    try {
+      const parked = this.opts.store.parkOffline(id, guard, message);
+      this.pendingFinalizers.delete(id);
+      if (parked && postParkCheckOnline?.()) {
+        this.opts.store.wakeParkedForHost(ownerHost);
+      }
+    } catch (err) {
+      this.pendingFinalizers.set(id, {
+        kind: "park_offline",
+        id,
+        guard,
+        ownerHost,
+        message,
+        postParkCheckOnline,
+      });
+      this.opts.onError?.(err, `outbox.park_offline:${id}`);
     }
   }
 
@@ -879,6 +1251,16 @@ export class OutboxWorker implements AsyncDisposable {
             await handler(freshEntry);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
+            if (err instanceof OutboxDeliveryError && err.parkOfflineHost) {
+              this.safeParkOffline(
+                freshEntry.id,
+                err.parkOfflineHost,
+                msg,
+                guard,
+                err.postParkCheckOnline,
+              );
+              return;
+            }
             if (err instanceof OutboxDeliveryError && err.deadLetterReason) {
               this.safeDeadLetter(freshEntry.id, err.deadLetterReason, msg, guard);
               return;

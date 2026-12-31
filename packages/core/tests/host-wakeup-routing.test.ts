@@ -556,17 +556,27 @@ describe("v0.1.6 Multi-Host OwnerTarget, HostBridgeRegistry, Single Wakeup Autho
       },
     );
     expect([200, 202]).toContain(wakeRes.status);
-    const busEvents = daemon.bus.list({ limit: 200 });
-    const serialized = JSON.stringify(busEvents);
-    expect(serialized).not.toContain(secretPrompt);
-    expect(
-      busEvents.some(
-        (e) =>
-          e.type === "session.transcript" &&
-          (e.payload as { redacted?: boolean; sessionId?: string }).sessionId === firstSessionId &&
-          (e.payload as { redacted?: boolean }).redacted === true,
-      ),
-    ).toBe(true);
+    // Secret prompt MUST stay out of plexus_bus_events immediately while queued AND after turn admission (G2-R13-04).
+    expect(JSON.stringify(daemon.bus.list({ limit: 200 }))).not.toContain(secretPrompt);
+    const wakeDeadline = Date.now() + 3_000;
+    let foundRedacted = false;
+    while (Date.now() < wakeDeadline) {
+      const busEvents = daemon.bus.list({ limit: 200 });
+      if (
+        busEvents.some(
+          (e) =>
+            e.type === "session.transcript" &&
+            (e.payload as { redacted?: boolean; sessionId?: string }).sessionId === firstSessionId &&
+            (e.payload as { redacted?: boolean }).redacted === true,
+        )
+      ) {
+        foundRedacted = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(foundRedacted).toBe(true);
+    expect(JSON.stringify(daemon.bus.list({ limit: 200 }))).not.toContain(secretPrompt);
   });
 
   it("closes Codex P0-1/P0-2/P0-3 & Privacy-1: Kettu env isolation, exact-session cwd fail-closed, authenticated child tier ceiling, private retry redaction, and masked bridge callback URL", async () => {
